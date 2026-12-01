@@ -1,0 +1,6 @@
+name: dafeiyu_diary
+display_name: 听澜的日记本
+version: 0.1.1
+author: Local
+desc: 主人在 QQ 私聊发送 /日记 查看最新一篇，或用 /日记 昨天、/日记 YYYY-MM-DD 查看指定日期。
+astrbot_version: ">=4.29.1"

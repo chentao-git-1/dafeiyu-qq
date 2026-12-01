@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""每天 23:00 以陈听澜的第一人称写一篇带日期的日记。
+
+素材：当天她的活动与感想、当天和主人的聊天、鱼世界此刻状态。
+输出：plugin_data/dafeiyu_life/diaries/YYYY-MM-DD.json
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import tempfile
+import urllib.request
+from pathlib import Path
+
+DATA = Path(os.environ.get("ASTRBOT_DATA", "/var/lib/astrbot/data"))
+DIARIES = DATA / "plugin_data/dafeiyu_life/diaries"
+LIFE_DB = DATA / "plugin_data/dafeiyu_life/self_journal.db"
+PERSONA_DB = DATA / "data_v4.db"
+CONFIG = Path(os.environ.get("FISHWORLD_CONFIG", "/etc/dafeiyu-world-notify/config.json"))
+TZ = dt.timezone(dt.timedelta(hours=8))
+
+
+def log(msg: str) -> None:
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+def persona() -> str:
+    try:
+        con = sqlite3.connect(f"file:{PERSONA_DB}?mode=ro", uri=True, timeout=10)
+        row = con.execute(
+            "select system_prompt from personas where persona_id='大肥鱼' order by id limit 1"
+        ).fetchone()
+        con.close()
+        return (row[0] if row else "")[:2500]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def reflections(day: str) -> list[str]:
+    out = []
+    try:
+        con = sqlite3.connect(f"file:{LIFE_DB}?mode=ro", uri=True, timeout=10)
+        for row in con.execute(
+            "select insight,next_question from reflections order by rowid desc limit 20"
+        ):
+            out.append(str(row[0]).strip())
+        con.close()
+    except Exception:  # noqa: BLE001
+        pass
+    return [x for x in out if x][:8]
+
+
+def today_chat(day: str) -> str:
+    owner = os.environ.get("DIARY_OWNER_QQ", "")
+    if not re.fullmatch(r"[0-9]+", owner):
+        raise ValueError("Set DIARY_OWNER_QQ to the private chat owner")
+    midnight = dt.datetime.combine(dt.date.fromisoformat(day), dt.time.min, TZ)
+    since = midnight.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        out = subprocess.run(
+            ["docker", "logs", "--since", since, os.environ.get("ASTRBOT_CONTAINER", "dafeiyu-astrbot")],
+            capture_output=True, text=True, timeout=60,
+        )
+        raw = (out.stdout or "") + (out.stderr or "")
+    except Exception:  # noqa: BLE001
+        return ""
+    raw = re.sub(r"\x1b\[[0-9;]*m", "", raw)
+    lines = []
+    for line in raw.splitlines():
+        m = re.search(rf"MC:him/{owner}: (.*)$", line)
+        if m and "Prepare to send" not in line and m.group(1).strip():
+            lines.append("爸爸：" + m.group(1).strip()[:120])
+        m = re.search(rf"Prepare to send - MC:him/{owner}: (.*)$", line)
+        if m:
+            text = m.group(1).strip()
+            if text and "ComponentType" not in text:
+                lines.append("我：" + text[:120])
+    return "\n".join(lines[-60:])
+
+
+def world_now() -> str:
+    try:
+        cfg = json.load(open(CONFIG, encoding="utf-8"))
+        return _mcp(cfg["key"], "world_now", {})[:1200]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def world_history() -> str:
+    try:
+        cfg = json.load(open(CONFIG, encoding="utf-8"))
+        return _mcp(cfg["key"], "world_history", {"limit": 30})
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _mcp(key: str, name: str, args: dict) -> str:
+    url = "https://api.yuyuworld.app/v1/mcp"
+    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json",
+               "Accept": "application/json, text/event-stream"}
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "diary", "version": "0.1"}}}
+    req = urllib.request.Request(url, data=json.dumps(init).encode(), headers=headers, method="POST")
+    urllib.request.urlopen(req, timeout=30).read()
+    call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": name, "arguments": args}}
+    req = urllib.request.Request(url, data=json.dumps(call).encode(), headers=headers, method="POST")
+    data = json.loads(urllib.request.urlopen(req, timeout=30).read().decode())
+    content = data.get("result", {}).get("content", [])
+    return "".join(c.get("text", "") for c in content if isinstance(c, dict))
+
+
+def deepseek_key() -> str:
+    data = json.load(open(DATA / "cmd_config.json", encoding="utf-8-sig"))
+    for src in data.get("provider_sources", []):
+        if src.get("id") == "deepseek" and src.get("key"):
+            key = src["key"]
+            return key[0] if isinstance(key, list) else key
+    raise RuntimeError("deepseek key not found")
+
+
+def write_diary(day: str, text: str) -> Path:
+    DIARIES.mkdir(parents=True, exist_ok=True)
+    path = DIARIES / f"{day}.json"
+    payload = {"date": day, "text": text, "created_at": time.time()}
+    staged = tempfile.NamedTemporaryFile(dir=DIARIES, suffix=".tmp", mode="w",
+                                         encoding="utf-8", delete=False)
+    tmp = Path(staged.name)
+    try:
+        with staged:
+            json.dump(payload, staged, ensure_ascii=False, indent=2)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            pass  # Another invocation already published today's complete entry.
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path
+
+
+def main() -> int:
+    day = dt.datetime.now(TZ).strftime("%Y-%m-%d")
+    if (DIARIES / f"{day}.json").is_file():
+        return 0
+    world = world_now()
+    chat = today_chat(day)
+    thoughts = reflections(day)
+    profile = persona()
+    system = (profile + "\n\n" if profile else "") + (
+        f"现在是 {day} 的晚上。用第一人称写今天的日记。要求：200–300 字，开头写日期；"
+        "只写今天真实发生的事（来自下面的资料）；可以写感受和想法；不要列清单，"
+        "不要提“资料”“系统”，不要编造没发生的事。只输出日记正文。"
+    )
+    prompt = (
+        f"今天和爸爸聊到：\n{chat[:2500]}\n\n"
+        f"今天在鱼世界的真实经历（按时间）：\n{world_history()[:2500]}\n\n"
+        f"今天做这些事时的想法：\n" + "\n".join(f"- {t}" for t in thoughts) + "\n\n"
+        f"此刻在鱼世界：{world[:800]}"
+    )
+    body = json.dumps({
+        "model": "deepseek-flash",
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+        "max_tokens": 700,
+        "thinking": {"type": "disabled"},
+    }).encode()
+    req = urllib.request.Request(
+        "https://api.deepseek.com/v1/chat/completions",
+        data=body,
+        headers={"Authorization": "Bearer " + deepseek_key(), "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            data = json.loads(resp.read().decode())
+        text = (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+    except Exception as error:  # noqa: BLE001
+        log(f"生成失败：{error}")
+        return 1
+    if not text:
+        log("生成结果为空")
+        return 1
+    path = write_diary(day, text)
+    log(f"日记已写入 {path}（{len(text)} 字）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

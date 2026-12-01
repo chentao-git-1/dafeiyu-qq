@@ -1,0 +1,9 @@
+[Unit]
+Description=Run diary daily at 23:00
+
+[Timer]
+OnCalendar=*-*-* 23:00:00 Asia/Shanghai
+Persistent=true
+
+[Install]
+WantedBy=timers.target
