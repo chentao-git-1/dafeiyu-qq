@@ -1,0 +1,6 @@
+name: dafeiyu_world_context
+display_name: 鱼的世界·此刻状态注入
+version: 0.1.0
+author: Local
+desc: 每分钟读取鱼的世界 /v1/now，把陈听澜此刻在哪、在做什么、有没有新消息注入每轮对话的系统提示。
+astrbot_version: ">=4.29.1"

@@ -1,0 +1,6 @@
+name: dafeiyu_ux_guard
+display_name: 体验守护
+version: 0.1.1
+author: Local
+desc: 将同一私聊最近的回复加入生成提示，必要时改写重复的最终回复，并处理兜底话术。
+astrbot_version: ">=4.29.1"

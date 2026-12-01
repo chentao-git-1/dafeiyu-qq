@@ -1,0 +1,11 @@
+[Unit]
+Description=Write daily diary for dafeiyu
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/dafeiyu-diary.env
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/dafeiyu-diary/diary.py
+Nice=10
