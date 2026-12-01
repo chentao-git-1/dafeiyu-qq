@@ -1,7 +1,9 @@
 """Connect world observations, accepted photo requests, and optional owner updates."""
 import re
+import time
 
 from . import self_mood, turn_audit
+from .live_progress import fresh
 from .route_receipts import current_route, fish_tool
 from .world_activity import FLOW, add_packet, fish_for, now_facts, proposed_share, raw_text
 from .wardrobe import (AFTER_MEAL, CANCEL, CHASE_PHOTO, CLOTHES, LATER, OTHER_IMAGE, PHOTO_DONE, REPAIRED, RETAKE, SPOKEN_WEAR,
@@ -21,6 +23,7 @@ async def begin(plugin,event,req,source,items,turn):
         return
     mood=await self_mood.prepare(plugin,event,str(source.get("text") or ""))
     if mood is not None:
+        req._dafeiyu_mood_turn=event.get_extra(self_mood.TURN)
         add_packet(req,"SELF_MOOD",mood)
         turn_audit.expect(event, "SELF_MOOD", mood)
     fish=fish_for(plugin,event)
@@ -69,7 +72,18 @@ async def attach(plugin,event,req):
         f["view"]=await current_route(plugin.context,event,f["scope"],details=True)
     packet={}
     if f["direct_photo"]:
-        packet["本次自拍"]={"当前穿着":current_look(f)["look"] or None}
+        photo={"当前穿着":current_look(f)["look"] or None}
+        view=f.get("view")
+        if fresh(view, time.time()) and view.get("text"):
+            photo["当前地点或行程"]=view["text"]
+            activities=[task["name"] for task in view.get("activities",[]) if task.get("name")]
+            if activities:
+                photo["当前活动"]=activities
+        elif not view and f["facts"].get("你在"):
+            photo["当前地点或行程"]=f["facts"]["你在"]
+            if f["facts"].get("在做"):
+                photo["当前活动"]=[f["facts"]["在做"]]
+        packet["本次生活照"]=photo
     elif f["intent"] or f["resume"]:
         packet["约定的穿搭照片"]=await prepare_photo(plugin,event,req,f)
         packet["今天买过"]=f["facts"].get("bought","")
@@ -91,8 +105,8 @@ async def tool_result(plugin,event,tool,args,result):
     if tool.name=="world_update" and args.get("outfit"):
         await update_receipt(plugin,event,f,args,result)
         return
-    if err:return
     text=raw_text(result)
+    if err or text.lstrip().startswith("[E_"):return
     if tool.name=="world_now" and text:
         f["facts"]=now_facts(text)
     elif tool.name=="world_do" and args.get("id") and text:

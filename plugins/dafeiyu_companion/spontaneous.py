@@ -6,9 +6,11 @@ import hashlib
 import json
 import time
 
+from astrbot.api import logger
 from astrbot.api.event import MessageChain
 from astrbot.core.message.components import Plain
 from dafeiyu.initiative.spontaneous_store import InitiativeStore,TZ
+from .conversation_evidence import recent_interactions, review_initiative
 
 OWNER='7000000001';SESSION='dafeiyu-qq:FriendMessage:'+OWNER
 
@@ -16,6 +18,41 @@ class InitiativeEngine:
     def __init__(self,plugin,store,clock=time.time):
         self.plugin=plugin;self.context=plugin.context;self.store=store;self.clock=clock
         self.lock=asyncio.Lock();self.current=None
+        self.review_provider = None
+
+    def load_review_provider(self):
+        path = self.plugin.path.with_name('review_provider.json')
+        try:
+            config = json.loads(path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as error:
+            logger.warning('[initiative-review] Could not read MiMo settings (%s)', type(error).__name__)
+            return
+        try:
+            key, model = config['api_key'], config['model']
+            if not all(isinstance(value, str) and value.strip() for value in (key, model)):
+                raise ValueError('MiMo requires an API key and model')
+            from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
+
+            self.review_provider = ProviderOpenAIOfficial({
+                'id': 'mimo-initiative-review',
+                'type': 'openai_chat_completion',
+                'api_base': 'https://api.xiaomimimo.com/v1',
+                'model': model.strip(),
+                'key': [key.strip()],
+                'timeout': 15,
+                'custom_extra_body': {
+                    'thinking': {'type': 'disabled'},
+                    'max_tokens': 1024,
+                    'temperature': 0.1,
+                },
+            }, self.context.provider_manager.provider_settings)
+        except Exception as error:
+            logger.warning('[initiative-review] Could not initialize MiMo (%s)', type(error).__name__)
+        else:
+            logger.info('[initiative-review] Loaded %s', self.review_provider.get_model())
+
     def active(self,name):
         meta=self.context.get_registered_star(name)
         return getattr(meta,'star_cls',None) if meta and meta.activated else None
@@ -90,14 +127,16 @@ class InitiativeEngine:
         from dafeiyu.dialogue.catalog import MemoryCatalog
         from dafeiyu.memory.interaction import privacy_time
         path=natural.exchange_store().path
-        rows=MemoryCatalog._read(path,'SELECT id,human,at FROM exchanges WHERE qq=? AND origin=? AND at>=? ORDER BY at DESC,id DESC LIMIT 6',
+        rows=MemoryCatalog._read(path,"SELECT id,human,reply,at FROM exchanges WHERE qq=? AND origin=? AND at>=? "
+            "AND message_id NOT GLOB 'fishworld_*' AND human NOT LIKE '【鱼的世界后台唤醒；%' ORDER BY at DESC,id DESC LIMIT 6",
             (OWNER,SESSION,max(self.clock()-7*86400,privacy_time(path,SESSION))))
         result=[]
         for row in rows:
             if not row['human'] or not 0<=self.clock()-row['at']<=7*86400:continue
             key=hashlib.sha256(json.dumps([OWNER,SESSION,row['id'],row['human'],row['at']],ensure_ascii=False).encode()).hexdigest()[:24]
             result.append(dict(id='conversation:'+key,kind='conversation',day=dt.datetime.fromtimestamp(row['at'],TZ).date().isoformat(),
-                evidence=row['human'],recorded_at=row['at'],exchange_id=row['id']))
+                evidence=row['human'],evidence_speaker='主人，对听澜说',tinglan_reply=row['reply'],
+                recorded_at=row['at'],exchange_id=row['id']))
         return result
     async def source_valid(self,source):
         if source['kind']=='conversation':
@@ -124,9 +163,15 @@ class InitiativeEngine:
         if self.semantic_controller():return await self.tick_semantic()
         await asyncio.to_thread(self.store.diagnose,'skip','semantic_controller_unavailable')
 
-    async def review(self,provider,source,body,recent,previous):
-        from dafeiyu.initiative.spontaneous_policy import review_initiative
-        return await review_initiative(provider,source,body,recent,previous)
+    async def review(self, provider, source, body, recent, previous, controller):
+
+        if self.review_provider is not None:
+            try:
+                reviewer = controller.metered_provider(self.review_provider, 'initiative_review')
+                return await review_initiative(reviewer, source, body, recent, previous)
+            except Exception as error:
+                logger.warning('[initiative-review] MiMo failed (%s), using the session model', type(error).__name__)
+        return await review_initiative(provider, source, body, recent, previous)
 
     async def tick_semantic(self):
         if self.lock.locked():return
@@ -146,8 +191,7 @@ class InitiativeEngine:
                 from dafeiyu.dialogue.contracts import TurnContext
                 turn=TurnContext(OWNER,SESSION,'dafeiyu-qq','initiative:'+day+':'+str(slot),self.clock())
                 snapshot=await asyncio.to_thread(controller.catalog().read,turn,self.clock())
-                recent=[{'id':r.id,'text':r.text,'recorded_at':r.recorded_at} for r in snapshot.items
-                    if r.owner==OWNER and r.origin==SESSION and r.kind=='exchange'][:6]
+                recent=recent_interactions(snapshot.items,OWNER,SESSION)
                 provider=await self.context.get_using_provider_async(SESSION)
                 if provider is None:raise RuntimeError('Text provider unavailable')
                 provider=controller.metered_provider(provider,'initiative')
@@ -164,7 +208,7 @@ class InitiativeEngine:
                 await asyncio.to_thread(self.store.finish_evaluation,day,slot,'selected' if source else 'no_action',minutes)
                 if not source:return
                 if epoch!=await asyncio.to_thread(self.store.epoch) or not await self.source_valid(source):return
-                if not await self.review(provider,source,body,recent,previous):
+                if not await self.review(provider, source, body, recent, previous, controller):
                     await asyncio.to_thread(self.store.finish_evaluation,day,slot,'filtered',minutes)
                     await asyncio.to_thread(self.store.diagnose,'skip','semantic_review_declined');return
                 async with self.plugin.lock:

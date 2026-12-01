@@ -68,6 +68,7 @@ class Companion(Star):
 
     async def initialize(self):
         await asyncio.to_thread(self.social_engine.store.recover)
+        self.initiative_engine.load_review_provider()
         self.initiative_task=asyncio.create_task(self.initiative_loop())
 
     async def terminate(self):
@@ -75,6 +76,9 @@ class Companion(Star):
         if self.initiative_task:
             self.initiative_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):await self.initiative_task
+        reviewer = self.initiative_engine.review_provider
+        if reviewer is not None:
+            await reviewer.terminate()
 
     async def initiative_loop(self):
         await asyncio.sleep(30)
@@ -99,6 +103,8 @@ class Companion(Star):
 
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE,priority=sys.maxsize+300)
     async def initiative_incoming(self,event):
+        if event.get_extra('fishworld_wake_id'):
+            return  # An internal wake uses the owner's QQ session but the owner did not reply.
         peer=self.social_engine.trusted_peer(event) if getattr(self,'social_engine',None) else None
         if peer:
             self.social_engine.store.incoming(peer,str(getattr(event.message_obj,'message_id','') or ''),event.message_obj.raw_message.get('time'))
@@ -145,10 +151,12 @@ class Companion(Star):
     async def status(self):
         jobs=await self.context.cron_manager.list_jobs()
         ours=[j for j in jobs if (j.payload or {}).get('dafeiyu_companion')]
+        reviewer = self.initiative_engine.review_provider
         return json_response({**self.initiative.status(),'version':'0.8.2','spontaneous_owner_only':False,
             'general_initiative_owner_only':True,
             'comment_followthrough_allowed_contacts':True,
             'initiative_semantic_fact_and_novelty_review':True,
+            'initiative_review_model':reviewer.get_model() if reviewer else None,
             'initiative_sources':['verified_work','confirmed_event','own_intention','current_private_discussion'],
             'initiative_loop_running':self.initiative_task is not None and not self.initiative_task.done(),
             'native_scheduler':True,'schedule_awareness':'read_only_current_private_session','active_reminders':sum((j.payload or {}).get('dafeiyu_kind')=='reminder' for j in ours),
@@ -242,9 +250,9 @@ class Companion(Star):
                 existing=[j for j in jobs if (j.payload or {}).get('dafeiyu_kind')=='followup' and (j.payload or {}).get('dafeiyu_target')==uid]
                 if len(existing)>=3:return '已有三项待回访，先不继续增加。'
                 prefix=next((label+'，' for label,number in FAMILY.items() if number==uid),'')
-                body=body or prefix+topic+'还顺利吗？有空再跟鲸鲸说说呀。'
+                body=body or prefix+topic+'还顺利吗？有空再跟听澜说说呀。'
                 if topic not in body or len(body)>140 or re.search(r'https?://|转账|付款|验证码|发红包',body):
-                    body=prefix+topic+'还顺利吗？有空再跟鲸鲸说说呀。'
+                    body=prefix+topic+'还顺利吗？有空再跟听澜说说呀。'
             elif not re.search(r'提醒|定时|每天|每周|每月|每年|生日|到点|过.{0,8}(?:分钟|小时)|\d.{0,8}(?:点|分)|明天|后天|安排|分钟后|小时后|叫我|喊我|到时候|届时',source):
                 raise ValueError('需要本人明确提出提醒或定时发送的要求。')
             if kind=='reminder' and re.search(r'比如|举例|示例|假如|假设|转发|引用|(?:不用|不要|别|不需要).{0,5}(?:提醒|设定时|设提醒|安排任务)',source):
@@ -320,7 +328,11 @@ class Companion(Star):
     @filter.on_llm_request()
     async def delivery_context(self,event,req):
         if event.get_platform_name()=='aiocqhttp' and event.is_private_chat():
-            req.system_prompt+='\n本轮北京时间：'+datetime.datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %A')+'。提醒和回访的相对日期以此为准。'
+            clock = ('本轮北京时间：' + datetime.datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %A')
+                     + '。提醒和回访的相对日期以此为准。')
+            if event.get_extra('dafeiyu_generation_contract', False):
+                clock = '<!-- BEGIN_DAFEIYU_COMPANION_CLOCK -->\n' + clock + '\n<!-- END_DAFEIYU_COMPANION_CLOCK -->'
+            req.system_prompt += '\n' + clock
             if str(event.get_sender_id()) in self.state['care_disabled']:req.system_prompt+=' 本人已关闭主动关心，不要创建自动回访。'
         if event.get_extra('dafeiyu_care_cancelled',False):req.system_prompt+='\n本轮用户已要求停止回访，后台已取消相应约定回访，正常回应即可，不要再安排。'
         if event.get_extra('dafeiyu_care_resolved',False):req.system_prompt+='\n本人已经说出事情结果，后台已取消对应回访，顺着当前消息聊，不要再安排同一件事的回访。'

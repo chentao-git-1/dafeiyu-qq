@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import sys
 from functools import wraps
 import time
@@ -44,6 +45,7 @@ from .plans import (
     apply_change,
     fallback_due,
     has_world_activity,
+    matches_signal,
     missed_plans,
     plan_context,
     retain_signal,
@@ -362,12 +364,21 @@ class FishWorldPlugin(Followthrough, Star):
             for r in rows if r["item"]["kind"] in SIGNAL_KINDS
         ])
         if not manual and not test:
+            event.set_extra("fishworld_peer_notifications", [
+                {"id":row["id"], "from":row["item"].get("from",""), "kind":row["item"]["kind"]}
+                for row in rows[:50] if row["item"]["kind"] in ("talk","message","note")
+            ])
             event.set_extra("fishworld_mood_events", [
                 {"id": row["id"], "received": row.get("received", now), "kind": row["item"]["kind"],
                  "text": row["item"]["text"][:70]}
                 for row in rows[:6]
             ])
+            event.set_extra("fishworld_mood_plan_links", [
+                (plan["id"],row["id"]) for plan in due for row in rows[:6]
+                if plan.get("event") and matches_signal(plan,row)
+            ])
         event.set_extra("fishworld_prefetch_world_now", not test)
+        event.set_extra("fishworld_idle_turn", bool(idle and not rows and not due and not missed and not manual and not test))
         event.set_extra("fishworld_manual_test", test)
         if manual:
             event.set_extra("fishworld_manual_wake", True)
@@ -548,6 +559,10 @@ class FishWorldPlugin(Followthrough, Star):
             if due or missed:
                 request.system_prompt = (request.system_prompt or "") + plan_context(now, [], due, missed, structured=False)
             return
+        meetings=event.get_extra('dafeiyu_confirmed_meetings')
+        if meetings:
+            payload=json.dumps(meetings,ensure_ascii=False).replace('<','\\u003c')
+            request.system_prompt=(request.system_prompt or '')+'\n<!-- BEGIN_DAFEIYU_CONFIRMED_MEETINGS -->\n'+payload+'\n<!-- END_DAFEIYU_CONFIRMED_MEETINGS -->'
         pending = [row for row in state["world_plans"] if row["until"] > now]
         offer = {
             "binding": binding,
@@ -557,8 +572,15 @@ class FishWorldPlugin(Followthrough, Star):
             "deadline": time.monotonic() + settings(self.config)["busy_timeout_seconds"],
         }
         event.set_extra("fishworld_plan_scope", offer)
+        if not any(event.get_extra(k) for k in ("cron_job","cron_payload","fishworld_manual_wake","dafeiyu_semantic_forgetting")):
+            intent_offer=dict(binding=binding,key_hash=state["key_hash"],epoch=event.get_extra("dafeiyu_context_epoch"),
+                observed_at=offer["observed_at"],previous=state.get("world_intention"))
+            await self.remember_finished_step(event,intent_offer)
+            intent_offer["previous"]=state.get("world_intention")
+            event.set_extra("fishworld_intent_offer",intent_offer)
         self._active_plan_offer = offer
-        request.system_prompt = (request.system_prompt or "") + plan_context(now, pending, due, missed)
+        current=self.current_intention(event) if not event.get_extra(MARKER) else None
+        request.system_prompt = (request.system_prompt or "") + plan_context(now,pending,due,missed,intention_id=(current or {}).get("id"))
 
     @filter.on_llm_response(priority=-sys.maxsize)
     async def store_plan_response(self, event: AstrMessageEvent, response):
@@ -569,6 +591,7 @@ class FishWorldPlugin(Followthrough, Star):
         try:
             if not event.get_extra("dafeiyu_generation_valid") or event.get_extra("dafeiyu_generation_failure_kind"):
                 return
+            await self.remember_next(event)
             async with self.lock:
                 if self.storage_error or self.store is None or not self.config.get("plan_wakes", False):
                     return
@@ -594,6 +617,11 @@ class FishWorldPlugin(Followthrough, Star):
         finally:
             if self._active_plan_offer is offer:
                 self._active_plan_offer = None
+
+    @filter.after_message_sent(priority=-sys.maxsize - 2)
+    async def remember_spoken_intention(self,event):
+        if not event.get_extra("fishworld_wake_id") and event.get_extra("dafeiyu_generation_valid"):
+            await self.remember_next(event)
 
     async def _poll_once(self, cfg):
         if not cfg["enabled"]:
@@ -770,8 +798,10 @@ class FishWorldPlugin(Followthrough, Star):
                     "wake_count",
                     "idle_count",
                     "world_plans",
+                    "world_intention",
                     "outfit_photo",
                     "self_mood",
+                    "mood_journal",
                     "world_shares",
                     "world_active_day",
                     "talk_at",
@@ -814,7 +844,7 @@ class FishWorldPlugin(Followthrough, Star):
                         "当前仍有已提交的唤醒，请等本轮结束或等待超时后解绑。暂停只能阻止后续唤醒。"
                     )
                 else:
-                    self.store.data.update(binding=None, world_plans=[], world_active_day="", outfit_photo=None, world_shares=[], self_mood=None)
+                    self.store.data.update(binding=None, world_plans=[], world_intention=None, world_active_day="", outfit_photo=None, world_shares=[], self_mood=None,mood_journal=None)
                     self._save()
                     reply = "已解绑，停止轮询。已有待处理事件保留，重新绑定后可能投递到新会话。"
             elif action in ("暂停", "继续", "恢复"):

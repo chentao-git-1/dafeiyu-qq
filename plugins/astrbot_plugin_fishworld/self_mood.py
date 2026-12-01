@@ -109,7 +109,7 @@ def mood_view(row, now, viewer=None):
     return {"score": score, "tone": tone}
 
 
-def apply_feelings(row, turn, changes, now, scope):
+def apply_feelings(row, turn, changes, now, scope, *, accepted=None):
     if (not marked(turn) or not marked(scope) or not isinstance(changes, list)
             or not 1 <= len(changes) <= MAX_TURN_FEELINGS):
         return None
@@ -143,6 +143,8 @@ def apply_feelings(row, turn, changes, now, scope):
             resolved.add(target)
     if not additions:
         return None
+    if accepted is not None:
+        accepted.extend(additions.values())
     # Scalar-era records contribute their score without inventing a past intensity or cause.
     old = row.get("feelings", []) if row else []
     kept = [f for f in old if (f["source"], f["tone"]) not in additions

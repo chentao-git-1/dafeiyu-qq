@@ -197,15 +197,17 @@ class NaturalChat(Star):
         if not hasattr(self, 'inputs'):
             self.inputs = OrderedDict()
         scope = (str(event.get_sender_id()), event.unified_msg_origin)
-        previous = self.inputs.get(scope, {})
+        world_wake = bool(event.get_extra('fishworld_wake_id'))
+        previous = {} if world_wake else self.inputs.get(scope, {})
         recent = time.time() - previous.get('at', 0) <= 300
         saved = {'text': text, 'image': has_image(parts), 'directed': directed,
                  'previous_text': previous.get('text', '') if recent else '',
                  'previous_image': bool(previous.get('image')) if recent else False}
-        self.inputs[scope] = {'text': text, 'image': saved['image'], 'at': time.time()}
-        self.inputs.move_to_end(scope)
-        while len(self.inputs) > 256:
-            self.inputs.popitem(last=False)
+        if not world_wake:
+            self.inputs[scope] = {'text': text, 'image': saved['image'], 'at': time.time()}
+            self.inputs.move_to_end(scope)
+            while len(self.inputs) > 256:
+                self.inputs.popitem(last=False)
         event.set_extra('jingjing_original_input', saved)
         return saved
 
@@ -446,7 +448,8 @@ class NaturalChat(Star):
         raw=getattr(event.message_obj,'raw_message',{}) or {};stamp=raw.get('time')
         observed=stamp if type(stamp) in (int,float) and 0<stamp<=time.time()+300 else None
         self.interaction_store().record_reply(uid, event.unified_msg_origin, mid, text,observed_at=observed)
-        self.exchange_store().record(uid,event.unified_msg_origin,mid,self.input_snapshot(event)['text'],text,append=True,observed_at=observed)
+        if not event.get_extra('fishworld_wake_id'):
+            self.exchange_store().record(uid,event.unified_msg_origin,mid,self.input_snapshot(event)['text'],text,append=True,observed_at=observed)
         event.set_extra('jingjing_receipts_seen',len(receipts))
 
     @filter.on_llm_tool_respond(priority=-sys.maxsize)

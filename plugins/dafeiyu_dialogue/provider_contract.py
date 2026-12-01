@@ -19,7 +19,14 @@ STRUCTURED_MARKER='<!-- DAFEIYU_STRUCTURED_TASK -->'
 CURRENT=ContextVar('dafeiyu_generation_capability',default=None)
 STRUCTURED=ContextVar('dafeiyu_structured_task',default=False)
 OUTPUT_BUDGET=ContextVar('dafeiyu_output_budget',default=None)
-WIRE_SCOPE=ContextVar('dafeiyu_wire_scope',default=(False,False,()))
+WIRE_SCOPE=ContextVar('dafeiyu_wire_scope',default=(False,False,(),False))
+
+PRIVATE_LIMIT_NOTICE = (
+    "[SYSTEM NOTICE: Agent step budget exhausted] 本轮工具已结束。按每项实际结果完成原来的回复，"
+    "用平时的口吻说办好了什么、还剩什么。停在这里的已知原因是本轮工具结束；"
+    "剩下的事可以直接说还没办，不另编个人打算、物品情况或其他原因。无需对方再提醒，也不用许诺下一步。"
+    "只有对方问起调用限制时才解释技术细节。"
+)
 
 
 class WireMessages(list):
@@ -28,9 +35,13 @@ class WireMessages(list):
 
 class NativeContexts(list):
     """Capability attached by the owned runner, never inferred from chat text."""
-    def __init__(self,messages,nonce,first_route_choice=False,outfit_choice=None,voice_tones=()):
+    def __init__(self,messages,nonce,first_route_choice=False,outfit_choice=None,voice_tones=(),private_chat=False,final_acks=(),private_input=(None,None),private_request=None):
         super().__init__(messages);self.nonce=nonce;self.first_route_choice=first_route_choice;self.outfit_choice=outfit_choice
         self.voice_tones=voice_tones
+        self.private_chat=private_chat
+        self.final_acks=final_acks
+        self.private_input=private_input
+        self.private_request=private_request
 
     def __copy__(self):return list(self)
 
@@ -54,15 +65,23 @@ def contract_request(kwargs):
     return bool(nonce and any(isinstance(p,str) and MARKER in p and '<!-- DAFEIYU_CAP:'+nonce+' -->' in p for p in prompts))
 
 
-def constrain_payload(payload,allow_contract=False,allow_structured=False,sanitize_messages=None,voice_tones=()):
+def constrain_payload(payload,allow_contract=False,allow_structured=False,sanitize_messages=None,voice_tones=(),final_acks=(),*,private_chat=False,private_input=(None,None),private_request=None):
     messages=payload.get('messages',[])
     if not (allow_contract or allow_structured):
         return
     payload['response_format']={'type':'json_object'}
     if getattr(messages,'_dafeiyu_protocol_projected',False):return
+    world_wake = allow_contract and not private_chat and turn_audit.is_world_attempt()
     if allow_contract:
         messages=WireMessages(messages)
         payload['messages']=messages
+        if final_acks and messages and messages[-1].get('role')=='user':
+            last=messages[-1]
+            body=last.get('content')
+            if body==PRIVATE_LIMIT_NOTICE or body==[{'type':'text','text':PRIVATE_LIMIT_NOTICE}]:
+                facts=json.dumps(final_acks,ensure_ascii=False).replace('<','\\u003c')
+                messages[-1]=dict(last,content=PRIVATE_LIMIT_NOTICE+'\n本轮鱼世界已确认的各项操作：'+facts
+                                  +'\n合起来说清本次托办的进度，措辞由你自己选。已经回答了对方的话，就可以在这里收住。')
     for index,message in enumerate(messages if allow_contract else []):
         if message.get('role')!='assistant' or message.get('tool_calls'):continue
         body=message.get('content')
@@ -73,10 +92,11 @@ def constrain_payload(payload,allow_contract=False,allow_structured=False,saniti
         wire=dict(message)
         wire['content']=json.dumps({'focus':['social'],'claims':[],
             'learning':{'privacy':{'action':'none','evidence':'','ids':[],'subject':'speaker','modality':'direct'},'items':[]},
-            'expression':'neutral','reply':body},ensure_ascii=False)
+            'expression':'neutral','reply':body},ensure_ascii=False,separators=(',',':') if world_wake else None)
         messages[index]=wire
     if allow_contract:
-        return project_turn_data(messages, MARKER, sanitize_messages, voice_tones)
+        return project_turn_data(messages,MARKER,sanitize_messages,voice_tones,private_chat=private_chat,
+                                 private_input=private_input,private_request=private_request,world_wake=world_wake)
 
 
 def isolate_background(payload):
@@ -87,7 +107,7 @@ def isolate_background(payload):
         body=message.get('content')
         if (message.get('role')!='system' or not isinstance(body,str)
                 or MARKER not in body or not re.search(r'<!-- DAFEIYU_CAP:[a-f0-9]{32} -->',body)):continue
-        for name in ('GENERATION','REQUEST_DATA','RELATIONSHIP','WORLD_PLAN'):
+        for name in ('GENERATION','REQUEST_DATA','RELATIONSHIP','WORLD_PLAN','DIARY'):
             body=re.sub(r'\n?<!-- BEGIN_DAFEIYU_'+name+r' -->.*?<!-- END_DAFEIYU_'+name+r' -->','',body,flags=re.S)
         messages[index]=dict(message,content=body);changed=True
     if changed:payload['messages']=messages
@@ -97,8 +117,10 @@ class ProviderContracts:
     def __init__(self, is_current=None):
         self.installed = []
         self.runner_adapter = None
+        self.capture_adapter = None
         self.closed = False
         self.is_current = is_current
+        self.private_low_requests = 0
 
     def install_runner(self):
         if self.closed:
@@ -118,9 +140,20 @@ class ProviderContracts:
                     owner.install(runner.provider)
                     from dafeiyu.runtime.outbound import project_history
                     result=project_history(result,binding[2])
+                    from .private_diary import project as project_diary
+                    result=project_diary(result,runner.req,MARKER)
+                    from .self_mood import project_receipts
+                    result=project_receipts(result,runner.req,MARKER)
+                    ceiling=getattr(runner,'_step_budget_max',None)
+                    closing=(binding[3] and binding[4] and not runner.req.func_tool and ceiling
+                             and runner._step_budget_used>=ceiling)
+                    reminder=next((p.text for p in getattr(runner.req,'extra_user_content_parts',()) or ()
+                                   if isinstance(getattr(p,'text',None),str) and p.text.startswith('<system_reminder>')
+                                   and p.text.endswith('</system_reminder>')),None) if binding[3] else None
                     return NativeContexts(result,binding[1],getattr(runner.req,'_dafeiyu_route_decision',False),
                                           getattr(runner.req,'_dafeiyu_outfit_choice',None),
-                                          getattr(runner.req,'_dafeiyu_voice_tones',()))
+                                          getattr(runner.req,'_dafeiyu_voice_tones',()),binding[3],
+                                          binding[4]() if closing else (),(binding[5],reminder),runner.req if binding[3] else None)
                 return result
             @functools.wraps(original_reset)
             async def reset(runner, *args, **kwargs):
@@ -129,19 +162,46 @@ class ProviderContracts:
                 if not owner.closed and binding and binding[0] is owner:
                     runner.request_context_manager.truncator = DialogueTurnTruncator()
 
+            original_steps=ToolLoopAgentRunner.step_until_done
+            @functools.wraps(original_steps)
+            async def steps(runner, *args, **kwargs):
+                binding=getattr(runner.req,'_dafeiyu_generation_binding',None)
+                private=not owner.closed and binding and binding[0] is owner and binding[3]
+                if private:
+                    previous=vars(runner).get('MAX_STEPS_REACHED_PROMPT')
+                    runner.MAX_STEPS_REACHED_PROMPT=PRIVATE_LIMIT_NOTICE
+                try:
+                    async for reply in original_steps(runner,*args,**kwargs):
+                        yield reply
+                finally:
+                    if private:
+                        if previous is None:
+                            del runner.MAX_STEPS_REACHED_PROMPT
+                        else:
+                            runner.MAX_STEPS_REACHED_PROMPT=previous
+
             methods = {
                 '_sanitize_contexts_for_provider': (original, contexts),
                 'reset': (original_reset, reset),
+                'step_until_done': (original_steps, steps),
             }
             for name, (_, wrapper) in methods.items():
                 setattr(ToolLoopAgentRunner, name, wrapper)
             self.runner_adapter = (ToolLoopAgentRunner, methods)
+            from astrbot.core.pipeline.process_stage import follow_up
+            from astrbot.core.pipeline.process_stage.method.agent_sub_stages import internal
+            from .photo_reply import capture_filter
+            original_capture=internal.try_capture_follow_up
+            guarded_capture=capture_filter(original_capture,follow_up._ACTIVE_AGENT_RUNNERS,lambda:not self.closed)
+            internal.try_capture_follow_up=guarded_capture
+            self.capture_adapter=(internal,original_capture,guarded_capture)
 
-    def bind_request(self,request,nonce,outgoing=()):
+    def bind_request(self,request,nonce,outgoing=(),*,private_chat=False,action_acks=None,human=None):
         if self.closed:
             return
         self.install_runner()
-        request._dafeiyu_generation_binding=(self,nonce,copy.deepcopy(list(outgoing)))
+        request._dafeiyu_generation_binding=(self,nonce,copy.deepcopy(list(outgoing)),private_chat,action_acks,human)
+        request._dafeiyu_settled_private=False
 
     def install(self,provider):
         if self.closed or provider is None:
@@ -185,9 +245,12 @@ class ProviderContracts:
             convert(payload)
             if self.closed:
                 return
-            own,structured,voice_tones=WIRE_SCOPE.get()
+            own,structured,voice_tones,private=WIRE_SCOPE.get()
             if not own:isolate_background(payload)
-            dedup = constrain_payload(payload, own, structured, sanitize_messages, voice_tones)
+            dedup = constrain_payload(payload,own,structured,sanitize_messages,voice_tones,
+                                      private.final_acks if private else (),private_chat=bool(private),
+                                      private_input=private.private_input if private else (None,None),
+                                      private_request=private.private_request if private else None)
             if dedup and dedup[0]:
                 from astrbot.api import logger
 
@@ -208,7 +271,11 @@ class ProviderContracts:
             structured=bool(STRUCTURED.get() and STRUCTURED_MARKER in str(kwargs.get('system_prompt') or ''))
             contexts=kwargs.get('contexts')
             voice_tones=contexts.voice_tones if own and isinstance(contexts,NativeContexts) else ()
-            token=WIRE_SCOPE.set((own,structured,voice_tones))
+            private_chat=contexts if own and isinstance(contexts,NativeContexts) and contexts.private_chat else None
+            if private_chat and private_chat.private_request is not None:
+                from .private_diary import private_tools
+                kwargs=private_tools(kwargs,private_chat.private_request)
+            token=WIRE_SCOPE.set((own,structured,voice_tones,private_chat))
             started=time.perf_counter()
             nonce = contexts.nonce if isinstance(contexts, NativeContexts) else None
             try:
@@ -224,6 +291,7 @@ class ProviderContracts:
                         result = await chat(*args, **dict(kwargs, tool_choice='auto'))
             finally:WIRE_SCOPE.reset(token)
             if own:
+                turn_audit.observe_choice(nonce,result,kwargs.get("func_tool"))
                 if getattr(result,'tools_call_name',None):result.completion_text=''
                 usage=getattr(result, 'usage', None)
                 if usage and usage.input > 0:
@@ -248,6 +316,20 @@ class ProviderContracts:
                 overrides(payload,extra_body)
                 if self.closed:
                     return
+                if WIRE_SCOPE.get()[3]:
+                    config=getattr(provider,'provider_config',{})
+                    model=payload.get('model') or config.get('model')
+                    route=config.get('provider_source_id')
+                    switches={('aliyun-bailian','deepseek-v4.1-flash'):('enable_thinking',True),
+                              ('deepseek','deepseek-flash'):('thinking',{'type':'enabled'})}
+                    switch=switches.get((route,model))
+                    if switch:
+                        key,value=switch
+                        payload.pop(key,None)
+                        payload.pop('reasoning_effort',None)
+                        extra_body[key]=value
+                        extra_body['reasoning_effort']='low'
+                        self.private_low_requests+=1
                 budget=OUTPUT_BUDGET.get()
                 if WIRE_SCOPE.get()[1] and type(budget) is int and budget>0:
                     # AstrBot merges custom_extra_body after conversion. Override here,
@@ -272,7 +354,7 @@ class ProviderContracts:
                     result.is_chunk=False
                     yield result
                     return
-                token=WIRE_SCOPE.set((False,False,()))
+                token=WIRE_SCOPE.set((False,False,(),False))
                 try:
                     async for chunk in stream(*args,**kwargs):yield chunk
                 finally:WIRE_SCOPE.reset(token)
@@ -284,6 +366,10 @@ class ProviderContracts:
 
     def close(self):
         self.closed = True
+        if self.capture_adapter is not None:
+            module,original,wrapper=self.capture_adapter
+            if module.try_capture_follow_up is wrapper:module.try_capture_follow_up=original
+            self.capture_adapter=None
         if self.runner_adapter is not None:
             runner, methods = self.runner_adapter
             for name, (original, wrapper) in methods.items():

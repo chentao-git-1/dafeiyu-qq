@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>听澜的心情曲线</title>
+<style>
+  :root { color-scheme: light dark; --ink:#213836;--muted:#4f6464;--paper:#f8faf7;--line:#cbd8d2;--signal:#166c63;--point:#844c33; }
+  @media (prefers-color-scheme:dark) { :root { --ink:#e4efeb;--muted:#b3c8c1;--paper:#172522;--line:#42584f;--signal:#87d5bb;--point:#f1b28c; } }
+  * { box-sizing:border-box; }
+  body { margin:0;background:var(--paper);color:var(--ink);font:16px/1.55 "Source Sans 3","Microsoft YaHei",sans-serif; }
+  main { max-width:900px;margin:auto;padding:clamp(16px,4vw,40px); }
+  h1,h2,p { margin:0; } h1 {font-size:clamp(24px,4vw,34px);font-weight:650;}
+  header,.legend,.picker { display:flex;align-items:center;gap:12px;flex-wrap:wrap; }
+  header { justify-content:space-between; } .current { font-size:20px;margin-top:6px; }
+  .meta,.legend { color:var(--muted);font-size:14px; } .legend { margin:18px 0 4px; }
+  .legend i { color:var(--signal);font-style:normal; } .legend b { color:var(--point); }
+  canvas { display:block;width:100%;height:clamp(220px,32vw,300px); }
+  button,select { font:inherit;color:var(--ink);background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:6px 10px;max-width:100%; }
+  .picker { margin:18px 0 12px; } .detail {border-top:1px solid var(--line);padding-top:12px;overflow-wrap:anywhere;}
+  .detail h2 { font-size:18px;font-weight:600; } .detail p {margin-top:6px;}
+</style>
+</head>
+<body><main>
+  <header><h1>听澜的心情曲线</h1><button type="button" id="refresh">刷新</button></header>
+  <p id="current" class="current" role="status">读取中…</p>
+  <section id="panel" hidden>
+    <p class="meta" id="span"></p>
+    <p class="legend"><span><b>●</b> 已保存的分数</span><span><i>┄</i> 随时间回落</span><span>心情分 · 满分 100</span></p>
+    <canvas id="chart" role="img" aria-label="心情随北京时间的变化，记录详情可用下方列表选择"></canvas>
+    <label class="picker">查看记录 <select id="point"></select></label>
+    <div id="detail" class="detail" aria-live="polite"></div>
+  </section>
+</main>
+<script type="module">
+const el = id => document.getElementById(id);
+const chart = el("chart"), picker = el("point");
+const clock = new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
+const format = t => clock.format(new Date(t*1000));
+const score = value => Math.round(value);
+const kinds = {chat:"私聊原话",event:"鱼世界记录",world_go:"出行回执",world_do:"行动回执",world_say:"发言回执"};
+let data, points=[], marks=[];
+function text(parent,tag,value) {
+  const node=document.createElement(tag);node.textContent=value;parent.append(node);
+}
+function select(index) {
+  picker.value=String(index);
+  const p=points[index],detail=el("detail");
+  detail.replaceChildren();
+  if (!p) return;
+  if (p.current) {
+    text(detail,"h2",format(p.at)+"　当前 "+data.current+" 分 · "+data.tone);
+    if (data.points.length===0) text(detail,"p","这里会显示以后保存的心情变化。");
+  } else if (p.before==null) {
+    text(detail,"h2",format(p.at)+"　留存起点 "+score(p.after)+" 分");
+    text(detail,"p","旧记录只保存了当时的分数。");
+  } else {
+    text(detail,"h2",format(p.at)+"　"+score(p.before)+" → "+score(p.after)+" 分");
+    for (const s of p.sources) text(detail,"p",s.tone+" · "+(kinds[s.kind]||"记录")+"　"+(s.text||"原话目前不可回看"));
+  }
+  draw();
+}
+function draw() {
+  if (!data || !points.length) return;
+  const w=chart.clientWidth,h=chart.clientHeight;if (!w||!h) return;
+  const ratio=window.devicePixelRatio||1;
+  chart.width=Math.round(w*ratio);chart.height=Math.round(h*ratio);
+  const g=chart.getContext("2d");g.setTransform(ratio,0,0,ratio,0,0);
+  const css=getComputedStyle(document.documentElement),color=k=>css.getPropertyValue("--"+k).trim();
+  const left=35,right=w-12,top=16,bottom=h-36;
+  const first=Math.min(points[0].at,data.now-60),last=data.now;
+  const values=[data.baseline,...points.flatMap(p=>p.before==null?[p.after]:[p.after,p.before])];
+  const lo=Math.max(0,Math.floor((Math.min(...values)-3)/5)*5),hi=Math.min(100,Math.ceil((Math.max(...values)+3)/5)*5);
+  const x=t=>left+(t-first)/(last-first)*(right-left);
+  const y=v=>bottom-(v-lo)/(hi-lo)*(bottom-top);
+  function line(x1,y1,x2,y2,stroke,dash=[],width=1) {
+    g.strokeStyle=stroke;g.setLineDash(dash);g.lineWidth=width;
+    g.beginPath();g.moveTo(x1,y1);g.lineTo(x2,y2);g.stroke();
+  }
+  g.font="12px sans-serif";g.fillStyle=color("muted");g.textAlign="right";
+  const step=hi-lo>40?20:hi-lo>20?10:5;
+  for(let v=Math.ceil(lo/step)*step;v<=hi;v+=step) {
+    line(left,y(v),right,y(v),color("line"));g.fillText(String(v),left-6,y(v)+4);
+  }
+  const ticks=w<480?2:4;
+  for(let i=0;i<ticks;i++) {
+    const f=i/(ticks-1),t=first+(last-first)*f;
+    g.textAlign=i===0?"left":i===ticks-1?"right":"center";g.fillText(format(t),x(t),bottom+22);
+  }
+  marks=[];
+  points.forEach((point,i)=>{
+    const prev=points[i-1],t=point.at;
+    if (prev && point.continuous && t>=prev.at) {
+      const decay=u=>data.baseline+(prev.after-data.baseline)*Math.pow(.5,(u-prev.at)/data.half_life);
+      g.beginPath();g.setLineDash([4,4]);g.strokeStyle=color("signal");g.lineWidth=2;
+      const n=Math.max(2,Math.ceil((x(t)-x(prev.at))/7));
+      for(let j=0;j<=n;j++){
+        const u=prev.at+(t-prev.at)*j/n;
+        if(j===0)g.moveTo(x(u),y(decay(u)));else g.lineTo(x(u),y(decay(u)));
+      }
+      g.stroke();
+    }
+    if (point.before!=null && !point.current) line(x(t),y(point.before),x(t),y(point.after),color("point"),[],2);
+    const cy=y(point.current && prev && point.continuous?
+      data.baseline+(prev.after-data.baseline)*Math.pow(.5,(t-prev.at)/data.half_life):point.after);
+    g.fillStyle=point.current?color("signal"):color("point");g.setLineDash([]);
+    g.beginPath();g.arc(x(t),cy,String(i)===picker.value?6:3.5,0,Math.PI*2);g.fill();
+    marks.push({x:x(t),y:cy});
+  });
+}
+chart.addEventListener("click",event=>{
+  if(!marks.length)return;
+  const rect=chart.getBoundingClientRect(),x=event.clientX-rect.left,y=event.clientY-rect.top;
+  const ds=marks.map(m=>Math.hypot(m.x-x,m.y-y)),min=Math.min(...ds);
+  if(min<28)select(ds.indexOf(min));
+});
+picker.addEventListener("change",()=>select(Number(picker.value)));
+new ResizeObserver(draw).observe(chart);
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change",draw);
+async function load() {
+  el("refresh").disabled=true;
+  try {
+    const bridge=window.AstrBotPluginPage;await bridge.ready();data=await bridge.apiGet("mood-history");
+    if(!data.available)throw Error("请先确认鱼世界已绑定私聊。");
+    points=[...data.points,{at:data.now,after:data.current,current:true,continuous:data.tail}];
+    picker.replaceChildren();
+    points.forEach((p,i)=>picker.add(new Option(format(p.at)+"　"+(p.current?"当前":p.before==null?"起点":p.sources.map(s=>s.tone).join("、")),String(i))));
+    el("current").textContent=data.current+" / 100　"+data.tone;
+    el("span").textContent="北京时间　"+format(points[0].at)+" 至 "+format(data.now);
+    el("panel").hidden=false;
+    select(data.points.length?data.points.length-1:0);
+  } catch(error) {
+    data=null;points=[];marks=[];el("panel").hidden=true;
+    el("current").textContent=error.message||"暂时读不到心情记录。";
+  } finally { el("refresh").disabled=false; }
+}
+el("refresh").addEventListener("click",load);load();
+</script></body></html>

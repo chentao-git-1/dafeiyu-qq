@@ -1,4 +1,5 @@
 """Content-free telemetry must distinguish a prepared turn from a confirmed primary request."""
+import copy
 import json
 from types import SimpleNamespace
 import unittest
@@ -8,6 +9,7 @@ import test_cognition  # Load the same framework/plugin namespace as the native 
 from dafeiyu.dialogue.generation import request_contract
 from data.plugins.dafeiyu_dialogue import turn_audit as audit
 from data.plugins.dafeiyu_dialogue.provider_contract import constrain_payload
+from data.plugins.dafeiyu_dialogue.prompt_cache import DIALOGUE_DATA
 from data.plugins.dafeiyu_dialogue.world_activity import add_packet
 
 
@@ -75,6 +77,58 @@ class WorldTurnAudit(unittest.TestCase):
         self.assertIn("json=0 mood=1 world=0 prepared_mood=1 prepared_world=1 mood_mode=baseline", self.log[1])
         self.event.set_extra("dafeiyu_generation_valid", True)
         audit.finish(self.event)
+
+    def test_wake_references_the_actual_input_without_losing_history_or_tools(self):
+        wake="鱼世界的本轮通知\n一条  原文 <带标记>"
+        spoken="之前  说过的话\n换行和空格也保留"
+        packet={"current_human_source":{"speaker_qq":"bound","text":wake,"group":False},
+                "memory":[{"plan":"周末见面","name":"<朋友>"}]}
+        section=("<!-- BEGIN_DAFEIYU_DIALOGUE_V2 -->\npolicy"+DIALOGUE_DATA+
+                 json.dumps(packet,ensure_ascii=False).replace("<","\\u003c")+"\n<!-- END_DAFEIYU_DIALOGUE_V2 -->")
+        req=request_contract("",{},True,nonce=self.nonce)+"\n"+section
+        history=[{"role":"system","content":req},{"role":"user","content":"早些时候"},
+                 {"role":"assistant","content":spoken},
+                 {"role":"assistant","tool_calls":[{"id":"r"}],"content":None},
+                 {"role":"tool","tool_call_id":"r","content":"原生回执"}]
+        for rich in (False,True):
+            raw=wake+"\n<system_reminder>当前时间</system_reminder>"
+            current=[{"type":"text","text":raw}] if rich else raw
+            source={"messages":[*history,{"role":"user","content":current}],"tools":[{"name":"world_do"}]}
+            ordinary=copy.deepcopy(source)
+            constrain_payload(ordinary,True)
+            candidate=copy.deepcopy(source)
+            audit.arm(self.event,self.nonce)
+            with audit.provider_attempt(self.nonce):
+                constrain_payload(candidate,True)
+            a=ordinary["messages"];b=candidate["messages"]
+            self.assertEqual([r["role"] for r in a],[r["role"] for r in b])
+            self.assertEqual(a[:2],b[:2])
+            self.assertEqual(a[3:-1],b[3:-1])
+            self.assertEqual(json.loads(a[2]["content"]),json.loads(b[2]["content"]))
+            self.assertEqual(json.loads(b[2]["content"])["reply"],spoken)
+            self.assertLess(len(b[2]["content"]),len(a[2]["content"]))
+            self.assertEqual(candidate["tools"],source["tools"])
+            text="".join(audit._text_parts(b[-1]["content"]))
+            self.assertTrue(text.startswith(raw))
+            body=text.split("<!-- BEGIN_DAFEIYU_DIALOGUE_V2 -->\n",1)[1].split("\n<!-- END_",1)[0]
+            actual=json.loads(body)
+            self.assertEqual(actual["memory"],packet["memory"])
+            self.assertNotIn("current_human_source",actual)
+            self.assertEqual(actual["current_event_source"]["kind"],"fishworld_wake")
+            self.assertEqual(source["messages"][-1]["content"],current)
+            with audit.provider_attempt(self.nonce):
+                audit.observe_payload(candidate,{})
+            self.assertIn("wake_ref=1",self.log[-1])
+            self.event=Event()
+        for content,nonce,private in ((wake,None,False),(wake+"外部追加文字",self.nonce,False),
+                                     (wake[:-1],self.nonce,False),(wake,self.nonce,True)):
+            audit.arm(self.event,self.nonce)
+            data={"messages":[*history,{"role":"user","content":content}]}
+            with audit.provider_attempt(nonce):
+                constrain_payload(data,True,private_chat=private)
+            out="".join(audit._text_parts(data["messages"][-1]["content"]))
+            self.assertIn('"current_human_source"',out)
+            self.assertNotIn('"current_event_source"',out)
 
     def test_no_observation_failed_call_and_internal_retry_are_not_confirmed(self):
         payload = self.project()

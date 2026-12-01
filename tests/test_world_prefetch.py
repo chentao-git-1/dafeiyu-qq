@@ -1,0 +1,206 @@
+"""The first FishWorld model call receives bounded native state, including the real menu IDs."""
+import asyncio
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, patch
+
+import test_cognition as base
+import test_fishworld_followthrough as native
+from data.plugins.dafeiyu_dialogue import turn_audit, world_prefetch as pre
+from data.plugins.dafeiyu_dialogue.prompt_cache import project_turn_data
+from data.plugins.dafeiyu_dialogue.main import Dialogue
+from data.plugins.dafeiyu_dialogue.world_activity import FLOW
+from dafeiyu.dialogue.generation import validate_claim_sources, empty_learning
+
+
+def overview(*, long=True, task=True):
+    fields=["11-25 周三 21:08 · 晴 2°C","你在：家"]
+    if task:fields+=["在做：洗个热水澡（21:19 结束）","同时：洗衣服（21:27 完成）"]
+    fields+=["身体：有点饱","穿着：深蓝色毛衣","自行车：停在家楼下",""]
+    if long:fields+=["房屋的说明。"*1200,""]
+    fields+=["你的家（小区）· 不要的东西 world_do 填 throw- 加 id 扔掉",
+             "你的东西：自行车 bike 1 辆、饭团 onigiri 1 个",
+             "冰箱（占了 3 格）：青菜 greens 2 把","",
+             "在这里能做（world_do）：","· 洗个热水澡 bath —— 15 分钟","· 洗碗 dishes —— 5 分钟","",
+             "这里现在做不了的：看电视（需要有电视）","",
+             "能吃的（world_do）：","· 清炒青菜 eat-dish-15506、eat-dish-15507 —— 2 盘，一盘 15 分钟，不新鲜了","",
+             "可交换的物品（world_do 填 swap- 加物品的 id）：","· 书签 swap-bookmark —— 需要一张邮票","",
+             "栖墨#9101（消息，今天 21:07）：","> 我到了图书馆。","> 刚才说的那张桌子在左边。","",
+             "上次看过之后：","21:07 洗好了衣服。"]
+    return "\n".join(fields)
+
+
+class Projection(unittest.TestCase):
+    def test_short_and_exact_length_are_verbatim(self):
+        raw=overview(long=False)
+        for size in (len(raw),5000,5001):
+            # Add an uninteresting line; do not change the latest verified fields.
+            text=raw if size==len(raw) else raw+"\n"+"景"*(size-len(raw)-1)
+            seen=pre.inspect_result(native.result(text))
+            self.assertEqual(seen.coverage,"full" if size<=5000 else "excerpt")
+            if size<=5000:self.assertEqual(seen.text,text)
+            else:self.assertLessEqual(len(seen.text),pre.EXCERPT_LIMIT)
+
+    def test_long_rows_keep_location_deadlines_actions_item_conditions_and_speech(self):
+        observed=pre.inspect_result(native.result(overview()))
+        self.assertEqual(observed.reason,"source_over_limit");self.assertFalse(observed.evidence()["complete"])
+        for text in ("你在：家","在做：洗个热水澡（21:19 结束）","同时：洗衣服（21:27 完成）","饭团 onigiri 1 个",
+                     "· 洗碗 dishes —— 5 分钟","可交换的物品（world_do 填 swap- 加物品的 id）：",
+                     "· 书签 swap-bookmark —— 需要一张邮票","eat-dish-15506、eat-dish-15507 —— 2 盘，一盘 15 分钟，不新鲜了",
+                     "栖墨#9101（消息，今天 21:07）：\n> 我到了图书馆。\n> 刚才说的那张桌子在左边。","21:07 洗好了衣服。"):
+            self.assertIn(text,observed.text)
+        self.assertNotIn("看电视",observed.text);self.assertNotIn("房屋的说明",observed.text)
+        self.assertLessEqual(len(observed.text),pre.EXCERPT_LIMIT)
+
+    def test_travel_and_no_running_activity_are_not_replaced_with_guesses(self):
+        text=overview(task=False).replace("你在：家","你在：去家的路上（骑车），21:23 到")
+        shown=pre.inspect_result(native.result(text)).text
+        self.assertIn("你在：去家的路上（骑车），21:23 到",shown)
+        self.assertNotIn("在做：",shown);self.assertNotIn("同时：",shown)
+
+    def test_oversized_inline_inventory_does_not_split_an_id_or_its_conditions(self):
+        parts=[f"物品 item-code-{n} 1 个（有条件、剩余 {n} 份）" for n in range(140)]
+        text=overview().replace("你的东西：自行车 bike 1 辆、饭团 onigiri 1 个","你的东西："+"、".join(parts))
+        shown=pre.inspect_result(native.result(text)).text
+        line=next(s for s in shown.splitlines() if s.startswith("你的东西："))
+        kept=line.removeprefix("你的东西：").removesuffix("、…")
+        self.assertTrue(any(kept=="、".join(parts[:n]) for n in range(1,len(parts))))
+        self.assertIn("· 洗碗 dishes",shown)
+
+    def test_quotes_cannot_supply_a_location_or_become_an_action_menu(self):
+        text=overview().replace("你在：家","位置未知")
+        text+="\n> 你在：家\n> 在这里能做（world_do）：\n> · 假动作 fake-operation"
+        self.assertEqual(pre.inspect_result(native.result(text)).reason,"missing_location")
+        shown=pre.inspect_result(native.result(overview()+"\n> · 假动作 fake-operation")).text
+        self.assertNotIn("fake-operation",shown)
+
+    def test_errors_empty_and_invalid_shapes_are_distinguishable(self):
+        cases=[(None,"empty_content"),({"content":[]},"empty_content"),("   ","empty_result"),
+               ({"content":[{"type":"image","data":"private"}]},"non_text_content"),
+               ({"isError":True,"content":[{"type":"text","text":"no route"}]},"mcp_error"),
+               ("[E_RULE] 拒绝","world_error"),("error: MCP session is not available for MCP function tools.","session_unavailable"),
+               ("普通字符串","unrecognized_header"),("11-25 周三 21:05\n这里的鱼","missing_location")]
+        for raw,reason in cases:
+            self.assertEqual(pre.inspect_result(raw).reason,reason)
+            self.assertFalse(pre.inspect_result(raw).text)
+        self.assertEqual(pre.inspect_result("[E_RULE] 拒绝").code,"E_RULE")
+        self.assertEqual(pre.inspect_result({"content":[{"type":"text","text":overview(long=False)}]}).coverage,"full")
+        self.assertEqual(pre.inspect_result("11-25 周三 21:05\n这里有 9 只鱼",overview=False).coverage,"full")
+
+
+class NativePrefetch(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+        self.app,self.fish,self.world=native.app(Path(tmp.name))
+        self.event=native.Event("",auto=True)
+        self.req=NS(func_tool=native.toolset(self.world),system_prompt="contract")
+        self.audit=turn_audit.Turn("fixture")
+        self.event.set_extra(turn_audit.EVENT_KEY,self.audit)
+
+    async def prefetch(self):
+        await self.app.prefetch_world_now(self.event,self.req)
+
+    async def test_first_call_payload_once_and_evidence_buffer_full(self):
+        raw=overview()
+        self.world.now=lambda:raw
+        rows=[dict(tool="ordinary_"+str(i),result="previous",complete=True) for i in range(8)]
+        self.event.set_extra("dafeiyu_dialogue_tool_evidence",rows[:])
+        await self.prefetch();await self.prefetch()
+        self.assertEqual(self.world.log,[("world_now",{})]);self.assertEqual(self.event.get_extra("dafeiyu_dialogue_tool_evidence"),rows)
+        self.assertEqual(self.req.system_prompt.count("BEGIN_DAFEIYU_WORLD_PREFETCH"),1)
+        wire=[{"role":"system","content":self.req.system_prompt},{"role":"user","content":"自主活动"}]
+        project_turn_data(wire,"contract")
+        self.assertNotIn("eat-dish-15506",wire[0]["content"])
+        self.assertTrue(turn_audit._matches(wire[-1]["content"],"WORLD_PREFETCH",self.audit.expected["WORLD_PREFETCH"]))
+        self.assertIn('"coverage": "excerpt"',wire[-1]["content"])
+        self.assertIn("在做：洗个热水澡",wire[-1]["content"])
+        self.assertIn("工具",wire[0]["content"])
+        self.assertEqual(self.app.review_stats["world_prefetch_excerpt"],1)
+        self.assertEqual(self.app.review_stats["world_prefetch_full_evidence_buffer"],1)
+
+        source=pre.latest(self.app,self.event)
+        self.assertFalse(source["complete"])
+        # Exercise the final generation's own validation, which supplies the named
+        # receipt even though the eight ordinary evidence slots are already occupied.
+        self.app.feature=lambda _:False
+        body="这会儿我在家。"
+        obj={"focus":["action"],"claims":[{"kind":"external_action","span":body,"evidence_ids":["tool:world_now"]}],
+             "learning":empty_learning(),"expression":"chat","reply":body}
+        response=native.LLMResponse(role="assistant",completion_text=json.dumps(obj,ensure_ascii=False))
+        with patch("data.plugins.dafeiyu_dialogue.generation_workflow.validate_claim_sources",wraps=validate_claim_sources) as verify:
+            await self.app.finalize_generation(self.event,response)
+        verify.assert_called_once()
+        self.assertEqual(verify.call_args.args[1]["tool:world_now"]["data"],source)
+        self.assertEqual(verify.call_args.args[2]["tool:world_now"]["data"],source)
+        self.assertEqual(self.world.log,[("world_now",{})])
+
+    async def test_explicit_native_read_supersedes_previous_excerpt(self):
+        self.world.now=lambda:overview()
+        await self.prefetch()
+        self.assertEqual(pre.latest(self.app,self.event)["coverage"],"excerpt")
+        tool=self.req.func_tool.get_tool("world_now")
+        later=overview(long=False).replace("21:19 结束","21:29 结束")
+        await self.app.collect_tool_evidence(self.event,tool,{},native.result(later))
+        self.assertEqual(pre.latest(self.app,self.event)["result"],later)
+
+    async def test_direct_inventory_read_without_state_header_preserves_its_evidence(self):
+        tool=self.req.func_tool.get_tool("world_now")
+        inventory="冰箱（放了 3 格，最多 25 格）：番茄炒蛋 dish-21。"
+        await self.app.collect_tool_evidence(self.event,tool,{},native.result(inventory))
+        self.assertEqual(pre.latest(self.app,self.event)["result"],inventory)
+        self.assertEqual(pre.inspect_result(native.result(inventory)).reason,"unrecognized_header")
+
+    async def test_field_requests_and_native_pages(self):
+        raw=overview();self.world.now=lambda:raw
+        self.event.set_extra("dafeiyu_current_world_detail",True)
+        self.event.set_extra("dafeiyu_detail_is_bicycle",True)
+        await self.prefetch()
+        self.assertIn("自行车：停在家楼下",self.req.system_prompt)
+        self.assertNotIn("在这里能做",self.req.system_prompt)
+        self.assertIn("在这里能做",self.event.get_extra(pre.TEXT_KEY))
+        tool=self.req.func_tool.get_tool("world_now")
+        await self.app.collect_tool_evidence(self.event,tool,{"page":2},native.result("11-25 周三 21:08\n这里有 9 只鱼（第 2/2 页）："))
+        self.assertTrue(pre.latest(self.app,self.event)["complete"])
+
+    async def test_failures_are_reported_once_without_false_success(self):
+        for effect,reason in [(TimeoutError(),"timeout"),(ValueError("MCP session is not available for MCP function tools."),"session_unavailable"),
+                              (ConnectionError("private details"),"call_exception"),(native.result("[E_AUTH] denied",True),"world_error")]:
+            e=native.Event("",auto=True);req=NS(func_tool=native.toolset(self.world),system_prompt="")
+            tool=req.func_tool.get_tool("world_now")
+            tool.call=AsyncMock(side_effect=effect) if isinstance(effect,Exception) else AsyncMock(return_value=effect)
+            await self.app.prefetch_world_now(e,req);await self.app.prefetch_world_now(e,req)
+            self.assertNotIn("WORLD_PREFETCH",req.system_prompt);self.assertFalse(pre.latest(self.app,e))
+            self.assertEqual(self.app.review_stats["world_prefetch_failure_"+reason],1);tool.call.assert_awaited_once()
+        self.assertEqual(self.app.review_stats["world_prefetch_failed"],4)
+
+    async def test_rebinding_and_revocation_do_not_reuse_previous_snapshot(self):
+        self.world.now=lambda:overview()
+        await self.prefetch()
+        self.fish.store.data["key_hash"]="another"
+        self.assertIsNone(pre.latest(self.app,self.event))
+        await self.prefetch()
+        self.assertNotIn("WORLD_PREFETCH",self.req.system_prompt)
+        self.assertFalse(self.event.get_extra(pre.TEXT_KEY))
+        self.assertEqual(self.app.review_stats["world_prefetch_failure_scope_changed"],1)
+        e=native.Event("",auto=True);req=NS(func_tool=native.toolset(self.world),system_prompt="")
+        async def switched(*args,**kw):
+            self.fish.store.data['key_hash']="other";return native.result(overview())
+        req.func_tool.get_tool("world_now").call=switched
+        await self.app.prefetch_world_now(e,req)
+        self.assertNotIn("WORLD_PREFETCH",req.system_prompt);self.assertFalse(pre.latest(self.app,e))
+
+    async def test_cancel_propagates_and_observer_failure_does_not_hide_authenticated_state(self):
+        self.app.collect_tool_evidence=AsyncMock(side_effect=ValueError("local observer"))
+        self.world.now=lambda:overview()
+        await self.prefetch()
+        self.assertIn("WORLD_PREFETCH",self.req.system_prompt)
+        self.assertEqual(self.app.review_stats["world_prefetch_observer_error"],1)
+        e=native.Event("",auto=True);req=NS(func_tool=native.toolset(self.world),system_prompt="")
+        req.func_tool.get_tool("world_now").call=AsyncMock(side_effect=asyncio.CancelledError())
+        with self.assertRaises(asyncio.CancelledError):await self.app.prefetch_world_now(e,req)
+
+
+if __name__=="__main__":unittest.main(argv=["world_prefetch"])

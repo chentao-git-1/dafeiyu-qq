@@ -56,6 +56,7 @@ class DafeiyuRuntime(Star):
     def __init__(self, context: Context):
         super().__init__(context)
         self.flow = ChatFlow(on_merge=merge_voice_tones)
+        self.flow.stats["standalone_world_wakes"] = 0
         self.health_task = None
         self.pulse_task = None
         self.original_execute = PipelineScheduler.execute
@@ -383,10 +384,18 @@ class DafeiyuRuntime(Star):
                 return
         self.replies.admit(event)
         key = event.unified_msg_origin + "|" + str(event.get_sender_id())
-        epoch = self.flow.observe(key, getattr(event.message_obj, "message_id", None))
+        # FishWorld deliberately reuses the owner's QQ session. Its event marker
+        # comes from the dispatcher and cannot be set by quoting text in QQ.
+        world_wake = bool(event.get_extra("fishworld_wake_id"))
+        if world_wake:
+            key += "|fishworld"
+        message_id = getattr(event.message_obj, "message_id", None)
+        epoch = self.flow.observe(key, message_id)
         if epoch is None:
             event.stop_event()
             return
+        if world_wake:
+            self.flow.stats["standalone_world_wakes"] = self.flow.stats.get("standalone_world_wakes", 0) + 1
         event.set_extra("dafeiyu_flow_key", key)
         event.set_extra("dafeiyu_flow_epoch", epoch)
         text = str(event.message_str or "").strip()
@@ -437,7 +446,10 @@ class DafeiyuRuntime(Star):
             not isinstance(part, (Plain, At)) for part in event.get_messages()
         ):
             return
-        combined = await self.flow.collect(key, event, text)
+        # Each wake has its own completion callback. Keep it intact even if two
+        # wakes arrive while the owner's consecutive messages are being combined.
+        burst_key = (key, message_id) if world_wake else key
+        combined = await self.flow.collect(burst_key, event, text)
         if combined is None:
             event.stop_event()
             return

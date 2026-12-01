@@ -5,6 +5,8 @@ import re
 import time
 
 from .self_mood import apply_feelings, audience, mood_view
+from . import mood_history
+from .intentions import Intentions
 
 
 def valid_photo(row):
@@ -37,7 +39,7 @@ def valid_shares(rows):
                     and type(r["stamp"]) in (int,float) and math.isfinite(r["stamp"]) for r in rows))
 
 
-class Followthrough:
+class Followthrough(Intentions):
     def follow_scope(self,event):
         if self.storage_error or not self.store or not self.config.get("enabled",True) or not event.is_private_chat():
             return None
@@ -87,18 +89,39 @@ class Followthrough:
     async def update_feelings(self, event, scope, turn, changes):
         async with self.lock:
             if not scope or self.mood_scope(event)!=scope:
+                event.set_extra("dafeiyu_mood_write_result","scope_changed")
                 return False
             old=self.store.data.get("self_mood")
-            new = apply_feelings(old, turn, changes, time.time(), audience(event.unified_msg_origin))
+            now=time.time()
+            accepted=[]
+            new = apply_feelings(old, turn, changes, now, audience(event.unified_msg_origin),accepted=accepted)
             if new is None:
+                seen=(old or {}).get("seen",[])
+                duplicate=any(t==turn for _,t,_ in seen) or bool(changes) and all(
+                    isinstance(c,dict) and any(s==c.get("source") for _,_,s in seen) for c in changes)
+                event.set_extra("dafeiyu_mood_write_result","duplicate" if duplicate else "rejected")
                 return False
+            previous=self.store.data.get("mood_journal")
+            journal=mood_history.append(previous,scope,old,new,accepted,now)
             self.store.data["self_mood"]=new
+            self.store.data["mood_journal"]=journal
             try:
                 self.store.save()
             except Exception:
                 self.store.data["self_mood"]=old
+                self.store.data["mood_journal"]=previous
                 raise
+            event.set_extra("dafeiyu_mood_accepted",len(accepted))
             return True
+
+    def owner_mood_history(self, scope, cutoff=0):
+        if not self.store or self.storage_error or not self.config.get("enabled",True):
+            return None
+        state=self.store.data
+        b=state.get("binding") or {}
+        if not scope or b.get("group_id") or (b.get("umo"),state.get("key_hash"))!=scope:
+            return None
+        return mood_history.view(state,scope,time.time(),cutoff)
 
     async def change_photo(self,event,scope,expected,new):
         if not valid_photo(new):

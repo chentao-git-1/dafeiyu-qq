@@ -1,12 +1,33 @@
 """Select the private face reference only for an image depicting Tinglan."""
+import hashlib
 import re
 from pathlib import Path
 
 from dafeiyu.life.topic_context import world_profile
 from dafeiyu.media.drawing import framing
+from dafeiyu.media.drawing.drawing import DrawingError
 
 
 FACE_SHEET = "tinglan-face.jpg"
+CHARACTER = ("陈听澜是蓝紫色长发的女孩，微卷发丝细而有层次，轻薄的碎刘海，浅灰蓝偏紫的眼睛，"
+             "柔和的脸颊和小巧的下颌。合影中这些特征只属于听澜。")
+BODY_POSE = ("先按人物正在做的事安排身体的重心和支点，再画衣服。肩到肘、肘到腕的走向连贯，"
+             "袖口跟着前臂，手腕和手掌自然衔接。")
+PASSENGER_SEAT = ("普通椅面托住髋和大腿，静坐时小腿从座椅前沿自然垂下、脚底着地；"
+                  "若人物正在做别的动作或指定了姿势，按那一刻实际的支点来画。")
+FACE_REQUEST = re.compile(r"(?:脸部|面部|五官|脸型|人脸|长相)(?:的)?参考(?:图|照)?|"
+                          r"(?:按|用|照着|沿用|对照)[^，。！？\n]{0,12}(?:参考图|参考照)(?:里|中|上)?的?(?:脸|五官|长相)")
+SELFIE_REQUEST = re.compile(r"自拍|对镜(?:拍|照)|\bselfie\b", re.I)
+SELFIE_ACTION = re.compile(r"(?:(?:陈)?听澜|她)?(?:[侧側]身|伸手|单手|另?一只手|另?一手)*"
+                           r"(?:[举舉抬拿握](?:着|著|起|高)?(?:自己的)?手[机機])(?:朝向自己|对着自己)?自拍(?:照)?")
+SEATED_WINDOW = re.compile(r"坐(?:在|于)?[^，,。；;！？!?\n]{0,24}(?:车窗|靠窗的?座[位椅])|"
+                           r"(?:车窗边|靠窗的?座[位椅])(?:上|旁)?坐着")
+WINDOW_REST = re.compile(r"另(?:一只|一)?手(?:轻轻|随意)?(?:扶着?|搭在|搁在|撑在)(?:车)?窗(?:边|沿|框)(?:上)?")
+WINDOW_ACTION = re.compile(r"(?<!随)手(?!机)|手腕|手臂|肘|(?:扶|搭|撑|推|拉|开|关|趴|摸|搁)[^，,。；;！？!?\n]{0,8}窗|"
+                           r"窗(?:边|沿|框)[^，,。；;！？!?\n]{0,8}(?:手|腕|肘|胳膊)")
+SPECIAL_SEAT = re.compile(r"抱膝|盘腿|跷腿|翘腿|蜷腿|抬腿|抬脚")
+CLOSE_CROP = re.compile(r"特写|近景|近照|半身|只拍.{0,5}脸|衣着(?:细节)?留在[^。\n]{0,12}外")
+PHONE_IN_FRAME = re.compile(r"镜子|镜面|对镜|自拍的(?:样子|过程|人)|正在自拍|举着手机的样子")
 OFF_CAMERA = re.compile(r"不露脸|不露出脸|只(?:拍|有|见)背影|纯风景|空镜头|听澜(?:本人)?不(?:出|入)镜|"
                         r"画面(?:中|里)?(?:无人|没有人物)|(?:不拍|不要|不需要)(?:自拍|人像|人物)")
 ON_CAMERA = re.compile(r"^(?:一张|随手|日常|对镜)?(?:自拍|自画像)|"
@@ -16,35 +37,167 @@ ON_CAMERA = re.compile(r"^(?:一张|随手|日常|对镜)?(?:自拍|自画像)|"
                        r"(?:拍|画|看)(?:一张|张)?(?:听澜|我自己)(?:的样子|本人)|"
                        r"\b(?:portrait|selfie|profile) of (?:Chen )?Tinglan\b", re.I)
 
+LENS_GREETING = re.compile(
+    r"(?:(?:陈)?听澜|她)?(?:微微|轻轻|稍稍)?"
+    r"(?:(?:歪|偏|侧|转|回|抬)(?:着|过|起)?头|侧(?:着|过)?脸|抬眼|抬眸)?"
+    r"(?:(?P<expression>眼睛弯弯|眼睛半睁着带睡意|(?:表情|神情)[\u4e00-\u9fff]{1,8}?)地?)?"
+    r"(?:看[向着]?|望[向着]?|对着?|冲着?|朝[着向]?)(?:手机|相机)?镜头"
+    r"(?:微微一笑|微笑|一笑|笑(?:着|了|起来|一下)?)?"
+)
+SHOT_CLAUSE = re.compile(r"([^，,。；;！？!?\n]+)([，,。；;！？!?]?)")
+VIEWS = (
+    "人物在画面右侧，关注的对象在画面左侧；从能看见她朝画面左边望过去的位置取景。",
+    "人物在画面左侧，关注的对象在画面右侧；从能看见她朝画面右边望过去的位置取景。",
+    "从她关注的对象附近朝她取景，让物件在前景、人物在纵深处，脸接近正面，目光落向那个对象。",
+)
+
+
+def choose_view(previous: str, scene: str) -> str:
+    choices = [view for view in VIEWS if view not in previous] or list(VIEWS)
+    seed = hashlib.blake2s((scene + previous[:80]).encode("utf-8")).digest()
+    return choices[int.from_bytes(seed[:4], "big") % len(choices)]
+
+
+def free_view(scene: str, request: str, pose: str) -> bool:
+    if requested_direction(request, pose) or re.search(r"自拍|合影|头像|正脸|正面|侧脸|背影|对镜|不露脸", request):
+        return False
+    current = scene.rpartition("\n本轮完整画面描述：")[-1]
+    if current != scene and not re.search(r"再拍|再来一张|换.{0,3}(?:角度|机位)", request):
+        return False
+    return not re.search(r"[左右][边侧方]|[朝向往][左右]|画面[偏靠]?[左右]|合影|背影|正面照", request + "\n" + current)
+
+
+def specifically_requested(request: str, pattern: re.Pattern) -> bool:
+    selected = False
+    for clause, _ in SHOT_CLAUSE.findall(request):
+        match = pattern.search(clause)
+        if match:
+            negated = r"不必|不要|不用|不需|无需|无须|别|不想|避免|取消"
+            selected = (not re.search(negated, clause[:match.start()])
+                        and not clause[:match.start()].endswith("不")
+                        and not re.match(negated + r"|算了", clause[match.end():].lstrip()))
+    return selected
+
+
+def requested_direction(request: str, quote: str) -> str:
+    quote = quote.strip() if isinstance(quote, str) else ""
+    if len(quote) > 160 or quote not in request:
+        quote = ""
+    for words, _ in SHOT_CLAUSE.findall(request):
+        words = words.strip()
+        # Keep the user's negation when the planner quoted only part of a direction.
+        if quote and quote in words and len(words) <= 160:
+            return words
+        if not quote and len(words) <= 32 and LENS_GREETING.search(words):
+            return words
+    return quote
+
+
+def candid_scene(description: str, request: str, selfie: bool) -> str:
+    """Remove stand-alone camera greetings added by the planner, preserving the actual scene."""
+    prior, marker, current = description.rpartition("\n本轮完整画面描述：")
+    remove_phone = not PHONE_IN_FRAME.search(request) and any(
+        SELFIE_ACTION.fullmatch(words.strip()) for words, _ in SHOT_CLAUSE.findall(current))
+    posing = any(LENS_GREETING.fullmatch(words.strip()) for words, _ in SHOT_CLAUSE.findall(current))
+    casual_seated = (not marker and not selfie and SEATED_WINDOW.search(current)
+                     and not specifically_requested(request, WINDOW_ACTION)
+                     and not SPECIAL_SEAT.search(current + request))
+    last_was_phone = False
+
+    def keep_scene(match):
+        nonlocal last_was_phone
+        original, punctuation = match.groups()
+        clause = original.strip()
+        follows_phone = last_was_phone
+        last_was_phone = bool(remove_phone and SELFIE_ACTION.fullmatch(clause))
+        if last_was_phone:
+            return ""
+        # The second hand was staged for the discarded selfie. Keep purposeful
+        # actions such as opening the window, holding a book or steadying a bag.
+        if follows_phone and casual_seated and WINDOW_REST.fullmatch(clause):
+            rest = "她安稳地坐在座面上，空闲的手顺着前臂松松放在大腿上"
+            if not CLOSE_CROP.search(current + request):
+                rest += ("。从过道取能交代完整坐姿的中远景，取景下沿在鞋底以下。"
+                         "双肘、两个袖口、两只手掌和手指完整入画；座垫前沿在膝后，小腿自然垂下，鞋底落在车厢地面")
+            return rest + punctuation
+        if posing and re.fullmatch(r"(?:一只手|一手|单手)?(?:托|撑)(?:着|住)?(?:脸|腮|下巴)", clause) and not re.search(r"托腮|托脸|撑脸|下巴", request):
+            return ""
+        if not selfie and clause in {"自拍", "真实感自拍", "日常自拍", "随手自拍"}:
+            return "日常随拍" + punctuation
+        if not selfie and not marker and re.search(r"(?:中|时|里)的自拍(?:照)?$", clause):
+            return re.sub(r"自拍(?:照)?$", "随拍", clause) + punctuation
+        if remove_phone and clause.startswith("另一只手"):
+            return clause.removeprefix("另") + punctuation
+        greeting = LENS_GREETING.fullmatch(clause)
+        if greeting:
+            expression = greeting["expression"]
+            return expression + punctuation if expression else ""
+        return match[0]
+
+    return prior + marker + SHOT_CLAUSE.sub(keep_scene, current).rstrip("，, ")
+
+
+def face_in_frame(description: str, shows_face: bool | None, portrait: bool, request: str) -> bool:
+    if type(shows_face) is bool:
+        return shows_face
+    brief = description.partition("以这些听澜自己的作品为灵感：")[0]
+    for marker in ("\n爸爸指定的画面要求：", "\n本轮完整画面描述："):
+        _, found, current = brief.rpartition(marker)
+        if found and current.strip():
+            brief = current
+    return not OFF_CAMERA.search(brief) and (portrait or specifically_requested(request, FACE_REQUEST) or bool(ON_CAMERA.search(brief)))
+
 
 def photo_input(description: str, presentation: str, face_sheet: Path, *,
-               shows_face: bool | None = None, portrait: bool = False) -> tuple[str, Path | None]:
-    """Return the prompt and its matching attachment for one generation."""
+               shows_face: bool | None = None, portrait: bool = False, chat_request: str | None = None,
+               requested_pose: str = "", reference_request: str = "") -> tuple[str, Path | None]:
+    """Everyday photos use the character description. A likeness study can use the face sheet."""
     framing.image_facts(presentation)
-    if shows_face is not False and not face_sheet.is_file():
-        reference = framing.STORY_REFERENCE if presentation == "story_photo" else None
-        return framing.image_prompt(description, presentation), reference
+    source = chat_request if chat_request is not None else reference_request
+    match_face = specifically_requested(source, FACE_REQUEST)
+    shows_face = face_in_frame(description, shows_face, portrait, source)
 
-    if type(shows_face) is not bool:
-        # Older callers provide only a description. Prefer the current brief to
-        # the previous work, the post caption or the history quoted alongside it.
-        brief = description.partition("以这些听澜自己的作品为灵感：")[0]
-        for marker in ("\n爸爸指定的画面要求：", "\n本轮完整画面描述："):
-            _, found, current = brief.rpartition(marker)
-            if found and current.strip():
-                brief = current
-        shows_face = not OFF_CAMERA.search(brief) and (portrait or bool(ON_CAMERA.search(brief)))
+    if presentation == "story_photo" and shows_face and chat_request is not None:
+        pose = requested_direction(chat_request, requested_pose)
+        selfie = specifically_requested(chat_request, SELFIE_REQUEST)
+        description = candid_scene(description, chat_request, selfie)
+        if selfie and not PHONE_IN_FRAME.search(chat_request):
+            description += "\n从她自己手机的前置摄像头取景，拍摄用的手机在取景框外。"
+        if pose:
+            direction = "依照对方指定的拍法：" + pose
+        else:
+            direction = (
+                "抓住她正在做这件事的瞬间。取一个能看清动作和对象的角度，"
+                "她在看、拿或听什么，眼睛便落向那个人或物，头颈与肩顺势，表情来自当时的感受。"
+                "续改时保留对方指定沿用的细节；另拍一张可以取另一个瞬间。"
+            )
+        description += "\n本张取景：" + direction
 
     if presentation == "artwork" and not shows_face:
         return description, None
     style = ""
     if presentation == "story_photo":
         city = world_profile()["city"]["name"]
-        style = f"用细腻的二维手绘线条和柔和的明暗，画出{city}生活里的这一刻。"
+        style = (f"画一幅清透细腻的二维动画插画，用柔和的明暗和现场光线画出{city}生活里的这一刻。"
+                 "每个镜头从已描述的动作或景物里选一个视觉重点。沿用指定的角度和裁切；"
+                 "画面里有接触动作时，画清相接处的遮挡、受力或贴合。"
+                 "挑一处看得见的材质，用它在现场光线下的明暗表现质感，周围景物保持简洁。")
+        if shows_face:
+            style += BODY_POSE
+            current = description.rpartition("\n本轮完整画面描述：")[-1]
+            if SEATED_WINDOW.search(current) and not SPECIAL_SEAT.search(current + source):
+                style += PASSENGER_SEAT
+        if shows_face and not match_face:
+            return (style + CHARACTER + "由此刻的注意对象和相机位置决定头部转向、视线和面部透视。"
+                    "\n本次画面要求：" + description), None
     if shows_face:
+        if not face_sheet.is_file():
+            if match_face:
+                raise DrawingError("这次指定的听澜脸部参考图暂时不可用。", stage="preparing")
+            return description, None
         identity = (
             "参考页中的四张头像是同一个陈听澜。以上排睁眼正面和侧脸确定脸型、蓝紫色眼睛、"
-            "眉眼间距、鼻唇和下颌轮廓。下排的笑容与眨眼展示五官随表情的变化。"
+            "眉眼间距、鼻唇和下颌轮廓。参考页只用来认人，头的朝向、目光与表情由本张画面决定。"
             "右下的小图补充整体轮廓和蓝白鲸尾。合影中只有听澜使用这组五官。"
             "成图是一幅完整画面。本次描述决定表情、视角、服装、姿势、光线和背景。"
         )

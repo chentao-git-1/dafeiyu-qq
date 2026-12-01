@@ -61,7 +61,7 @@ def recent_errand(items,turn):
 
 
 async def read_world(f,name,args):
-    if name not in ("world_find","world_history","world_now"):
+    if name not in ("world_find","world_history","world_now","world_profile"):
         return ""
     tool=fish_tool(f.get("tools"),name)
     if not tool or binding_scope(f["context"],f["event"])!=f["scope"]:

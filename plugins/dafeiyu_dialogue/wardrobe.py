@@ -24,7 +24,8 @@ AFTER_MEAL=re.compile(r"(?:吃完|吃好了|饭后|吃过饭|吃了饭|扒(?:完
 LATER=re.compile(r"(?:等会|一会儿|晚点|稍后|待会|过会|明天|以后).{0,20}(?:换|拍|发.{0,4}图)|(?:换好|换完).{0,12}(?:拍|给你看)")
 SPOKEN_WEAR=re.compile(r"(?:我|身上|里面|里头|今天|裤子).{0,12}(?:穿着|穿的是|是|没换)|"
                        r"已经.{0,5}(?:换|穿)|换(?:好|上)(?:了|啦)|穿上(?:了|试)|(?:穿|换)成了|试穿了")
-COLOR=re.compile(r"(黑|白|灰|红|蓝|绿|黄|紫|粉|棕|橙|米)(?:色)?(?:加绒|厚|薄|休闲|宽松|工装|牛仔|棉布|长|短){0,3}(裤|裙)")
+_COLORS="黑白灰红蓝绿黄紫粉棕橙米"
+COLOR=re.compile(rf"([{_COLORS}])(?:色)?(?:加绒|厚|薄|休闲|宽松|工装|牛仔|棉布|长|短){{0,3}}(裤|裙)")
 REPAIRED=re.compile(r"(?:我(?:今天|刚才|刚|已经|只|亲自)*|后胎|车胎|轮胎|胎)(?:把.{0,5})?(?:补了|修了|补好|修好)|(?:修好|补好)了(?:后胎|车胎|轮胎)")
 PAST_PURCHASE=re.compile(r"(?:没(?:有)?(?:买|购入)|什么也没买|啥也没买)")
 PHOTO_DONE=re.compile(r"拍好(?:了|啦)|拍完(?:了|啦)|照片.{0,4}发(?:给你|出去|过去)了|(?:已经|刚刚?)(?:拍了|发了图)|图发了")
@@ -34,6 +35,7 @@ CHASE_PHOTO=re.compile(r"(?:照片|自拍|那张图)呢")
 REMINDER=re.compile(r"(?:别|不要)(?:又)?忘(?:了|记)?[^。！？!?]{0,25}(?:拍|照|图|给我看)")
 SELF_PHOTO=re.compile(r"自拍|你的照片|拍(?:个|张|一张)你自己|(?:看看|想看|看一眼|看一下)你(?:自己)?"
                       r"(?:[呀吧呗嘛呢啊哦啦\s]*(?:$|[，。！？,!?])|的?(?:脸|样子|穿搭|穿着)|"
+                      r"(?:上班|打工|工作)(?:时(?:候)?的样子|的样子|的照片)?(?:[呀吧呢啊\s]*(?:$|[，。！？,!?]))|"
                       r"(?:现在|这会儿|今天|在|坐在|躺在|站在)[^，。！？,!?]{0,12}(?:样子|模样))")
 
 
@@ -59,17 +61,34 @@ def photo_intent(text):
     return None
 
 
-def portrait_prompt(prompt,worn):
-    # The model still chooses composition and setting. The current outfit is the
-    # sole clothing description, including when an old drawing said otherwise.
-    pieces=re.split(r"[，,。；;\n]+",str(prompt or ""))
-    scene="，".join(p.strip() for p in pieces if p.strip() and not re.search(
-        r"毛衣|卫衣|棉服|睡衣|外套|衬[衣衫]|(?:长|短|牛仔|白|黑|灰)裤|裙子|拉链|身穿|穿着|上衣|下装",p))
-    if not worn.get("look"):
-        return ("陈听澜的自然自拍，以脸部近景取景，衣着细节留在画面外。"
-                +re.sub(r"(?:全身|腿和脚|从头到脚)[^，。]*","",scene))[:1500]
-    head="陈听澜这张照片里的完整穿着是"+worn["look"]+"。"
-    return (head+scene)[:1500]
+# Older callers sometimes mix a wearing phrase into the scene. Match a garment
+# noun at the wearer, never the rest of the clause or an object being handled.
+_GARMENT = r"[厚薄]?(?:毛衣|卫衣|睡衣|棉服|外套|开衫|衬[衣衫]|上衣|(?:长|短|牛仔)裤|裤子|连衣裙|裙子)"
+_BARE_GARMENT = re.compile(rf"(?:[深浅青{_COLORS}]{{1,3}}(?:色的?)?)?{_GARMENT}")
+_FULL_FRAME = re.compile(r"(?:全身|腿和脚|从头到脚)(?:(?:都|完整)?(?:入镜|出镜|取景|构图|镜头|特写|照)|$)")
+
+
+def portrait_prompt(prompt, worn):
+    look = worn.get("look") or ""
+    names = sorted({s for s in (*worn.get("wardrobe_names", ()), worn.get("name"), look) if isinstance(s,str) and s},
+                   key=len, reverse=True)
+    legacy = rf"(?:[\u3400-\u9fff]{{1,3}}色的?|[\u3400-\u9fff]?[青{_COLORS}])?{_GARMENT}"
+    item = "(?:" + "|".join([*map(re.escape, names), legacy]) + ")"
+    outfit = item + r"(?:(?:搭配|和|与|配|、)" + item + ")*"
+    wearing = re.compile(r"(^[她我]?|陈听澜|听澜)(?:正?穿着|身穿|穿的是|穿了|以前的|原先的)" + outfit)
+    scene = []
+    for part in re.split(r"[，,。；;\n]+", str(prompt or "")):
+        part = part.strip()
+        if not part or part in names or _BARE_GARMENT.fullmatch(part):
+            continue
+        part = wearing.sub(r"\1", part)
+        if not look:
+            part = _FULL_FRAME.sub("", part)
+        if part and part not in ("她", "我", "陈听澜", "听澜"):
+            scene.append(part)
+    wardrobe = ("听澜的实际穿着是" + look + "。" if look else "衣着细节留在画面外。")
+    brief = "陈听澜此刻的生活照。" + wardrobe
+    return (brief + ("动作与场景：" + "，".join(scene) if scene else ""))[:1500]
 
 
 def option_ids(facts,human,changing,view):
@@ -364,11 +383,12 @@ async def guard_draw(plugin,event,*,sending=False):
         return None,"这次拍照已经结束。"
     if not sending and active is not None:
         return None,"已有一张照片正在处理。"
+    names=tuple((f.get("facts") or {}).get("wardrobe",{}).values())
     if f.get("direct_photo"):
         if not sending:
             event.set_extra("dafeiyu_outfit_photo_id",photo_request_id(event,scope))
             plugin.active_portraits[scope]=event
-        return current_look(f),""
+        return dict(current_look(f),wardrobe_names=names),""
     row=f.get("offer")
     if not row:
         return None,"这次照片的约定已失效。"
@@ -410,7 +430,7 @@ async def guard_draw(plugin,event,*,sending=False):
             plugin.active_portraits.pop(scope)
     if not saved:
         return None,"同一张照片已在处理或约定已更新。"
-    return worn,""
+    return dict(worn,wardrobe_names=names),""
 
 
 async def finish_draw(plugin,event,success):

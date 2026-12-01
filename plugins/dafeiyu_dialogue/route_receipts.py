@@ -83,7 +83,7 @@ def state_fields(data, now):
         return str(obj.get(key) or "")[:100] if isinstance(obj, dict) else ""
     return {"time": data["time"], "kind": label(where, "kind"), "text": label(where, "text"),
             "to": label(where.get("to"), "id"), "to_name": label(where.get("to"), "name"),
-            "at": label(where.get("at"), "id"), "home": where.get("home") is True,
+            "at": label(where.get("at") or where.get("place"), "id"), "home": where.get("home") is True,
             "arrive": label(where, "arrive"), "carry": label(where.get("carry"), "name")}
 
 
@@ -104,12 +104,32 @@ async def current_route(context, event, scope, *, details=False):
         if binding_scope(context, event) == scope:
             state = state_fields(data, time.time())
             if state and details:
+                weather = data.get("weather")
+                if isinstance(weather, dict) and isinstance(weather.get("sky"), str):
+                    state["sky"] = weather["sky"][:60]
+                crew = data.get("crew")
+                if "crew" in data and crew is None:
+                    state["crew"] = []
+                elif isinstance(crew,dict) and isinstance(crew.get("members"),list):
+                    names = [crew.get("lead"), *crew["members"]]
+                    if all(isinstance(n,str) and re.fullmatch(r"[^#\s]+#\d{1,12}",n) for n in names):
+                        state["crew"] = [n for n in names if n!=data.get("fish")]
                 outfit = data.get("outfit") or {}
                 if isinstance(outfit,dict):
                     state["outfit"] = {k:str(outfit.get(k) or "")[:150] for k in ("id","name","look")}
                 tasks = [data.get("doing"), *(data.get("side") or [])]
-                state["activities"] = [{k:str(task.get(k) or "")[:100] for k in ("name","since","until")}
-                                       for task in tasks if isinstance(task,dict) and task.get("name")]
+                state["activities"] = []
+                for task in tasks:
+                    if not isinstance(task, dict) or not task.get("name"):
+                        continue
+                    activity = {k: str(task.get(k) or "")[:100] for k in ("name", "since", "until")}
+                    members = task.get("with")
+                    if isinstance(members, list):
+                        partners = [m for m in members if isinstance(m, str) and m != data.get("fish")
+                                    and re.fullmatch(r"[^#\s]{1,30}#\d{1,12}", m)]
+                        if partners:
+                            activity["with"] = list(dict.fromkeys(partners))
+                    state["activities"].append(activity)
             return state
     except Exception as error:
         logger.info("[world-route] state unavailable (%s)", type(error).__name__)
@@ -173,7 +193,7 @@ def set_request_id(event, tool, args):
     mid = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "")
     if mid:
         op = [*check["scope"], mid, args["place"], args["by"], bool(args.get("alone")), bool(args.get("treat"))]
-        args["request_id"] = "qq-route-" + hashlib.sha256(json.dumps(op,ensure_ascii=False).encode()).hexdigest()[:32]
+        args.setdefault("request_id","qq-route-" + hashlib.sha256(json.dumps(op,ensure_ascii=False).encode()).hexdigest()[:32])
     check["attempt"] = {"place":str(args["place"]), "by":args["by"], "outcome":"unconfirmed", "awaiting":True}
 
 

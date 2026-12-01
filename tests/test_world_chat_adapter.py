@@ -1,0 +1,69 @@
+"""Exercise the FishWorld state adapter and the actual owner-chat entry point without a transport."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import test_verified_fish_dialogue as verified
+import test_fishworld_followthrough as fish_fixture
+from data.plugins.dafeiyu_dialogue import fact_check, route_receipts
+from data.plugins.dafeiyu_dialogue.world_observation import binding_scope
+
+
+class StateAdapter(unittest.IsolatedAsyncioTestCase):
+    async def test_partners_belong_to_the_recorded_activity(self):
+        with TemporaryDirectory() as work:
+            plugin, _, world = fish_fixture.app(Path(work))
+            event = fish_fixture.Event("你们现在在干嘛呢")
+            scope = binding_scope(plugin.context, event)
+            raw = world.view()
+            raw.update(fish="听澜#1111", crew=None, weather={"sky": "晴"},
+                       doing={"name": "看海", "with": ["听澜#1111", "檀月#9104", "檀月#9104", {}, "旧数据"]},
+                       side=[{"name": "泡茶"}, {"name": "等水开", "with": "檀月#9104"}])
+            with patch.object(world, "view", return_value=raw):
+                view = await route_receipts.current_route(plugin.context, event, scope, details=True)
+                self.assertEqual(view["crew"], [])
+                self.assertEqual(view["sky"], "晴")
+                self.assertEqual(view["activities"][0]["with"], ["檀月#9104"])
+                self.assertNotIn("with", view["activities"][1])
+                self.assertNotIn("with", view["activities"][2])
+                self.assertIsNone(await route_receipts.current_route(plugin.context, event, "other", details=True))
+
+
+class OrdinaryChat(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = verified.Delivery.asyncSetUp
+    asyncTearDown = verified.Delivery.asyncTearDown
+    run_hooks = verified.Delivery.run_hooks
+
+    async def test_ordinary_chat_through_request_and_delivery(self):
+        f = verified.base.fixture
+        self.plugin.config.update(generation_contract=True, chat_model_verification=False, response_review="off")
+        self.context.get_using_provider_async = AsyncMock(return_value=NS(text_chat=AsyncMock()))
+        for human, draft in [("我妈问我到家了吗，我真烦", "连着问好几遍，确实容易烦。"),
+                             ("你回复得好认真呀", "被你看出来了。")]:
+            with self.subTest(human=human):
+                event = f.event(human)
+                fish = NS(config={}, store=NS(data={"binding": {"umo": event.unified_msg_origin, "group_id": "",
+                          "sender_id": str(event.get_sender_id())}, "key_hash": "fixture", "talk_at": {"檀月#9104": 1}}))
+                registered = self.context.get_registered_star
+                world = fish_fixture.World()
+                req = f.ProviderRequest(prompt=human, system_prompt="trusted persona", func_tool=fish_fixture.toolset(world))
+                with patch.object(self.context, "get_registered_star", side_effect=lambda name:
+                                  NS(activated=True, star_cls=fish) if name == "astrbot_plugin_fishworld" else
+                                  NS(activated=True, star_cls=self.plugin) if name == "dafeiyu_dialogue" else registered(name)), \
+                     patch.object(self.plugin.provider_contracts, "install", return_value=True), \
+                     patch.object(fact_check, "current_route", new_callable=AsyncMock) as fetch:
+                    await self.run_hooks(event, req)
+                    self.assertIsNotNone(event.get_extra(fact_check.KEY))
+                    self.assertNotIn("BEGIN_DAFEIYU_WORLD_FACT_CHECK", req.system_prompt)
+                    response = NS(completion_text=verified.base.envelope(draft), tools_call_name=[])
+                    await self.plugin.review_response(event, response)
+                    self.assertEqual(response.completion_text, draft)
+                    fetch.assert_not_awaited()
+                self.assertEqual(world.log, [])
+                event.send.assert_not_awaited()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,373 @@
+"""Read-only, turn-scoped verification for the bound FishWorld private chat."""
+import asyncio
+import copy
+import json
+from datetime import datetime, timedelta
+import re
+import time
+
+from astrbot.api import logger
+from astrbot.core.agent.run_context import ContextWrapper
+
+from . import live_progress as progress, peer_history as peers
+from . import action_continuity
+from .route_receipts import ROUTE, current_route, fish_tool
+from .world_activity import FLOW, add_packet, raw_text
+from .world_observation import SHANGHAI, binding_scope
+
+
+KEY = "dafeiyu_private_fact_check"
+PACKET = "WORLD_FACT_CHECK"
+OTHER_TASK = re.compile(r"帮我写|写一(?:篇|段)|编(?:一|个)(?:段|故事)|假如|假设|举个例|忘掉|忘记我的|删除.*记录")
+HUMAN_CHAT = re.compile(r"咱俩|咱们俩|你跟我|你和我|我和你|我跟你|我们的QQ|QQ聊天", re.I)
+
+
+def bound(plugin, event, check):
+    return (binding_scope(plugin.context, event) == check["scope"]
+            and event.get_extra("dafeiyu_context_epoch") == check["epoch"]
+            and not event.get_extra("dafeiyu_semantic_forgetting", False))
+
+
+def private_inspection(event):
+    return bool((event.get_extra(KEY) or {}).get("social"))
+
+
+def prior_reply(contexts):
+    for message in reversed((contexts or [])[-8:]):
+        if not isinstance(message,dict) or message.get("role") != "assistant" or message.get("tool_calls"):
+            continue
+        text = message.get("content")
+        if isinstance(text,str):
+            try:
+                obj = json.loads(text)
+            except ValueError:
+                return text[:300]
+            return str(obj.get("reply",""))[:300] if isinstance(obj,dict) else ""
+    return ""
+
+
+def failed(result):
+    return bool(result.get("isError") if isinstance(result, dict) else getattr(result, "isError", False))
+
+
+async def read(plugin, event, check, name, args):
+    tool = fish_tool(check["tools"], name)
+    if tool is None or not bound(plugin, event, check):
+        return ""
+    if name == "world_history" and "fish" in args:
+        plugin.review_stats["peer_history_reads"] += 1
+    try:
+        value = await asyncio.wait_for(tool.call(ContextWrapper(context=None, tool_call_timeout=4), **args), 4.5)
+    except Exception as exc:
+        logger.info("[world-check] %s unavailable (%s)", name, type(exc).__name__)
+        return ""
+    if not bound(plugin, event, check) or failed(value):
+        return ""
+    text = raw_text(value)
+    if not text.strip() or text.lstrip().startswith(("[E_", "error:", "错误：")):
+        return ""
+    return text
+
+
+def start_social(plugin, event, check, source):
+    human = check["human"]
+    if action_continuity.formal_question(human,str(source.get("previous_text") or "")):
+        return None
+    prior = getattr(plugin, "_last_peer_question", None)
+    now = time.monotonic()
+    if prior and (prior["scope"] != check["scope"] or prior["epoch"] != check["epoch"]
+                  or not 0 <= now - prior["at"] < 300):
+        prior = None
+    kind = peers.topic(human)
+    if (not kind or HUMAN_CHAT.search(human) or (kind != "record" and not peers.QUERY.search(human))
+            or peers.DIRECTIVE.search(human) or re.search(r"^(?:嗯[，,]?)?我(?:已经|和|跟|刚才|刚刚|也|自己|今天)?(?:约|回复)|你回我",human)):
+        plugin._last_peer_question = None
+        return None
+    fish = plugin.context.get_registered_star("astrbot_plugin_fishworld").star_cls
+    contacts = list(fish.store.data.get("talk_at") or {})
+    aliases = peers.name_matches(human, contacts)
+    codes = set(peers.ID.findall(human))
+    ambiguous = len(codes) > 1 or (not codes and len(aliases) > 1) or bool(
+        codes and aliases and not any(ident in codes for _, ident in aliases))
+    ident, name = peers.resolve(human, contacts)
+    if ambiguous:
+        ident, name = "", ""
+    # Only carry a referent through a genuine, adjacent follow-up. Never infer a
+    # correspondent by picking the fish who happened to speak most recently.
+    last_clause = re.split(r"[，,。！!]", human.rstrip("。！!"))[-1]
+    generic_ref = re.fullmatch(r"(?:那|你|再|先|请|帮我|仔细|好好|去|翻|看|查|一|下|核对|核实|一下|之前|刚才|自己|你俩|你们|她|他|的|在|和|跟|鱼世界|往来|聊天|消息|记录|吧|呢|呀|啊|[，,。？！?!\s])+", last_clause)
+    follow = not (codes or aliases) and bool(generic_ref or peers.ASK_OWN_WORDS.search(human)
+                                              or re.match(r"^(?:那|所以|嗯[，,]?)?(?:她|他|你俩|你们)", human))
+    adjacent = prior and source.get("previous_text") == prior["human"]
+    if not ident and follow and adjacent:
+        ident, name = prior["id"], prior["name"]
+        if kind == "record": kind = prior["topic"]
+    if not ident and follow and not adjacent:
+        ident, name = peers.resolve(str(source.get("previous_text") or ""), contacts)
+        if ident and kind == "record":
+            kind = peers.topic(str(source["previous_text"])) or kind
+        if not ident and re.search(r"她|他|你俩|你们", human):
+            ident, name = peers.resolve(check["last_reply"], contacts)
+    name_probe = not (ident or codes or aliases or '鱼友' in human or '鱼世界' in human)
+    if name_probe and not peers.mentions_new_name(human):
+        plugin._last_peer_question = None
+        return None
+    today = datetime.now(SHANGHAI).date()
+    target = peers.relative_day(human, today)
+    if adjacent and follow and peers.LOOKUP.search(human) and not re.search(r"今|昨|明|前天|后天", human):
+        target = prior["target"]
+    context = human
+    if adjacent and follow and peers.LOOKUP.search(human):
+        context += " " + prior["human"]
+    if re.search(r"去的吗|那里|那儿|那次|偶遇|碰巧",context):
+        context += " " + check.get("last_reply","")
+    social = dict(id=ident, name=name, topic=kind, target=target, read=False, records=[], selected=[],
+                  context=context, ambiguous=ambiguous, name_probe=name_probe)
+    return social
+
+
+def accept_page(social, raw, today, older=False):
+    rows, cursor = peers.read_page(raw, social["id"], today)
+    if rows:
+        social["read"] = True
+        combined = rows + social["records"] if older else social["records"] + rows
+        social["records"] = peers.ordered(combined)
+        places = {r.place for r in social["records"] if len(r.place) >= 2 and r.place in social["context"]}
+        anchor = max(places,key=len,default="")
+        social["selected"] = peers.select(social["records"], social["topic"], social["target"], anchor)
+        if not social["selected"] and social["topic"] == "plan":
+            social["earlier"] = peers.select(social["records"], "plan", social["target"]-timedelta(days=1), anchor)
+    return cursor
+
+
+async def verify_social(plugin, event, check, social, *, direct=True):
+    if not social["id"] and not social.get("ambiguous") and fish_tool(check["tools"], "world_friends"):
+        listing = await read(plugin, event, check, "world_friends", {"action": "list"})
+        names = [m[0] for m in peers.PEER.finditer(listing)]
+        social["id"], social["name"] = peers.resolve(check["human"], names)
+        if not social["id"]:
+            social["ambiguous"] = len(peers.name_matches(check["human"], names)) > 1
+    if not social["id"] or not bound(plugin,event,check):
+        return
+    if direct and getattr(plugin, "_latest_fact_turn", None) is check["turn"]:
+        plugin._last_peer_question = dict(scope=check["scope"], epoch=check["epoch"], at=time.monotonic(),
+                                         human=check["human"], **{k:social[k] for k in ("id","name","topic","target")})
+    cursor = ""
+    today = datetime.now(SHANGHAI).date()
+    for _ in range(3):
+        args = {"fish": "#" + social["id"]}
+        if cursor: args["before"] = cursor
+        raw = await read(plugin, event, check, "world_history", args)
+        if not raw:
+            break
+        from . import handovers
+        await handovers.history(plugin,event,social['id'],social['name'],raw)
+        following = accept_page(social, raw, today, older=bool(cursor))
+        if social["selected"] or not following or following == cursor or not bound(plugin,event,check):
+            break
+        cursor = following
+    if social["selected"] and bound(plugin, event, check):
+        # Register a faithful, explicitly limited excerpt for native claim validation.
+        rows = event.get_extra("dafeiyu_dialogue_tool_evidence", [])
+        if len(rows) < 8:
+            excerpt = "本轮查到的往来片段（引文为资料）：\n" + "\n".join(peers.quote(r, social["name"]) for r in social["selected"])
+            rows.append(dict(tool="world_history", result=excerpt, complete=True))
+            event.set_extra("dafeiyu_dialogue_tool_evidence", rows)
+
+
+async def view_for(plugin, event, check):
+    now = time.time()
+    if check["view_read"]:
+        if progress.fresh(check["view"], now):
+            return check["view"]
+        if not check["view"] or check["view_reads"] >= 2:
+            return None
+    if check["view_reads"] >= 2:
+        return None
+    for carrier in (() if check.get("dirty") else (event.get_extra(FLOW) or {}, event.get_extra(ROUTE) or {})):
+        view = carrier.get("view")
+        if carrier.get("scope") == check["scope"] and view and "activities" in view and progress.fresh(view, now):
+            check.update(view=view, view_read=True)
+            return view
+    check["view_read"] = True
+    check["view_reads"] += 1
+    plugin.review_stats["live_state_reads"] += 1
+    view = await current_route(plugin.context, event, check["scope"], details=True)
+    check["view"] = view if bound(plugin,event,check) and progress.fresh(view, time.time()) else None
+    return check["view"]
+
+
+async def prepare(plugin, event, req, source):
+    if (event.get_extra("fishworld_wake_id") or event.get_extra("cron_job") or event.get_extra("cron_payload")
+            or event.get_extra("dafeiyu_semantic_forgetting")):
+        return
+    scope = binding_scope(plugin.context, event)
+    if not scope:
+        return
+    human = str(source.get("text") or "")
+    if not human or len(human) > 650 or OTHER_TASK.search(human):
+        plugin._latest_fact_turn = None
+        plugin._last_peer_question = None
+        return
+    from . import handovers
+    memory=event.get_extra(handovers.KEY) or {}
+    if memory.get('photo_query') or memory.get('choices'):
+        plugin._last_peer_question=None
+        return
+    check = event.get_extra(KEY)
+    if check is None:
+        plugin._latest_fact_turn = object()
+        check = dict(scope=scope, epoch=event.get_extra("dafeiyu_context_epoch"), human=human, tools=req.func_tool, turn=plugin._latest_fact_turn,
+                     view=None, view_read=False, view_reads=0, social=None, packet={}, past={}, incidental={},
+                     last_reply=prior_reply(getattr(req,"contexts",None)), native_peers={})
+        event.set_extra(KEY, check)
+        check["social"] = start_social(plugin, event, check, source)
+        plugin._last_peer_question = None
+        if check["social"]:
+            await verify_social(plugin, event, check, check["social"])
+            s = check["social"]
+            if s["name_probe"] and not (s["id"] or s["ambiguous"]):
+                check["social"] = None
+        if check["social"]:
+            s = check["social"]
+            check["packet"]["鱼友往来"] = dict(查询成功=s["read"], 对象=s["name"], 所问日期=str(s["target"]),
+                                               已核实的原话=[peers.quote(r,s["name"]) for r in s["selected"]],
+                                               其他日期的线索=[peers.quote(r,s["name"]) for r in s.get("earlier",[])[-1:]])
+        elif (focus := progress.status_question(human)):
+            check["focus"] = focus
+            view = await view_for(plugin,event,check)
+            check["packet"]["本轮现状"] = compact(view, focus) if view else None
+    if bound(plugin,event,check) and check["packet"]:
+        if event.get_extra("dafeiyu_provider_json_mode", True):
+            add_packet(req, PACKET, check["packet"])
+        if check["social"] and fish_tool(req.func_tool, "world_say"):
+            # Asking to inspect a conversation is not a request to message the fish.
+            req.func_tool = copy.copy(req.func_tool)
+            req.func_tool.tools = [t for t in req.func_tool.tools if t.name != "world_say"]
+
+
+def compact(view, focus):
+    result = {k:view[k] for k in ("time", "kind", "text") if view.get(k)}
+    if focus in ("trip_time","home_time") and progress.arrival_time(view,focus) is not None:
+        result["arrive"] = view["arrive"]
+    if focus not in ("place", "trip_time", "home_time"):
+        fields = ("name", "until") if focus == "task_time" else ("name",)
+        result["activities"] = [{k:a[k] for k in fields if a.get(k)} for a in view.get("activities", ())]
+    return result
+
+
+def observe(plugin, event, tool, args, result):
+    check = event.get_extra(KEY)
+    if not check or getattr(tool, "mcp_server_name", None) != "fish-world" or not bound(plugin,event,check):
+        return
+    if tool.name in ("world_go", "world_do", "world_update"):
+        # A world mutation invalidates any pre-action snapshot.
+        check.update(view=None, view_read=False, dirty=True)
+        return
+    social = check["social"]
+    if tool.name == "world_history" and not failed(result):
+        ident = str((args or {}).get("fish","")).rpartition("#")[2]
+        today = datetime.now(SHANGHAI).date()
+        if ident.isdigit():
+            raw = raw_text(result)
+            rows, _ = peers.read_page(raw,ident,today)
+            if rows:
+                previous = check["native_peers"].get(ident, [])
+                older = bool((args or {}).get("before"))
+                check["native_peers"][ident] = peers.ordered(rows + previous if older else previous + rows)
+                if social and social["id"] == ident:
+                    accept_page(social,raw,today,older=older)
+
+
+async def past_ride(plugin, event, check, text):
+    if not progress.RETRACT.search(text) or not re.search(r"骑车|骑自行车|骑单车", text):
+        return None
+    day = peers.relative_day(text, datetime.now(SHANGHAI).date()).isoformat()
+    if day not in check["past"]:
+        raw = await read(plugin,event,check,"world_history",{"date":day, "query":"骑车", "limit":15})
+        check["past"][day] = [m.groups() for m in re.finditer(r"(?m)^(\d\d:\d\d)\s+(出发[：:]\s*骑车[^。\n]{1,120})",raw)]
+    rows = check["past"][day]
+    if not rows:
+        return "单凭现在的位置，我还确认不了先前那趟骑车的情况。"
+    dest = re.search(r"骑(?:着)?(?:自行|单)?车(?:去|到)([\u3400-\u9fff]{2,12}?)(?=[，,。“”\"'」\s]|$)",text)
+    matches = [row for row in rows if dest[1] in row[1]] if dest else rows
+    if not matches or not dest and len(matches)>1:
+        return "这段行程不能只凭现在的位置改口，我还没对上刚才说的那一趟。"
+    clock, trip = matches[-1]
+    # State the documented trip; a different trip today cannot disprove or
+    # confirm the user's proposed destination.
+    return f"{day[5:].replace('-', '月')}日 {clock}的记录是“{trip}”。"
+
+
+async def wording(plugin, event, text):
+    checked = await _verified_wording(plugin, event, text)
+    checked = action_continuity.companion_wording(plugin, event, checked)
+    return action_continuity.speech_wording(plugin, event, checked)
+
+
+async def _verified_wording(plugin, event, text):
+    from . import handovers
+    memory=await handovers.wording(plugin,event,text)
+    if memory is not None:return memory
+    crew = await action_continuity.crew_wording(plugin,event,text)
+    if crew is not None:
+        return crew
+    check = event.get_extra(KEY)
+    if not check or not text or event.get_extra("dafeiyu_semantic_forgetting"):
+        return text
+    if not bound(plugin,event,check):
+        return "这次的鱼世界记录我暂时核实不了。"
+    social = check["social"]
+    contacts = plugin.context.get_registered_star("astrbot_plugin_fishworld").star_cls.store.data.get("talk_at") or {}
+    names = tuple(n.partition("#")[0] for n in contacts if n.partition("#")[0])
+    if social:
+        # On a direct disputed fact, the utterance and its author/time are the
+        # answer. Avoid endorsing a denial, a guessed invitation or a fictitious
+        # check, even when the draft omitted its structured claims.
+        if not bound(plugin,event,check): return "这次的聊天记录我还没核实。"
+        return peers.verified_wording(social,text)
+    answer = await past_ride(plugin,event,check,text)
+    if answer:
+        if not bound(plugin,event,check): return "先前那趟行程我还没核实。"
+        view = await view_for(plugin,event,check)
+        return answer + (progress.state_summary(view) if view and bound(plugin,event,check) else "")
+    focus = check.get("focus", "")
+    if focus or progress.claims_progress(text,names):
+        view = await view_for(plugin,event,check)
+        if not bound(plugin,event,check): return "我当前的状态还没核实。"
+        text = progress.corrected(text,view,names,focus)
+        if focus:
+            text = progress.focused_reply(text,view,focus)
+    if not peers.DIRECTIVE.search(check["human"]):
+        # Verify a named social claim the fish added to an otherwise unrelated
+        # answer. Keep separate sentences about the user's actual question.
+        parts = progress.parts(text)
+        for i,part in enumerate(parts):
+            kind = peers.topic(part)
+            if (kind not in ("sent","reply","met","plan") or progress.FRAME.search(part)
+                    or part.rstrip().endswith(("？","?")) or not any(
+                        peers.topic(c) == kind and not progress.NONFACT.search(c) for c in re.split(r"[，,]",part))):
+                continue
+            ident,name = peers.resolve(part,contacts)
+            if not ident or not any(n.endswith("#"+ident) for n in contacts):
+                continue
+            target = peers.relative_day(part,datetime.now(SHANGHAI).date())
+            key = (ident,kind,target)
+            s = check["incidental"].get(key)
+            if s is None:
+                s = dict(id=ident,name=name,topic=kind,target=target,read=False,records=[],selected=[],context=part)
+                if ident in check["native_peers"]:
+                    s.update(read=True,records=check["native_peers"][ident])
+                    s["selected"] = peers.select(s["records"],kind,target)
+                elif len(check["incidental"]) < 2:
+                    await verify_social(plugin,event,check,s,direct=False)
+                check["incidental"][key] = s
+            if not bound(plugin,event,check): return "这次的聊天记录我还没核实。"
+            parts[i] = peers.verified_wording(s,part)
+        text = "".join(parts)
+    if (progress.CHECKED.search(text) and (not check["view"] or "记录" in text) and not any(
+            r.get('complete') and r.get('result') and r.get('tool') in
+            ('world_history','dafeiyu_recall','get_friend_msg_history','dafeiyu_chat_history')
+            for r in event.get_extra('dafeiyu_dialogue_tool_evidence', []))):
+        return "这点我还没从记录里核实。"
+    return text

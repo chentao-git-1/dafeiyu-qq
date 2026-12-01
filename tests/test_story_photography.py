@@ -23,7 +23,7 @@ from dafeiyu.life.planning import parse_choice
 from astrbot.core.agent.mcp_client import MCPTool
 from astrbot.core.message.components import Image
 from data.plugins.astrbot_plugin_dafeiyu_draw import main as adapter
-from data.plugins.astrbot_plugin_dafeiyu_draw.photo_reference import FACE_SHEET, photo_input
+from data.plugins.astrbot_plugin_dafeiyu_draw.photo_reference import FACE_SHEET, VIEWS, photo_input
 from data.plugins.astrbot_plugin_fishworld.main import FishWorldPlugin
 from data.plugins.astrbot_plugin_qzone.core.editorial import EditorialPolicy
 from data.plugins.astrbot_plugin_qzone.core.post_images import prepare_post_images
@@ -78,15 +78,15 @@ class PhotoHistory(unittest.TestCase):
             PillowImage.new('RGB',(12,12),'blue').save(sheet)
             for brief in ('陈听澜的侧脸，神情平静，穿深绿外套','听澜和思思在窗边合影'):
                 prompt,ref=photo_input(brief,'story_photo',sheet)
-                self.assertEqual(ref,sheet)
+                self.assertIsNone(ref)
                 self.assertIn(brief,prompt)
-                self.assertIn('同一个陈听澜',prompt)
+                self.assertIn('蓝紫色长发的女孩',prompt)
             for brief in ('思思的自拍','听澜拍下的溪水和石头','只拍背影，不露脸',
                           '上张是听澜的自拍\n本轮完整画面描述：湖面和小船',
                           '动态文案：我的自拍\n爸爸指定的画面要求：一束玫瑰'):
                 self.assertIsNone(photo_input(brief,'story_photo',sheet)[1])
             self.assertIsNone(photo_input('自拍，只露手','story_photo',sheet,shows_face=False,portrait=True)[1])
-            self.assertEqual(photo_input('平静地望向窗外','story_photo',sheet,portrait=True)[1],sheet)
+            self.assertIsNone(photo_input('平静地望向窗外','story_photo',sheet,portrait=True)[1])
             self.assertEqual(photo_input('一张风力分布图','artwork',sheet),('一张风力分布图',None))
             prompt,ref=photo_input('听澜的头像，用木刻版画风格','artwork',sheet)
             self.assertEqual(ref,sheet)
@@ -103,6 +103,90 @@ class PhotoTool(unittest.IsolatedAsyncioTestCase):
         draw.context=NS(get_config=lambda *args:{'platform_settings':{}})
         return draw
 
+    async def test_life_snapshot_follows_action_unless_the_user_directs_the_shot(self):
+        scene = '听澜坐在书桌前看书，手压着书页，抬头看镜头笑。'
+        with tempfile.TemporaryDirectory() as tmp:
+            draw = self.drawing(Path(tmp))
+            sheet = Path(tmp) / 'references' / FACE_SHEET
+            sheet.parent.mkdir()
+            PillowImage.new('RGB', (12, 12), 'blue').save(sheet)
+            with patch.object(adapter, 'generate', AsyncMock(return_value=(b'fixture', '.png', (18, 18)))) as generate:
+                for message, quote in [('没事的，让我看看', ''), ('给我一张自拍', '歪头看镜头笑')]:
+                    await draw.draw_tool(f.event(message), scene, 'story_photo', shows_face=True, requested_pose=quote)
+                    self.assertIn('抓住她正在做这件事的瞬间', generate.await_args.args[1])
+                    self.assertNotIn('抬头看镜头笑', generate.await_args.args[1])
+                    self.assertNotIn('依照对方指定的拍法', generate.await_args.args[1])
+                    self.assertIsNone(generate.await_args.kwargs['reference'])
+                await draw.draw_tool(f.event('这次请歪头看镜头笑'), scene, 'story_photo',
+                                     shows_face=True, requested_pose='歪头看镜头笑')
+                self.assertTrue(generate.await_args.args[1].endswith('依照对方指定的拍法：这次请歪头看镜头笑'))
+                for quote in ('看镜头笑', ''):
+                    await draw.draw_tool(f.event('别再看镜头笑，继续读书'), scene, 'story_photo',
+                                         shows_face=True, requested_pose=quote)
+                    self.assertTrue(generate.await_args.args[1].endswith('依照对方指定的拍法：别再看镜头笑'))
+                    self.assertNotIn('抬头看镜头笑', generate.await_args.args[1])
+                for presentation, face in [('artwork', True), ('story_photo', False)]:
+                    await draw.draw_tool(f.event('画张图'), '院子里的石头', presentation, shows_face=face)
+                    self.assertNotIn('本张取景', generate.await_args.args[1])
+                self.assertEqual(generate.await_count, 7)
+
+    async def test_bus_snapshot_preserves_the_scene_without_inheriting_a_face_angle(self):
+        scene = ('真实感自拍，午间公交车上。蓝色长发的女孩听澜坐在37路车窗边，穿着砖红色粗针毛衣配米色阔腿裤，'
+                 '側身举着手机自拍，另一只手扶着车窗边，窗外是灰阴的天空和掠过的街景行道树，'
+                 '车厢里光线柔和，她表情放松地看镜头。')
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            draw = self.drawing(base)
+            refs = base / 'references'
+            (refs / 'views').mkdir(parents=True)
+            for path in [refs / FACE_SHEET, refs / 'views' / 'profile.jpg']:
+                PillowImage.new('RGB', (12, 12), 'blue').save(path)
+            with patch.object(adapter, 'generate', AsyncMock(return_value=(b'fixture', '.png', (18, 18)))) as generate:
+                selected = []
+                for request in ('哦哦，让我看看你那边', '给我看看你，不用我给的脸部参考图'):
+                    await draw.draw_tool(f.event(request), scene, 'story_photo', shows_face=True)
+                    prompt = generate.await_args.args[1]
+                    self.assertIsNone(generate.await_args.kwargs['reference'])
+                    for part in ('37路', '砖红色', '阔腿裤', '放在大腿上', '行道树', '表情放松', '脚底着地', '手掌和手指完整入画'):
+                        self.assertIn(part, prompt)
+                    for part in ('举着手机自拍', '看镜头', '参考侧颜', '真实感自拍', '扶着车窗边'):
+                        self.assertNotIn(part, prompt)
+                    selected.append(next(view for view in VIEWS if view in prompt))
+                self.assertNotEqual(*selected)
+                for pose in ('向左回头', '朝右看', '正面看镜头'):
+                    await draw.draw_tool(f.event(pose), scene, 'story_photo', shows_face=True, requested_pose=pose)
+                    self.assertIsNone(generate.await_args.kwargs['reference'])
+                    self.assertTrue(generate.await_args.args[1].endswith(pose))
+                    self.assertFalse(any(view in generate.await_args.args[1] for view in VIEWS))
+                await draw.draw_tool(f.event('给我一张自拍'), scene, 'story_photo', shows_face=True)
+                self.assertIn('手机在取景框外', generate.await_args.args[1])
+
+    def test_seated_snapshot_only_relaxes_an_incidental_hand_after_a_discarded_selfie(self):
+        scene = '听澜坐在37路车窗边，側身举着手机自拍，另一只手扶着车窗边，窗外有树。'
+        sheet = Path('unused-face-sheet.jpg')
+        cases = [
+            (scene, '看看你那边', '松松放在大腿上'),
+            (scene, '手扶着车窗边看风景', '一只手扶着车窗边'),
+            (scene, '给我一张自拍', '一只手扶着车窗边'),
+            (scene.replace('坐在', '站在'), '看看你那边', '一只手扶着车窗边'),
+            (scene.replace('扶着车窗边', '翻书'), '看看你那边', '一只手翻书'),
+            (scene.replace('扶着车窗边', '推开车窗'), '看看你那边', '一只手推开车窗'),
+            (scene.replace('側身举着手机自拍，', ''), '看看你那边', '扶着车窗边'),
+        ]
+        for draft, request, expected in cases:
+            with self.subTest(draft=draft, request=request):
+                prompt, ref = photo_input(draft, 'story_photo', sheet, shows_face=True, chat_request=request)
+                self.assertIn(expected, prompt)
+                if '松松放在大腿上' != expected:
+                    self.assertNotIn('松松放在大腿上', prompt)
+                self.assertIsNone(ref)
+        for draft in (scene.replace('坐在', '站在'), scene.replace('坐在', '抱膝坐在')):
+            prompt, _ = photo_input(draft, 'story_photo', sheet, shows_face=True, chat_request='看看你')
+            self.assertNotIn('脚底着地', prompt)
+            self.assertNotIn('取景下沿在鞋底以下', prompt)
+        close, _ = photo_input(scene, 'story_photo', sheet, shows_face=True, chat_request='只拍上半身')
+        self.assertNotIn('取景下沿在鞋底以下', close)
+
     async def test_private_and_qzone_select_one_reference_and_send_only_the_result(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); draw=self.drawing(root)
@@ -112,7 +196,7 @@ class PhotoTool(unittest.IsolatedAsyncioTestCase):
             buf=io.BytesIO()
             PillowImage.new('RGB',(18,18),'green').save(buf,format='PNG')
             rendered=buf.getvalue()
-            event=f.event('想看看你')
+            event=f.event('想看看你，按脸部参考图画')
             covers=NS(get_registered_star=lambda _:NS(activated=True,star_cls=draw))
             with patch.object(adapter,'generate',AsyncMock(return_value=(rendered,'.png',(18,18)))) as generate:
                 result=await draw.draw_tool(event,'平静地朝镜头看','story_photo',shows_face=True)
@@ -120,7 +204,8 @@ class PhotoTool(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(generate.await_args.kwargs['reference'],sheet)
                 event.send.assert_awaited_once()
                 self.assertEqual(next(draw.image_dir.glob('drawing-*.png')).read_bytes(),rendered)
-                paths=await prepare_post_images(covers,'桥边留念',image_prompt='转头微笑',shows_face=True)
+                paths=await prepare_post_images(covers,'桥边留念',image_prompt='转头微笑',shows_face=True,
+                                                owner_direction='按脸部参考图画，转头微笑')
                 self.assertEqual(generate.await_args.kwargs['reference'],sheet)
                 self.assertNotEqual(Path(paths[0]).read_bytes(),sheet.read_bytes())
                 await prepare_post_images(covers,'我的自拍',image_prompt='只拍溪水',shows_face=False)
@@ -133,7 +218,9 @@ class PhotoTool(unittest.IsolatedAsyncioTestCase):
             with patch.object(adapter,'generate',AsyncMock(return_value=(b'synthetic photo','.png',(1024,1024)))) as generate:
                 result=json.loads(await draw.draw_tool(event,'从窗边看向临湾的街道'))
             generate.assert_awaited_once();event.send.assert_awaited_once()
-            self.assertEqual(image_prompt('从窗边看向临湾的街道','story_photo'),generate.await_args.args[1])
+            self.assertIn('从窗边看向临湾的街道', generate.await_args.args[1])
+            self.assertIsNone(generate.await_args.kwargs['reference'])
+            self.assertNotIn('蓝紫色长发的女孩', generate.await_args.args[1])
             self.assertIn('二维动画插画',generate.await_args.args[1])
             self.assertEqual(result['presentation'],'story_photo');self.assertEqual(result['delivery'],'sent')
             self.assertTrue(result['generated']);self.assertFalse(result['physical_camera_used'])
@@ -165,6 +252,10 @@ class PhotoTool(unittest.IsolatedAsyncioTestCase):
 
 
 class WorldDiaryCover(unittest.IsolatedAsyncioTestCase):
+    def assert_life_portrait(self, call):
+        self.assertIsNone(call.kwargs['reference'])
+        self.assertIn('蓝紫色长发的女孩', call.args[1])
+
     async def asyncSetUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -225,13 +316,13 @@ class WorldDiaryCover(unittest.IsolatedAsyncioTestCase):
         await prepare_post_images(self.context, text, editorial=self.editorial)
         self.generate.assert_awaited_once()
         self.assertIn('慢慢冲洗锅柄', self.generate.await_args.args[1])
-        self.assertEqual(self.generate.await_args.kwargs['reference'], self.sheet)
+        self.assert_life_portrait(self.generate.await_args)
 
     async def test_looking_while_holding_a_cup_and_watching_a_bystander_have_different_subjects(self):
         text = '我在窗边捧着杯子看着水面。'
         await self.candidate(text, ['08:10  完成：在窗边捧着杯子看着水面'])
         await prepare_post_images(self.context, text, editorial=self.editorial)
-        self.assertEqual(self.generate.await_args.kwargs['reference'], self.sheet)
+        self.assert_life_portrait(self.generate.await_args)
         text = '我看见店员在厨房冲洗锅柄。'
         await self.candidate(text, ['16:20  事件：店员在厨房冲洗锅柄'])
         await prepare_post_images(self.context, text, editorial=self.editorial)
@@ -253,7 +344,7 @@ class WorldDiaryCover(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(paths), 1)
                 self.generate.assert_awaited_once()
                 request = self.generate.await_args
-                self.assertEqual(request.kwargs['reference'], self.sheet)
+                self.assert_life_portrait(request)
                 prompt = request.args[1]
                 for detail in ('17:20', '姜汤', '侧面', expected):
                     self.assertIn(detail, prompt)
@@ -288,7 +379,7 @@ class WorldDiaryCover(unittest.IsolatedAsyncioTestCase):
         await prepare_post_images(self.context, text, editorial=self.editorial, image_prompt='从侧面画她喝米汤')
         self.generate.assert_awaited_once()
         request = self.generate.await_args
-        self.assertEqual(request.kwargs['reference'], self.sheet)
+        self.assert_life_portrait(request)
         for detail in ('18:50', '侧面', '喝完额头冒汗', '靛蓝色棉衣'):
             self.assertIn(detail, request.args[1])
         for unrelated in ('烟灰色工作衫', '铜币', '月季'):
@@ -312,7 +403,7 @@ class WorldDiaryCover(unittest.IsolatedAsyncioTestCase):
                                   image_prompt='从侧面画听澜本人喝米汤')
         self.generate.assert_awaited_once()
         request = self.generate.await_args
-        self.assertEqual(request.kwargs['reference'], self.sheet)
+        self.assert_life_portrait(request)
         for detail in ('18:50', '金棕色毛衣', '喝米汤'):
             self.assertIn(detail, request.args[1])
         self.assertNotIn('摊主', request.args[1])
@@ -337,7 +428,7 @@ class WorldDiaryCover(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(matches), 1, prompt)
             selected.extend(matches)
             self.assertNotIn('邮票册', prompt)
-            self.assertEqual(request.kwargs['reference'], self.sheet)
+            self.assert_life_portrait(request)
         self.assertLess(selected[0], selected[1])
         self.assertEqual(len(set(paths)), 2)
         for path in paths:
@@ -360,7 +451,7 @@ class WorldDiaryCover(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(paths), 1)
         self.assertTrue(Path(paths[0]).is_file())
         request = self.generate.await_args
-        self.assertEqual(request.kwargs['reference'], self.sheet)
+        self.assert_life_portrait(request)
         self.assertEqual([call.args[1] for call in outfit.await_args_list], [morning, evening])
         prompt = request.args[1]
         self.assertIn('主画面', prompt)
@@ -493,7 +584,7 @@ class WorldDiaryCover(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('紫红色绒衣', prompt)
         self.assertIn('格纹', prompt)
         self.assertIn('衣着留在取景范围外', prompt)
-        self.assertEqual(self.generate.await_args.kwargs['reference'], self.sheet)
+        self.assert_life_portrait(self.generate.await_args)
 
     async def test_diary_uses_older_history_page_and_skips_an_unfinished_change(self):
         text = '我坐在陶坊给杯子画格纹。'
@@ -530,14 +621,17 @@ class WorldDiaryCover(unittest.IsolatedAsyncioTestCase):
         for other in ('橘色雨披', '松绿色绒衣', '丁香色棉衫', '紫色斗篷'):
             self.assertNotIn(other, prompt)
 
-    async def test_missing_face_sheet_stops_a_character_cover_before_generation(self):
+    async def test_missing_face_sheet_blocks_only_an_explicit_likeness_request(self):
         text = '我坐在陶坊里给白瓷杯画了一圈波纹。'
         await self.candidate(text, ['09:15  完成：坐在陶坊里给白瓷杯画了一圈波纹'])
         self.sheet.unlink()
         with self.assertRaises(adapter.DrawingError):
-            await prepare_post_images(self.context, text, editorial=self.editorial)
+            await prepare_post_images(self.context, text, editorial=self.editorial,
+                                      owner_direction='按脸部参考图画听澜', shows_face=True)
         self.generate.assert_not_awaited()
         self.assertEqual(list(self.draw.image_dir.iterdir()), [])
+        await prepare_post_images(self.context, text, editorial=self.editorial)
+        self.assert_life_portrait(self.generate.await_args)
 
     async def test_explicit_image_brief_keeps_a_single_image(self):
         text = '我在陶坊给白瓷杯画格纹。晚上回钟楼给铜铃换红绳。'

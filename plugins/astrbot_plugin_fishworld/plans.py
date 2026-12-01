@@ -22,6 +22,11 @@ PLAN_POLICY = (
     '等实际活动完成或到达时，改用 event 字段，值为 {"kind":"done","label":"当前活动名"} 或 '
     '{"kind":"arrive","label":"实际目的地"}，标签逐字取本轮世界工具所见，until 可写最迟有效时间。'
     '调整同一件事可附已有 id；办妥或主动放下时可写 {"op":"clear","id":"已有安排编号"}。'
+    '没有定时、只想下一次接着做的一件事，用 {"op":"intend","next":"接下来具体想做的事"}，'
+    '私聊时 next 摘自你实际答应或决定的原话；随口评价或猜想就省略。安静活动时可以直接决定。'
+    '若明确等当前动作结束，可填 after 为其原生动作编号。已知下一步准确编号时可带 target，'
+    '如 {"tool":"world_do","id":"菜单编号"} 或 {"tool":"world_update","outfit":"衣服编号"}。'
+    '改主意可以替换或 clear 当前意向 id。'
     '没明确打算就省略该字段。安排是以前的想法，按现状决定是否继续。普通聊天按当前话题取用。'
 )
 ACTIVITY_TOOLS = {"world_now", "world_go", "world_do", "world_say"}
@@ -190,14 +195,16 @@ def missed_plans(plans: list[dict], now: float):
     return [row for row in plans if row["until"] <= now < row["until"] + MISSED_HOLD]
 
 
-def plan_context(now: float, plans: list[dict], due: list[dict], missed: list[dict], *, structured=True) -> str:
+def plan_context(now: float, plans: list[dict], due: list[dict], missed: list[dict], *, structured=True, intention_id=None) -> str:
     rows = []
     for status, items in (("到时提醒", due), ("时段已过", missed), ("自己的待办", plans)):
         for plan in items:
             rows.append(dict(id=plan["id"], title=plan["title"], intent=plan["intent"],
                              state=status, start=local_minute(plan["opened"]),
                              until=local_minute(plan["until"]), event=plan["event"]))
-    data = json.dumps(dict(beijing=local_minute(now), plans=rows), ensure_ascii=False).replace("<", "\\u003c")
+    packet=dict(beijing=local_minute(now),plans=rows)
+    if intention_id:packet["当前意向id"]=intention_id
+    data = json.dumps(packet, ensure_ascii=False).replace("<", "\\u003c")
     policy = PLAN_POLICY if structured else "以下是你自己以前留下的打算和时间状态，按当前情况自行决定。"
     return "\n<!-- BEGIN_DAFEIYU_WORLD_PLAN -->\n" + policy + "\n" + data + "\n<!-- END_DAFEIYU_WORLD_PLAN -->"
 

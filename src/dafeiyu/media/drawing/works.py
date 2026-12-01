@@ -5,6 +5,7 @@ import hashlib
 from pathlib import Path
 import sqlite3
 import time
+from .drawing import MAX_IMAGE_BYTES
 from .framing import image_facts
 
 
@@ -31,7 +32,7 @@ class WorkHistory:
 
     def artifact(self, path):
         path=Path(path).resolve()
-        if path.parent!=self.image_dir or not path.is_file() or not 0<path.stat().st_size<=8*1024*1024:
+        if path.parent!=self.image_dir or not path.is_file() or not 0<path.stat().st_size<=MAX_IMAGE_BYTES:
             raise ValueError('Work artifact is unavailable')
         return path,hashlib.sha256(path.read_bytes()).hexdigest()
 

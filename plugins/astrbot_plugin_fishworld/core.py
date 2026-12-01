@@ -68,8 +68,10 @@ def fresh_state(now: float) -> dict:
         "wake_count": 0,
         "idle_count": 0,
         "world_plans": [],
+        "world_intention": None,
         "outfit_photo": None,
         "self_mood": None,
+        "mood_journal": None,
         "world_shares": [],
         "world_active_day": "",
         "talk_at": {},
@@ -87,6 +89,9 @@ class StateStore:
             raw = json.loads(path.read_text(encoding="utf-8"))
             self._validate(raw)
             self.data.update(raw)
+            from .mood_history import valid as valid_journal
+            if not valid_journal(self.data.get("mood_journal")):
+                self.data["mood_journal"]=None
             from .self_mood import valid_mood
             mood = self.data.get("self_mood")
             details = self.data.pop("self_mood_details", None)
@@ -285,7 +290,7 @@ def wake_prompt(rows: list[dict], *, idle: bool = False, test: bool = False,
                 scheduled: bool = False, free_time: bool = False, manual: bool = False) -> str:
     purpose = "这是一次闲时自主生活检查。" if idle else "鱼的世界有新事件，请处理。"
     if free_time:
-        purpose = "你有一段自己的空闲时间。可以自己看看福湾城，按你的想法过一会儿。"
+        purpose = "你有一段自己的空闲时间。看看刚才有什么变化，你想接着原来的打算、换件事，还是就这样歇会儿？"
     if scheduled:
         purpose = "你之前留的鱼世界安排到时间了。看看现在的情况，自己决定要不要继续。"
     if manual:
@@ -293,7 +298,7 @@ def wake_prompt(rows: list[dict], *, idle: bool = False, test: bool = False,
     instruction = (
         "先核对鱼世界 MCP 的 world_now 在本轮返回的真实现状和未读内容。"
         "本轮已有程序预取的成功结果就直接使用，缺少结果时先调用 world_now。"
-        "结合现有人格、主人的既定授权和会话里的生活计划，自行选择并执行合理的日常行动，"
+        "结合现有人格、主人的既定授权和会话里的生活计划，自行决定此刻要不要行动，"
         "例如回应朋友、处理来访或工作、照顾身体、继续未完成的活动，不必每一步等主人指令。"
         "通知可能延迟或合并；先确认事件仍有效，避免重复回复、重复消费或重复处理任务。"
         "工具不可用时按实际结果判断。自主活动和是否联系主人由你分开决定；"

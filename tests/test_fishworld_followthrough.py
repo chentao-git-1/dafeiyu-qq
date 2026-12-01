@@ -201,8 +201,9 @@ async def regression(folder):
         w.worn=GOLD;w.changing=''
         ready,req=await prepare(s,w,'自动',True,signals=[signal('换衣服：换好了')])
         assert req._dafeiyu_outfit_choice[0]=='draw'
-        out=await drawing.DafeiyuDraw.draw_tool(drawer,ready,'站在窗边看新衣，穿着青绿薄毛衣和白裤子','story_photo')
+        out=await drawing.DafeiyuDraw.draw_tool(drawer,ready,'站在窗边看新衣，她穿着青绿薄毛衣和白裤子伸手拿书','story_photo')
         assert json.loads(out)['delivery']=='sent' and len(ready.sent)==1 and LOOKS[GOLD] in sent_prompts[0] and '青绿薄毛衣' not in sent_prompts[0]
+        assert '伸手拿书' in sent_prompts[0] and '白裤子' not in sent_prompts[0]
         assert fish.store.data['outfit_photo']['stage']=='sent'
         assert await final(s,ready,'照片发好了。',{'share':'progress','topic':'发新衣照'})==''
         again,_=await prepare(s,w,'自动',True);assert not again.get_extra(FLOW)['resume'] and len(sent_prompts)==1
@@ -326,7 +327,7 @@ async def portrait_regression(folder):
             event,_=await prepare(s,w,'想看看你')
             assert json.loads(await draw(event,'以前的姜黄毛衣，全身入镜，窗边微笑'))['delivery']=='sent'
             prompt=generated.await_args.args[1]
-            assert '脸部近景' in prompt and '姜黄' not in prompt and '全身入镜' not in prompt
+            assert '衣着细节留在画面外' in prompt and '脸部近景' not in prompt and '姜黄' not in prompt and '全身入镜' not in prompt
             lookup.assert_awaited_once()
             event,_=await prepare(s,w,'给我一张你的自拍')
             await followthrough.tool_result(s,event,toolset(w).get_tool('world_now'),{},result(w.now()))

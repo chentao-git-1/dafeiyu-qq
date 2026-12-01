@@ -63,9 +63,12 @@ async def bounded_body(response, maximum: int) -> bytes:
 
 
 async def generate(
-    key: str, prompt: str, timeout: int = 180, *, reference: Path | None = None
+    key: str, prompt: str, timeout: int = 180, *, reference: Path | None = None,
+    size: str = '1024x1024'
 ) -> tuple[bytes, str, tuple[int, int]]:
-    fields = {'model': MODEL, 'prompt': prompt, 'size': '1024x1024', 'response_format': 'b64_json'}
+    if size not in ('1024x1024', '1536x1024', '1024x1536'):
+        raise DrawingError('不支持这个画布尺寸。', stage='preparing')
+    fields = {'model': MODEL, 'prompt': prompt, 'size': size, 'response_format': 'b64_json'}
     endpoint = ENDPOINT
     if reference is None:
         request_body = {'json': {**fields, 'n': 1, 'stream': False}}

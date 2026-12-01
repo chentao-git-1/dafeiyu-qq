@@ -9,7 +9,7 @@ from pathlib import Path
 import time
 import datetime as dt
 import sqlite3
-from . import self_mood, turn_audit
+from . import private_diary, self_mood, turn_audit
 from dafeiyu.dialogue.catalog import MemoryCatalog
 from dafeiyu.dialogue.review import review, verify_revision, packet_key, ReviewResult, UNAVAILABLE, SCHEMA_RETRY
 from dafeiyu.dialogue.self_state import self_state
@@ -115,6 +115,9 @@ class EvidenceContext:
             store=getattr(companion,'initiative',None)
             if store is not None:evidence['recent_own_shares']=await asyncio.to_thread(store.recent_sent)
         cross_session = audience and audience != event.unified_msg_origin
+        if not cross_session and private_diary.pages(event):
+            evidence['private_diary']={'use':'只支持本人当时写过的文字和感受，鱼世界行动需要独立记录。',
+                                       'sources':await private_diary.validated(self,event)}
         if cross_session:
             evidence['memory'] = [row for row in evidence.get('memory', []) if row.get('visibility') == 'shared']
             evidence['historical_tool_results']=[]
@@ -171,6 +174,8 @@ class EvidenceContext:
             raise ValueError('Memory changed during review')
         if mood_evidence:
             await self_mood.validated_evidence(self, event, audience)
+        if 'private_diary' in evidence:
+            await private_diary.validated(self,event)
         self.review_stats[result.decision] += 1
         for kind in result.issue_kinds:
             self.review_stats[kind] += 1

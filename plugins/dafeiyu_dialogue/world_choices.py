@@ -1,0 +1,157 @@
+"""Resolve displayed FishWorld choices using the public map and the fish's current native menu."""
+import asyncio
+import re
+import time
+from collections import defaultdict
+
+import aiohttp
+
+from .current_activity import ENTRY
+
+
+MAP_URL = "https://api.yuyuworld.app/v1/public/map"
+IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
+MENU_HEADER = re.compile(r"[^（(：:【】#“”「」<>]{1,30}[（(][^\n]*[）)][:：]")
+
+
+class PublicMap:
+    def __init__(self):
+        self.rows = {}
+        self.etag = ""
+        self.valid_until = self.retry_after = 0
+
+    async def read(self, session):
+        now = time.monotonic()
+        if now < self.valid_until:
+            return self.rows
+        if session is None or now < self.retry_after:
+            return {}
+        # Callers hold the bound action lock. The public endpoint needs no credentials.
+        self.retry_after = now + 30
+        headers = {"If-None-Match": self.etag} if self.etag else {}
+        try:
+            async with session.get(MAP_URL, headers=headers, allow_redirects=False,
+                                   timeout=aiohttp.ClientTimeout(total=3)) as response:
+                if response.status == 200:
+                    data = await response.json(content_type=None)
+                    groups = {}
+                    for group in ("places", "regions"):
+                        rows = [(r["id"], r["name"]) for r in data[group]]
+                        if not rows or not all(isinstance(i,str) and IDENTIFIER.fullmatch(i) and
+                                               isinstance(n,str) and n for i,n in rows):
+                            return {}
+                        groups[group] = rows
+                    self.rows, self.etag = groups, response.headers.get("ETag", "")
+                elif response.status != 304 or not (self.rows and self.etag):
+                    wait = response.headers.get("Retry-After", "")
+                    if wait.isdecimal():
+                        self.retry_after = now + int(wait)
+                    return {}
+                age = re.search(r"(?:^|,)\s*max-age=(\d+)", response.headers.get("Cache-Control",""))
+                self.valid_until = now + (int(age[1]) if age else 300)
+                self.retry_after = 0
+                return self.rows
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError, OSError):
+            return {}
+
+    async def resolve(self, session, group, value):
+        rows = (await self.read(session)).get(group, ())
+        if any(code == value for code, _ in rows):
+            return value, ""
+        exact = [(code, name) for code, name in rows if name == value]
+        if not exact and group == "regions" and IDENTIFIER.fullmatch(value):
+            # A region only filters a read. Never expand a prefix into a journey.
+            exact = [(code, name) for code, name in rows if code.startswith(value)]
+        if len(exact) == 1:
+            return exact[0][0], ""
+        options = exact or [(code, name) for code, name in rows if name.partition("（")[0] == value]
+        if options:
+            return value, "请从鱼世界地图里选具体编号：" + "、".join(f"{n} {c}" for c,n in options)
+        return value, ""
+
+
+class NativeMenu:
+    def __init__(self, text):
+        self.names = defaultdict(dict)
+        self.families = defaultdict(dict)
+        self.local_places = set()
+        self.takeaways = set()
+        self.packed_names = {}
+        section = prefix = ""
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line:
+                section = prefix = ""
+                continue
+            if raw == line and line.endswith(("）：", "):")):
+                section = prefix = ""
+                if not MENU_HEADER.fullmatch(line):
+                    continue
+                if "world_go" in line and ("房间名" in line or "块" in line):
+                    section = "rooms" if "房间名" in line and "world_do" in line else "local"
+                elif "world_do" in line:
+                    family = re.search(r"world_do\s*填\s*([a-z][a-z0-9-]*-)\s*加", line)
+                    if family:
+                        section, prefix = "family", family[1]
+                    elif not re.search(r"加.{0,10}(?:id|编号)|现在做不了", line):
+                        section = "actions"
+                continue
+            if section in ("rooms","local") and line.startswith("· ") and "：" in line:
+                self.local_places.add(line[2:].partition("：")[0])
+                # A room can explicitly list a verb and its ID even while the fish
+                # is elsewhere. Furniture descriptions without an action ID do not count.
+                if section == "rooms":
+                    for label,code in re.findall(r"(?:（|、)([^（），、：\s]+)\s+([a-z][a-z0-9-]*)(?=[）、])",line):
+                        self.add(label,code,"")
+            elif section in ("actions","family") and (row := ENTRY.fullmatch(line)):
+                label, code, _ = row.groups()
+                self.add(label, code, prefix)
+                if "能打包" in re.split(r"[，,；;]\s*",row[3] or ""):
+                    self.takeaways.add("take-"+code)
+                    offer=re.fullmatch(r"买一份(.+?)趁热吃",label)
+                    if offer:self.packed_names["take-"+code]=offer[1]
+                elif code.startswith("take-") and "打包" in label:
+                    self.takeaways.add(code)
+            elif section == "family" and line.startswith(("会做、现在差东西的：", "现在能做的：")):
+                missing = line.startswith("会做、现在差东西的：")
+                for label, code, detail in re.findall(
+                        r"(?:^|、)([^（），、：\s]+)\s+([a-z0-9-]+)(?:（([^（）]*)）)?",line.partition("：")[2]):
+                    self.add(label, code, prefix, detail if missing else "")
+            elif raw == line and not line.startswith("· "):
+                section = prefix = ""
+
+    def explicit_nonfood(self, action):
+        return action not in self.takeaways and any(action in codes for codes in self.names.values())
+
+    def add(self, label, code, prefix, reason=""):
+        if prefix and not code.startswith(prefix):
+            return  # Only use complete IDs explicitly displayed by the native tool.
+        self.names[label][code] = reason
+        if prefix:
+            self.families[prefix][code] = (label, reason)
+
+    def resolve(self, value, shown):
+        if any(value in codes for codes in self.names.values()):
+            return value, ""  # A native ID always keeps its original meaning.
+        matches = self.names.get(value, {})
+        if len(matches) == 1:
+            code, reason = next(iter(matches.items()))
+            if reason:
+                return value, f"本轮菜单写着「{value} {code}」{reason}。"
+            return code, ""
+        if matches:
+            return value, f"本轮菜单有多个「{value}」，请选具体编号：" + "、".join(matches)
+        for prefix, rows in self.families.items():
+            if value.startswith(prefix) and value not in rows and value not in shown:
+                # Show the evidence once. An off-screen or newly available native ID
+                # can still be used explicitly; this snapshot is not an allowlist.
+                shown.add(value)
+                terms = set(value[len(prefix):].split("-"))
+                ranked = sorted(rows, key=lambda code: (-len(terms.intersection(code[len(prefix):].split("-"))),
+                                                        bool(rows[code][1])))
+                options = [f"{rows[c][0]} {c}" + (f"（{rows[c][1]}）" if rows[c][1] else "") for c in ranked[:6]]
+                return value, "这页菜单没有列出该编号。可按原名或编号选：" + "、".join(options)
+        if not IDENTIFIER.fullmatch(value) and value not in shown:
+            shown.add(value)
+            return value, "这页菜单没有匹配到该动作名。可重新查看 world_now，或使用已知的完整编号。"
+        return value, ""

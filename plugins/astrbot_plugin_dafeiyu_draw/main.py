@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import os
 import re
 import sqlite3
@@ -11,8 +10,6 @@ import uuid
 from copy import copy
 from contextlib import closing
 from pathlib import Path
-
-from PIL import Image as PillowImage
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
@@ -26,7 +23,8 @@ from dafeiyu.media.drawing.intent import IntentContext, continue_prompt
 from dafeiyu.media.drawing.works import WorkHistory
 from dafeiyu.media.drawing.framing import PHOTO_POLICY, image_facts
 from dafeiyu.dialogue.action_facts import record_action
-from .photo_reference import FACE_SHEET, photo_input
+from .photo_reference import FACE_SHEET, candid_scene, choose_view, face_in_frame, free_view, photo_input
+from .photo_output import SQUARE, output_size, space_image
 
 
 class DafeiyuDraw(Star):
@@ -58,6 +56,13 @@ class DafeiyuDraw(Star):
         except sqlite3.Error as error:
             logger.warning("Photo delivery history unavailable (%s)",type(error).__name__)
             return False
+
+    def handover_delivered(self, event, tag):
+        if not re.fullmatch(r"hm-[0-9a-f]{20}-[0-9a-f]{20}-",tag) or not self.works.path.is_file():
+            return False
+        with closing(sqlite3.connect(self.works.path.as_uri()+"?mode=ro",uri=True,timeout=2)) as db:
+            return db.execute("SELECT 1 FROM works WHERE actor=? AND origin=? AND artifact GLOB ? LIMIT 1",
+                              (str(event.get_sender_id()),event.unified_msg_origin,"*-"+tag+"*")).fetchone() is not None
 
     def _allowed(self, event):
         if event.get_platform_name() != "aiocqhttp":
@@ -146,7 +151,8 @@ class DafeiyuDraw(Star):
             )
 
     async def generate_for_qzone(self, prompt: str, *, presentation: str = 'artwork',
-                                 shows_face: bool | None = None) -> str:
+                                 shows_face: bool | None = None, reference_request: str = '',
+                                 collage: bool = False) -> str:
         """Generate one bounded cover file without sending a QQ chat message."""
         if not self.config.get("enabled") or not self.config.get("api_key"):
             raise DrawingError("画图服务未启用")
@@ -154,36 +160,29 @@ class DafeiyuDraw(Star):
             raise DrawingError("画图服务正在处理另一张图片")
         async with self.lock:
             face_sheet = self.image_dir.parent / "references" / FACE_SHEET
-            if shows_face is True and not face_sheet.is_file():
-                raise DrawingError("空间配图需要听澜露脸，但她的脸部参考图不可用")
             description, reference = photo_input(
                 str(prompt)[:3000], presentation, face_sheet,
-                shows_face=shows_face,
+                shows_face=shows_face, reference_request=reference_request,
             )
-            raw, _, _ = await generate(
+            size = output_size(reference_request, prompt, collage=collage, shows_face=shows_face)
+            raw, _, dimensions = await generate(
                 self.config["api_key"],
                 description,
                 self.config.get("timeout_seconds", 180),
                 reference=reference,
+                **({"size": size} if size != SQUARE else {}),
             )
-            with PillowImage.open(io.BytesIO(raw)) as image:
-                image.thumbnail((1024, 1024))
-                if image.mode in ("RGBA", "LA"):
-                    rgba = image.convert("RGBA")
-                    canvas = PillowImage.new("RGB", rgba.size, "white")
-                    canvas.paste(rgba, mask=rgba.getchannel("A"))
-                else:
-                    canvas = image.convert("RGB")
-                encoded = io.BytesIO()
-                canvas.save(encoded, format="JPEG", quality=86, optimize=True)
-            path = self.image_dir / ("drawing-qzone-" + uuid.uuid4().hex + ".jpg")
+            encoded, suffix = await asyncio.to_thread(space_image, raw, size)
+            path = self.image_dir / ("drawing-qzone-" + uuid.uuid4().hex + suffix)
             descriptor = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "wb") as output:
-                output.write(encoded.getvalue())
+                output.write(encoded)
+            logger.info("Qzone cover generated: requested=%s width=%s height=%s upload_bytes=%s",
+                        size, dimensions[0], dimensions[1], len(encoded))
             self._prune()
             return str(path)
 
-    async def _draw(self, event, prompt,presentation='artwork', *, shows_face=None):
+    async def _draw(self, event, prompt,presentation='artwork', *, shows_face=None, requested_pose=''):
         if not self._allowed(event):
             return "这个会话没有启用画图。"
         event.set_extra('dafeiyu_suppress_progress', True)
@@ -211,6 +210,17 @@ class DafeiyuDraw(Star):
                 if tag and await asyncio.to_thread(self.photo_delivered,str(event.get_sender_id()),event.unified_msg_origin,photo_id):
                     event.set_extra("dafeiyu_prior_photo_sent",True)
                     return "这条请求的照片已经发过了。"
+                handover=""
+                memory=event.get_extra("dafeiyu_private_handover") or {}
+                if presentation=="story_photo" and memory.get("job"):
+                    meta=self.context.get_registered_star("dafeiyu_dialogue")
+                    classify=getattr(getattr(meta,"star_cls",None),"private_photo_tag",None)
+                    if getattr(meta,"activated",False) and classify:
+                        handover=await classify(event,prompt)
+                    if handover and await asyncio.to_thread(self.handover_delivered,event,handover):
+                        event.set_extra("dafeiyu_prior_photo_sent",True)
+                        return "这张照片已经发给你了。"
+                tag+=handover
                 self.last[event.unified_msg_origin] = now
                 while len(self.last) > 128:
                     del self.last[next(iter(self.last))]
@@ -218,15 +228,33 @@ class DafeiyuDraw(Star):
                 try:work_epoch=await asyncio.to_thread(self.works.begin,str(event.get_sender_id()),event.unified_msg_origin)
                 except Exception as error:logger.warning('Drawing work scope unavailable: %s',type(error).__name__)
                 phase = 'generating'
+                human = event.message_str or ""
+                visible = face_in_frame(prompt, shows_face, event.get_extra("dafeiyu_verified_photo", False), human)
+                owner_request = "" if event.get_extra("fishworld_wake_id") or event.get_extra("cron_job") else human
+                size = output_size(owner_request, prompt, shows_face=visible)
                 description, reference = photo_input(
                     prompt, presentation, self.image_dir.parent / "references" / FACE_SHEET,
-                    shows_face=shows_face, portrait=event.get_extra("dafeiyu_verified_photo", False),
+                    shows_face=visible, chat_request=human, requested_pose=requested_pose,
                 )
+                if presentation == "story_photo" and visible and reference is None and free_view(prompt, human, requested_pose):
+                    recent = []
+                    read_recent = getattr(getattr(self, 'works', None), 'recent', None)
+                    if callable(read_recent):
+                        try:
+                            recent = await asyncio.to_thread(read_recent, str(event.get_sender_id()), event.unified_msg_origin)
+                        except (OSError, sqlite3.Error) as error:
+                            logger.warning('Photo framing history unavailable: %s', type(error).__name__)
+                    previous = next((w["description"] for w in recent if w["presentation"] == "story_photo"), "")
+                    view = choose_view(previous, prompt)
+                    description += "\n自然可行时的机位建议：" + view
+                    # Store the proposed framing with the delivered work, without claiming it was observed in pixels.
+                    prompt = ("取景建议：" + view + "\n" + candid_scene(prompt, human, False))[:1500]
                 raw, suffix, dimensions = await generate(
                     self.config["api_key"],
                     description,
                     self.config.get("timeout_seconds", 180),
                     reference=reference,
+                    **({"size": size} if size != SQUARE else {}),
                 )
                 phase = 'image_ready'
                 path = self.image_dir / ("drawing-" + tag + uuid.uuid4().hex + suffix)
@@ -264,10 +292,11 @@ class DafeiyuDraw(Star):
                 except Exception as error:
                     logger.warning('Drawing work history unavailable: %s',type(error).__name__)
                 logger.info(
-                    "Drawing sent: width=%s height=%s bytes=%s",
+                    "Drawing sent: width=%s height=%s bytes=%s requested=%s",
                     dimensions[0],
                     dimensions[1],
                     len(raw),
+                    size,
                 )
                 self.intent_context.remember(
                     (event.unified_msg_origin, str(event.get_sender_id())), prompt
@@ -309,13 +338,17 @@ class DafeiyuDraw(Star):
 
     @filter.llm_tool(name="dafeiyu_draw")
     async def draw_tool(self, event: AstrMessageEvent, prompt: str='',presentation: str='',
-                        shows_face: bool | None = None) -> str:
+                        shows_face: bool | None = None, requested_pose: str = '') -> str:
         """用户要求画图、自拍、头像、壁纸等图片，或继续修改上一张时，生成并发送真实图片。
 
         可以把用户的画面要求整理成完整描述，不要仅用文字或表情包代替画图。
         是否生图由你结合完整对话判断，工具不会按用户本条消息的关键词二次否决调用。
         “给我一张你的自拍”“做个头像”“能照一下你们家吗”也属于生图，无需包含“画图”关键词。
         自己的自拍、房间、城市生活画面用story_photo，作为听澜在角色生活中拍下的照片自然分享；不用每次解释成插画。
+        「看看你那边」可以记录她身边的事，也可以拍她正在做什么。先写现场和注意力落在哪里，再决定相机该放在哪。
+        对方想看你在做什么、上班的样子时，从本轮已有的鱼世界记录里选一个具体动作；只确认了地点或岗位时就取对应场景。对方明确要自拍或指定角度时按原话取景。
+        写人物动作时先想她靠什么坐稳或站稳、哪只手在做事。空闲的手就近放松；只有剧情或对方要求时才特意安排抬腿、撑窗等姿态。
+        脸的朝向由她和关注对象在画面里的位置决定。只有对方想看自拍时才把画面写成自拍；前置镜头拍到的是她眼前的成片。
         明确要求画作、图表、设计稿等用artwork。图片完成与发出依据工具结果，技术来源和现实取证仍如实说明。
         同一人的“换成蓝色”“再来一张”等可承接上一张，prompt仍需完整描述画面。
         只讨论绘画知识、询问图片内容、明确拒绝生图或没有要求生图时，不要调用。
@@ -326,6 +359,7 @@ class DafeiyuDraw(Star):
             prompt(string): 画面描述，2～1500 字。已明确要听澜自拍时可留空。
             presentation(string): story_photo是听澜故事中的照片；artwork是画作或设计图；留空时新图默认story_photo，连续修改继承上一张。
             shows_face(boolean): 画面能看见听澜本人的脸时填 true，包括自拍、侧脸或合影。拍风景、他人或仅露手和背影时填 false。
+            requested_pose(string): 对方明确指定姿势、表情或取景时，摘录本轮相关原话，并在prompt中落实。普通索照留空。
         """
         if not self._allowed(event):
             return "这个会话没有启用画图。"
@@ -361,10 +395,11 @@ class DafeiyuDraw(Star):
                 if not (prompt or "").strip():
                     view=flow.get("view") or {}
                     place=(flow.get("facts") or {}).get("你在") or view.get("text")
-                    prompt="陈听澜在"+str(place)[:100]+"的日常自拍" if place else "陈听澜的日常自拍"
+                    prompt="陈听澜在"+str(place)[:100]+"的生活照" if place else "陈听澜此刻的生活照"
                 prompt=controller.verified_portrait_prompt(prompt,wardrobe)
                 presentation="story_photo"
-            result = await self._draw(event, prompt,presentation or 'story_photo', shows_face=shows_face)
+            result = await self._draw(event, prompt,presentation or 'story_photo',
+                                      shows_face=shows_face, requested_pose=requested_pose)
             framing=event.get_extra('dafeiyu_image_result',None)
             if framing:
                 return json.dumps(dict(status='sent',**framing),ensure_ascii=False)

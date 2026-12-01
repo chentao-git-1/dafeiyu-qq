@@ -71,6 +71,8 @@ def parse_scoped(event, text):
     if mood:
         event.set_extra(MOOD_PROPOSAL,None)
     obj, recovered=_generation_object(text,True)
+    if mood:
+        event.set_extra("dafeiyu_mood_field_present","self_mood" in obj)
     proposal=obj.pop("self_mood",None)
     if flow:
         extra=obj.pop("fishworld",{})

@@ -2,6 +2,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import re
 import sqlite3
 import time
@@ -13,7 +14,7 @@ from dafeiyu.memory.interaction import SENSITIVE
 
 TURN = "dafeiyu_self_mood_turn"
 PROPOSAL = "dafeiyu_self_mood_proposal"
-WORLD_KINDS = {"event": "鱼世界通知", "world_go": "出行回执", "world_do": "行动回执", "world_say": "发言回执"}
+WORLD_KINDS = {"event": "鱼世界记录", "world_go": "出行回执", "world_do": "行动回执", "world_say": "发言回执"}
 BEIJING = timezone(timedelta(hours=8))
 
 
@@ -123,7 +124,6 @@ async def prepare(plugin, event, human):
     if message_id and human and not human.startswith("/") and type(stamp) in (int, float):
         sources["chat"] = (chat_source(event.unified_msg_origin, event.get_sender_id(), message_id), stamp, human)
         offered["chat"] = "当前说话人的原话"
-    notifications = []
     verified_wake = (event.get_extra("fishworld_wake_id") and message_id.startswith("fishworld_")
                      and fish.follow_scope(event) and not event.get_extra("fishworld_manual_wake"))
     events = (event.get_extra("fishworld_mood_events", []) or []) if verified_wake else []
@@ -134,12 +134,13 @@ async def prepare(plugin, event, human):
             continue
         key = f"event{index}"
         sources[key] = (mark("world event", row["id"]), row["received"], row["text"])
-        notifications.append(row["id"])
         offered[key] = row["text"][:70]
     details, available, evidence = await describe(plugin, event, view) if message_id else ([], {}, {})
     if message_id:
-        turn = mark("wake events","/".join(sorted(notifications))) if notifications else mark("turn",identity)
-        event.set_extra(TURN, {"scope": scope, "turn": turn, "sources": sources, "mid": message_id,
+        # Replayed notifications retain their own source ID even when a new
+        # wake handles a different action alongside them.
+        turn = mark("turn",identity)
+        event.set_extra(TURN, {"scope": scope, "turn": turn, "sources": sources, "receipts": {}, "mid": message_id,
                                "available": available, "tone": view["tone"], "evidence": evidence,
                                "origin": event.unified_msg_origin, "offered_view": view})
     packet = {"听澜自己的心情": view["score"], "感受": details or view["tone"], "本轮来源": offered}
@@ -150,11 +151,55 @@ async def prepare(plugin, event, human):
 
 def record_action(event, name, args, text):
     context = event.get_extra(TURN)
-    if (context and text and not text.lstrip().lower().startswith(("[e_", "error:"))
-            and not re.search(r"没有执行|未执行|未发送|没有这个地点", text[:120])):
-        request_id = args.get("request_id") or context["turn"]
-        key = mark("action/"+name,str(request_id))
-        context["sources"][name] = (key, time.time(), text[:1500])
+    if (not context or not text or text.lstrip().lower().startswith(("[e_", "error:"))
+            or re.search(r"没有执行|未执行|未发送|没有这个地点", text[:120]) or SENSITIVE.search(text)):
+        return
+    from .current_activity import FOOTER, clock_at
+    now = time.time()
+    lines = text.strip().splitlines()
+    if not lines:
+        return
+    if name in ("world_go","world_do") and not lines[0].startswith(
+            ("好的，","好的。","你买了","你付了","你花了","你打包了","你把")):
+        return
+    if name=="world_say":
+        from .handovers import SAY_RECEIPT
+        if not SAY_RECEIPT.match(lines[0]) and not lines[0].startswith(("已说出","已发送","留言已送达")):
+            return
+    footer = FOOTER.fullmatch(lines[-1])
+    stamp = clock_at(footer[1], now) if footer else None
+    request_id = args.get("request_id") or args.get("requestId")
+    if request_id:
+        identity = str(request_id)
+    else:
+        # Identical acknowledgements with a native clock survive a redelivery.
+        # Without one the evidence only identifies an operation within this turn.
+        identity = json.dumps([stamp.isoformat() if stamp else context["turn"], args,
+                               lines[:-1] if footer else lines], sort_keys=True, ensure_ascii=False)
+    key = mark("action/" + name, identity)
+    receipts = context["receipts"]
+    if key in receipts:
+        return
+    slot = name + ":" + str(1 + sum(label.startswith(name + ":") for label in receipts.values()))
+    receipts[key] = slot
+    context["sources"][slot] = (key, min(now,stamp.timestamp()) if stamp else now, text[:1500])
+
+
+def project_receipts(messages, request, marker):
+    context = getattr(request, "_dafeiyu_mood_turn", None)
+    if not context or not context.get("receipts"):
+        return messages
+    rows = [[slot, context["sources"][slot][2].splitlines()[0][:64]] for slot in context["receipts"].values()]
+    body = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+    note = "\n<!-- BEGIN_DAFEIYU_MOOD_RECEIPTS -->\n" + body + "\n<!-- END_DAFEIYU_MOOD_RECEIPTS -->"
+    for i, msg in enumerate(messages):
+        role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
+        content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
+        if role == "system" and isinstance(content, str) and marker in content:
+            result = list(messages)
+            result[i] = dict(msg, content=content+note) if isinstance(msg,dict) else msg.model_copy(update={"content":content+note})
+            return result
+    return messages
 
 
 def grounded_change(context, choice, legacy):
@@ -162,6 +207,12 @@ def grounded_change(context, choice, legacy):
         return None
     key, quote = choice.get("source"), choice.get("quote")
     source = context["sources"].get(key) if isinstance(key,str) else None
+    if isinstance(key,str) and key in ("world_do","world_go","world_say") and isinstance(quote,str) and quote.strip():
+        matches = [s for slot,s in context["sources"].items() if slot.startswith(key+":") and quote.strip() in s[2]]
+        source = matches[0] if len(matches)==1 else None
+    # Only a precise native receipt or encounter can supply its own excerpt.
+    if source and quote is None and not legacy and key!="chat":
+        quote = source[2].splitlines()[0][:64]
     if not source or not isinstance(quote, str) or not 2 <= len(quote.strip()) <= (100 if legacy else 64):
         return None
     quote = quote.strip()
@@ -176,27 +227,52 @@ def grounded_change(context, choice, legacy):
         cause = {"kind": "chat", "mid": context["mid"], "start": start, "size": len(quote),
                  "digest": excerpt_digest(source[0], source[2], quote)}
     else:
-        cause = {"kind": "event" if key.startswith("event") else key, "text": quote}
+        cause = {"kind": "event" if key.startswith(("event","encounter")) else key.partition(":")[0], "text": quote}
     resolves = choice.get("settles")
     return {"source": source[0], "at": source[1], "tone": choice.get("tone"), "delta": delta,
             "strength": choice.get("strength", max(1, abs(delta))), "span": choice.get("span", "中"), "cause": cause,
             "settles": context["available"].get(resolves) if isinstance(resolves, str) else None}
 
 
-async def commit(plugin, event):
+def outcome(plugin, event, status):
+    if event.get_extra("dafeiyu_mood_outcome"):
+        return
+    event.set_extra("dafeiyu_mood_outcome", status)
+    plugin.review_stats["mood_"+status] += 1
+    logger.info("[self-mood] channel=%s result=%s", "world" if event.get_extra("fishworld_wake_id") else "qq", status)
+
+
+async def commit(plugin, event, *, withheld=False):
     context = event.get_extra(TURN)
     proposal = event.get_extra(PROPOSAL)
-    if not context or not isinstance(proposal, dict):
+    if not context or event.get_extra("dafeiyu_mood_outcome"):
         return
+    if withheld:
+        return outcome(plugin,event,"withheld")
+    if proposal is None and not event.get_extra("dafeiyu_mood_field_present"):
+        return outcome(plugin,event,"omitted" if context["sources"] else "no_source")
+    if not isinstance(proposal,dict):
+        return outcome(plugin,event,"invalid")
     legacy = "feelings" not in proposal
     choices = [proposal] if legacy else proposal["feelings"]
+    if not legacy and choices == []:
+        return outcome(plugin,event,"unchanged")
     if not isinstance(choices, list) or not 1 <= len(choices) <= 3:
-        return
+        return outcome(plugin,event,"invalid")
     try:
         changes = [change for item in choices if (change := grounded_change(context, item, legacy)) is not None]
         write = getattr(fish_instance(plugin), "update_feelings", None)
-        if changes and write:
-            await write(event, context["scope"], context["turn"], changes)
+        if not changes:
+            return outcome(plugin,event,"unmatched")
+        if not write:
+            return outcome(plugin,event,"unavailable")
+        saved = await write(event, context["scope"], context["turn"], changes)
+        if saved:
+            count=event.get_extra("dafeiyu_mood_accepted",len(changes))
+            outcome(plugin,event,"partial" if count<len(choices) else "updated")
+        else:
+            outcome(plugin,event,event.get_extra("dafeiyu_mood_write_result","rejected"))
     except Exception as error:
         # Optional state should never replace an already valid QQ reply on write failure.
         logger.warning("Self mood update unavailable (%s)", type(error).__name__)
+        outcome(plugin,event,"unavailable")

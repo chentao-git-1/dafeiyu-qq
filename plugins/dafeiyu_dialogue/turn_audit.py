@@ -33,6 +33,17 @@ class Turn:
     repairs: int = 0
     shape: str = "none"
     finished: bool = False
+    idle: bool = False
+    continuity_on_wire: bool = False
+    completed_action: str = ""
+    completed_label: str = ""
+    intention: bool = False
+    native_ids: set = field(default_factory=set)
+    local_places: set = field(default_factory=set)
+    first_choice: str = ""
+    choice_id: str = ""
+    read: bool = False
+    model_answered: bool = False
 
 
 def arm(event, nonce):
@@ -91,6 +102,57 @@ def _text_parts(content):
                 yield part["text"]
 
 
+def is_world_attempt():
+    turn = _attempt.get()
+    return turn is not None and not turn.finished
+
+
+def prepare_choice(event,packet,menu,local_places=()):
+    turn=event.get_extra(EVENT_KEY)
+    if not turn or turn.finished or turn.payloads:return
+    expect(event,"WORLD_CONTINUITY",packet)
+    turn.idle=bool(event.get_extra("fishworld_idle_turn"))
+    done=packet.get("上一步已完成") or {}
+    turn.completed_action=done.get("动作","")
+    turn.completed_label=done.get("刚办完","")
+    turn.native_ids=set(menu)
+    turn.local_places=set(local_places)
+    turn.intention=bool(packet.get("自己的下一步"))
+
+
+def observe_choice(nonce,response,tools):
+    """Observe the primary model's choice, in model order, before the executor can reject it."""
+    turn=_turns.get(nonce) if nonce else None
+    if not turn or turn.finished or not turn.idle or turn.first_choice:return
+    turn.model_answered=True
+    names=getattr(response,"tools_call_name",None) or []
+    args=getattr(response,"tools_call_args",None) or []
+    lookup=getattr(tools,"get_tool",None)
+    for i,name in enumerate(names):
+        native=lookup(name) if callable(lookup) and isinstance(name,str) else None
+        fields=args[i] if i<len(args) and isinstance(args[i],dict) else {}
+        if getattr(native,"mcp_server_name","")!="fish-world":
+            turn.first_choice="other_tool"
+        elif name in ("world_now","world_guide","world_history","world_find","world_profile") or (
+                name=="world_go" and not fields.get("by") and fields.get("place") not in turn.local_places):
+            turn.read=True
+            continue
+        elif name=="world_do":
+            value=fields.get("id")
+            if isinstance(value,str) and value and value in (turn.completed_action,turn.completed_label):
+                turn.first_choice="new_reason" if fields.get("repeat_for") else "repeat"
+                turn.choice_id=turn.completed_action
+            else:
+                turn.first_choice="different"
+                if isinstance(value,str) and value in turn.native_ids:turn.choice_id=value
+        elif name in ("world_go","world_update","world_say"):
+            turn.first_choice="different"
+            turn.choice_id=name
+        else:
+            turn.first_choice="other_tool"
+        break
+
+
 def _matches(tail, name, expected):
     if expected is None:
         return False
@@ -125,9 +187,11 @@ def observe_payload(payload, extra):
     json_mode = isinstance(fmt, dict) and fmt.get("type") in ("json_object", "json_schema")
     mood = _matches(tail, "SELF_MOOD", turn.expected.get("SELF_MOOD"))
     world = _matches(tail, "WORLD_PREFETCH", turn.expected.get("WORLD_PREFETCH"))
-    logger.info("[world-turn] turn=%s phase=wire contract=%d json=%d mood=%d world=%d prepared_mood=%d prepared_world=%d mood_mode=%s",
+    turn.continuity_on_wire=_matches(tail,"WORLD_CONTINUITY",turn.expected.get("WORLD_CONTINUITY"))
+    ref = '"current_event_source": {"kind": "fishworld_wake", "text_ref": "current_user_message"}' in tail
+    logger.info("[world-turn] turn=%s phase=wire contract=%d json=%d mood=%d world=%d prepared_mood=%d prepared_world=%d mood_mode=%s wake_ref=%d",
                 turn.tag, contract, json_mode, mood, world, "SELF_MOOD" in turn.expected, "WORLD_PREFETCH" in turn.expected,
-                turn.mood_mode if mood else "missing")
+                turn.mood_mode if mood else "missing", ref)
 
 
 def format_recovery(event):
@@ -149,10 +213,20 @@ def failed_shape(event, text, error):
         turn.shape = "schema"
 
 
-def finish(event):
+def finish(event,stats=None):
     turn = event.get_extra(EVENT_KEY)
     if turn and not turn.finished:
         turn.finished = True
-        logger.info("[world-turn] turn=%s phase=end payloads=%d first_confirmed=%d format_calls=%d shape=%s valid=%d quiet=%d",
+        valid=bool(event.get_extra("dafeiyu_generation_valid"))
+        quiet=bool(event.get_extra("dafeiyu_world_quiet"))
+        sampled=turn.idle and valid and turn.first_confirmed and turn.continuity_on_wire and turn.model_answered
+        decision=(turn.first_choice or ("read_only" if turn.read else "rest" if quiet else "other_tool")) if sampled else "unsampled"
+        if sampled and stats is not None:
+            stats["world_idle_choice_observed"]+=1
+            if turn.completed_action:
+                stats["world_idle_choice_after_completion"]+=1
+                stats["world_idle_choice_"+decision]+=1
+        logger.info("[world-turn] turn=%s phase=end payloads=%d first_confirmed=%d format_calls=%d shape=%s valid=%d quiet=%d idle=%d continuity=%d completed=%d intent=%d choice=%s action=%s",
                     turn.tag, turn.payloads, turn.first_confirmed, turn.repairs, turn.shape,
-                    bool(event.get_extra("dafeiyu_generation_valid")), bool(event.get_extra("dafeiyu_world_quiet")))
+                    valid,quiet,turn.idle,turn.continuity_on_wire,bool(turn.completed_action),turn.intention,decision,
+                    turn.choice_id if re.fullmatch(r"[a-z][a-z0-9_-]{0,55}",turn.choice_id) else "-")

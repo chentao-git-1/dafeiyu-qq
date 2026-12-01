@@ -58,7 +58,20 @@ def match_place(text, names):
 
 
 def project(pages, human, previous, hint, day, complete):
-    lines = [line for page in pages for line in page.splitlines() if ROW.match(line)]
+    # Dated FishWorld timelines can prefix the clock with 昨天 or MM-DD.
+    # Only a label for the requested local day can supply that day's receipts.
+    labels=set()
+    if day:
+        target=datetime.strptime(day,'%Y-%m-%d').date()
+        labels.update((day,day[5:],f'{target.month}月{target.day}日'))
+        days_ago=(datetime.now(SHANGHAI).date()-target).days
+        if 0<=days_ago<=2:labels.add(('今天','昨天','前天')[days_ago])
+    lines=[]
+    for page in pages:
+        for raw in page.splitlines():
+            line=raw.strip();label,sep,rest=line.partition(' ')
+            if sep and label in labels:line=rest.lstrip()
+            if ROW.match(line):lines.append(line)
     arrivals = []
     for line in lines:
         stamp, detail = ROW.match(line).groups()

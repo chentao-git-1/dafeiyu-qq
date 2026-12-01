@@ -4,25 +4,80 @@ Business rules live in dafeiyu; event registration remains in main.py.
 """
 import asyncio
 import copy
+import re
 import time
 import json
 from datetime import datetime
 from astrbot.api import logger
-from . import self_mood, turn_audit
+from . import fact_check, private_diary, self_mood, turn_audit
 from dafeiyu.dialogue.review import review, verify_revision, packet_key, ReviewResult, UNAVAILABLE, SCHEMA_RETRY
 from dafeiyu.dialogue.self_state import self_state
 from dafeiyu.dialogue.generation import parse_generation, claim_sources, validate_claim_sources, request_contract
 from dafeiyu.dialogue.learning import LearningStore, proposals
 
-from .prompt_cache import merge_world_snapshot
-from .world_observation import SHANGHAI, binding_scope, current_field, place_record, visit_actions
+from . import world_prefetch
+from .world_observation import SHANGHAI, binding_scope, place_record, visit_actions
 from .purchase_evidence import CHECK as PURCHASE_CHECK, calibrate, prepare_purchase
-from .world_receipts import ledger_for, unsupported_world_spans
+from .world_receipts import asks_fridge_status, ledger_for, unsupported_world_spans
 from .route_receipts import ROUTE, refresh_if_due, route_wording
 from .spoken_price import QUOTE, quote_wording
 from . import followthrough
 from .world_activity import FLOW, parse_scoped
 from .world_outing import accepted_plan
+from . import photo_reply
+
+
+_TRAVEL_UPDATE = re.compile(
+    r'(?:那|这就)?(?:我)?(?:现在|已经|刚刚?|正好|这就|先|马上|这会儿)?(?:'
+    r'(?:要|准备|该|就|得)?(?:出门|动身|出发|赶路|继续走|上楼)(?:去放东西|放东西|回家)?[了啦咯啰喽哈啊呀]?'
+    r'|(?:快(?:要)?|马上|就要|差不多)?(?:到家|到家门口)(?:了|啦|了吧)?'
+    r'|换(?:双|个)?鞋(?:就|再)?(?:出门|走|出发)[了啦]?'
+    r'|拐过(?:前面)?(?:那|这)?个?路口就到[了啦]?'
+    r'|(?:预计|大概|差不多)?(?:\d{1,2}[:：]\d{2}|[零一二两三四五六七八九十\d]{1,3}点(?:半|一刻|钟)?)'
+    r'(?:左右)?(?:能|就)?(?:到家|出门|动身|出发)[了啦]?'
+    r'|(?:等我)?到(?:家|了)(?:再|就)?(?:跟你说(?:一声)?|告诉你|给你(?:看看|看|发)(?:那儿的猫|照片|相片)?)'
+    r'|(?:到时(?:候)?|到那会儿|待会儿?|回头|一会儿|晚点|到家后)(?:再|就|会)?(?:来)?'
+    r'(?:喊你|叫你|找你|跟你说(?:一声)?|告诉你|给你(?:发(?:消息|照片)|报(?:信|个信)))'
+    r')'
+)
+# In spontaneous speech the preparation before the transit verb can be anything.
+# A direction, a preference or a conditional plan is not a first-person progress report.
+_TRAVEL_PREDICATE = re.compile(r'(?:那|这就)?我[^，。？！；“”「」\n]{0,30}(?:出门|出发|动身|上楼|到家|赶路|回家)(?:去|了|啦|咯|喽|哈|呀|啊|啰|了哈|了啊)?')
+_NON_REPORT = re.compile(r'如果|要是|等到|等你|等他|等她|等雨|的话|喜欢|不爱|想念|希望|盼|感觉|觉得|好奇|担心|习惯|也许|可能|以为|问|说过|记得|陪你|和你|跟你|你|[他她]|昨天|以前|上回|上次|那天|没|不|别|能否|会不会')
+
+
+def without_travel_tail(text):
+    """Keep the writer's own closing before an unsolicited update or promised check-in."""
+    pieces=list(re.finditer(r'([^，,。.!！?？；;\n]+)([，,。.!！?？；;\n]*)',text))
+    end=len(pieces)
+    while end:
+        clause=pieces[end-1][1].strip()
+        report=_TRAVEL_UPDATE.fullmatch(clause) or (_TRAVEL_PREDICATE.fullmatch(clause) and not _NON_REPORT.search(clause))
+        # A question, for instance “我到家了吗？”, is not a report.
+        if not report or '?' in pieces[end-1][2] or '？' in pieces[end-1][2]:break
+        end-=1
+    if end==len(pieces):return text
+    if end==0:return ''
+    keep=text[:pieces[end].start()].rstrip()
+    if keep.endswith(('，',',','；',';')):keep=keep[:-1].rstrip()+'。'
+    return keep
+
+
+def personal_feeling(human):
+    """A direct first-person disclosure at the end of a conversational turn."""
+    if (not isinstance(human,str) or len(human)>260 or re.search(r'[？?“”「」『』"‘’]',human)
+            or re.search(r'如果|假如|比如|举例|台词|原话|(?:帮|替)我|给我(?:看|查|发|找)|'
+                         r'查(?:一下|下|查|看)|几[点时]|什么时候|怎么(?:查|办)|在哪|多少钱|'
+                         r'(?:^|[，,。！!])\s*(?:请|麻烦你|你(?:去|能|要|帮|把)|去(?:找|买|查|做)|发给)',human)):
+        return False
+    feeling = re.search(r'(?:^|[，,。；;！!\n])\s*我(?:今天|现在|这会儿|心里|感觉|觉得)?'
+                        r'(?:真的?|有点(?:儿)?|挺|好|好像有点|太|特别|实在|很|有些)?'
+                        r'(?:烦(?:躁)?|累|委屈|憋屈|难受|难过|焦虑|郁闷|沮丧|失落|紧张|开心|高兴)'
+                        r'(?:得慌|坏了|极了|透了|死了|了|啊|呀|唉)?[。！!…\s]*$',human)
+    if not feeling:
+        return False
+    preceding = human[:feeling.start()].rstrip()
+    return not re.search(r'(?:说|问|写|告诉|转述|发来)(?:了|道|我|你|她|他|一句|一声|这句)*(?:[：:，,]|$)', preceding)
 
 
 class GenerationWorkflow:
@@ -48,7 +103,8 @@ class GenerationWorkflow:
             body = quote_wording(body,quote,final)
         if event.get_extra('dafeiyu_semantic_forgetting',False):
             return body
-        return ledger_for(self).wording(self.context,event,body,event.message_str or '',time.time())
+        body = ledger_for(self).wording(self.context,event,body,event.message_str or '',time.time())
+        return await fact_check.wording(self,event,body) if final else body
 
     def purchase_wording(self, event, text):
         check = event.get_extra(PURCHASE_CHECK)
@@ -65,7 +121,7 @@ class GenerationWorkflow:
             return
         tool = request.func_tool.get_tool("world_history") if request.func_tool else None
         scope = binding_scope(self.context, event)
-        if await prepare_purchase(self, event, request, human, tool, scope):
+        if await prepare_purchase(self, event, request, private_diary.purchase_question(event,human) or human, tool, scope):
             return
         if getattr(tool, "mcp_server_name", None) != "fish-world" or not getattr(tool, "active", False):
             return
@@ -119,58 +175,88 @@ class GenerationWorkflow:
                                       + "\n<!-- END_DAFEIYU_PLACE_HISTORY -->")
 
     async def prefetch_world_now(self, event, request):
-        """Move a configured wake's existing MCP query ahead of its first model call."""
-        detailed_chat = event.get_extra("dafeiyu_current_world_detail", False)
-        if not (event.get_extra("fishworld_prefetch_world_now", False) or detailed_chat):
-            return
+        """Read the configured native overview once and expose a bounded receipt on the first model call."""
+        food=(not event.get_extra("fishworld_wake_id") and event.is_private_chat()
+              and asks_fridge_status(getattr(event,'message_str','') or ''))
+        detailed=event.get_extra("dafeiyu_current_world_detail",False) and not food
+        if not (event.get_extra("fishworld_prefetch_world_now",False) or detailed or food):return
         from astrbot.core.agent.mcp_client import MCPTool
         from astrbot.core.agent.run_context import ContextWrapper
 
-        toolset = request.func_tool
-        tool = toolset.get_tool("world_now") if toolset else None
-        if not isinstance(tool, MCPTool) or tool.mcp_server_name != "fish-world" or not getattr(tool, "active", True):
+        scope=binding_scope(self.context,event)
+        cached=event.get_extra(world_prefetch.CACHE)
+        if cached is not None:
+            prior,coverage=cached
+            if prior!=scope or event.get_extra("dafeiyu_semantic_forgetting"):
+                world_prefetch.withdraw(event,request)
+                if coverage:world_prefetch.report(self,event,"failed","scope_changed")
+                event.set_extra(world_prefetch.CACHE,(scope,None))
+            elif coverage:
+                world_prefetch.attach(event,request,event.get_extra(world_prefetch.TEXT_KEY),coverage,detailed)
             return
-        key = "dafeiyu_prefetched_world_now"
-        text = event.get_extra(key, None)
-        if text is None:
-            event.set_extra(key, "")
-            rows_key = "dafeiyu_dialogue_tool_evidence"
-            before = len(event.get_extra(rows_key, []))
-            try:
-                result = await asyncio.wait_for(tool.call(ContextWrapper(context=None, tool_call_timeout=5)), 5)
-                await self.collect_tool_evidence(event, tool, {}, result)
-            except Exception as exc:
-                logger.info("[cache-world] world_now prefetch fallback: %s", type(exc).__name__)
-                return
-            rows = event.get_extra(rows_key, [])
-            if len(rows) <= before or not rows[-1]["complete"]:
-                logger.info("[cache-world] world_now prefetch fallback: missing complete result")
-                return
-            text = rows[-1]["result"]
-            event.set_extra(key, text)
-            logger.info("[cache-world] world_now ready before first model call")
-        if text:
-            if detailed_chat:
-                field = "自行车" if event.get_extra("dafeiyu_detail_is_bicycle", False) else "穿着"
-                text = current_field(text, field)
-            else:
-                request.system_prompt, saved = merge_world_snapshot(request.system_prompt, text)
-                if saved:
-                    logger.info("[cache-world-merge] snapshot_characters_saved=%d", saved)
-            data = json.dumps({"evidence_id": "tool:world_now", "result": text}, ensure_ascii=False)
-            turn_audit.expect(event, "WORLD_PREFETCH", data)
-            request.system_prompt += (
-                "\n<!-- BEGIN_DAFEIYU_WORLD_PREFETCH -->\n" + data.replace("<", "\\u003c")
-                + "\n<!-- END_DAFEIYU_WORLD_PREFETCH -->"
-            )
-            if detailed_chat:
-                request.system_prompt += "\n<!-- BEGIN_DAFEIYU_WORLD_DETAIL -->\n本轮查询当前穿戴或物品位置\n<!-- END_DAFEIYU_WORLD_DETAIL -->"
+        event.set_extra(world_prefetch.CACHE,(scope,None))
+        event.set_extra(world_prefetch.TEXT_KEY,"")
+        if event.get_extra("dafeiyu_semantic_forgetting") or (event.is_private_chat() and scope is None):
+            world_prefetch.report(self,event,"failed","scope_unavailable")
+            return
+        tool=request.func_tool.get_tool("world_now") if request.func_tool else None
+        if not isinstance(tool,MCPTool) or tool.mcp_server_name!="fish-world" or not getattr(tool,"active",True):
+            reason="tool_missing" if tool is None else "tool_inactive" if not getattr(tool,"active",True) else "wrong_tool"
+            world_prefetch.report(self,event,"failed",reason)
+            return
+        slots=len(event.get_extra("dafeiyu_dialogue_tool_evidence",[]))
+        try:
+            result=await asyncio.wait_for(tool.call(ContextWrapper(context=None,tool_call_timeout=5)),5)
+        except asyncio.CancelledError:raise
+        except TimeoutError:
+            world_prefetch.report(self,event,"failed","timeout",slots=slots)
+            return
+        except Exception as exc:
+            reason="session_unavailable" if "MCP session is not available" in str(exc) else "call_exception"
+            world_prefetch.report(self,event,"failed",reason,slots=slots,code=type(exc).__name__)
+            return
+        if binding_scope(self.context,event)!=scope or event.get_extra("dafeiyu_semantic_forgetting"):
+            world_prefetch.report(self,event,"failed","scope_changed",slots=slots)
+            return
+        view=world_prefetch.inspect_result(result)
+        if not view.text:
+            world_prefetch.report(self,event,"failed",view.reason,source=len(view.raw),slots=slots,code=view.code)
+            return
+        # Existing observers receive the original MCP result, including unread speech.
+        # The model receipt is independent of how many ordinary evidence slots are left.
+        try:
+            await self.collect_tool_evidence(event,tool,{},result,observation=view)
+        except asyncio.CancelledError:raise
+        except Exception as exc:
+            self.review_stats['world_prefetch_observer_error']+=1
+            logger.warning("[world-prefetch] observer_error=%s",type(exc).__name__)
+        if binding_scope(self.context,event)!=scope or event.get_extra("dafeiyu_semantic_forgetting"):
+            world_prefetch.report(self,event,"failed","scope_changed",slots=slots)
+            return
+        if world_prefetch.latest(self,event)!=view.evidence():
+            event.set_extra(world_prefetch.LATEST,(scope,view.evidence()))
+        event.set_extra(world_prefetch.CACHE,(scope,view.coverage))
+        event.set_extra(world_prefetch.TEXT_KEY,view.text)
+        world_prefetch.attach(event,request,view.text,view.coverage,detailed)
+        world_prefetch.report(self,event,view.coverage,view.reason,source=len(view.raw),shown=len(view.text),slots=slots)
 
     async def parse_generation_response(self, event, text):
         try:
             return parse_scoped(event,text)
         except (ValueError, TypeError) as error:
             turn_audit.failed_shape(event, text, error)
+            if photo_reply.confirmed_image(event):
+                raise
+            if private_diary.pages(event):
+                local=await private_diary.recover_read(self,event,self.natural().input_snapshot(event)['text'])
+                if local is not None:return local
+            photo_context=event.get_extra(photo_reply.PRIOR) and photo_reply.private_owner(event)
+            if photo_context or (event.get_extra(photo_reply.REACTION) and photo_reply.private_owner(event)):
+                human=self.natural().input_snapshot(event)['text']
+                local=photo_reply.local_reply(event,human,text)
+                if local is not None:
+                    self.review_stats['photo_ack_recovered']+=1
+                    return local
             world_results = [
                 row for row in event.get_extra('dafeiyu_dialogue_tool_evidence', [])
                 if row.get('tool') in {
@@ -179,7 +265,27 @@ class GenerationWorkflow:
                     'world_feed', 'world_update', 'world_guide'
                 } and row.get('complete') and row.get('result')
             ]
-            if not world_results:
+            latest=world_prefetch.latest(self,event)
+            if world_results and latest and latest not in world_results:world_results.append(latest)
+            human=self.natural().input_snapshot(event)['text']
+            # This flag only selects a bounded format-repair path after failure.
+            # It never assigns the speaker an emotion or selects their normal reply.
+            talk_only=bool(re.search(r'(?:只|就)想(?:吐槽|聊聊|说两句|抱怨)|不想听(?:什么)?建议|听我(?:吐槽|说两句)|陪我(?:聊聊|待一会)|开个玩笑',human))
+            verified = event.get_extra(fact_check.KEY) or {}
+            disclosure = not (verified.get('focus') or verified.get('social')) and personal_feeling(human)
+            private_repair=(not photo_context and not world_results and photo_reply.private_owner(event)
+                            and event.unified_msg_origin.startswith('dafeiyu-qq:FriendMessage:')
+                            and (event.get_extra('dafeiyu_private_choice',False) or talk_only or disclosure)
+                            and isinstance(text,str) and 0<len(text.strip())<=1600 and '<think' not in text.lower()
+                            and not text.lstrip().lower().startswith(('<','error:','request failed:'))
+                            and not (event.get_extra(ROUTE) or (event.get_extra(FLOW) or {}).get('intent')
+                                     or event.get_extra('dafeiyu_world_action_scope')))
+            if not world_results and not photo_context and not private_repair:
+                raise
+            wording_only=not world_results and (photo_context or private_repair)
+            if wording_only and (event.get_extra('dafeiyu_confirmed_delivery') or
+                    event.get_extra('dafeiyu_dialogue_tool_evidence') or event.get_extra('dafeiyu_recovery_attempts',0)
+                    or (event.get_extra('dafeiyu_reply_delivery',{}) or {}).get('expired')):
                 raise
             from dataclasses import replace
             from dafeiyu.dialogue.generation import POLICY
@@ -190,15 +296,51 @@ class GenerationWorkflow:
                       '没有学习提案时仍输出完整的learning空提案结构。'
                       '引用世界结果使用external_action和tool:工具名。仅返回JSON。')
             packet = {
-                'human': self.natural().input_snapshot(event)['text'],
+                'human': human,
                 'draft': text,
                 'world_results': world_results,
             }
+            if wording_only:
+                from dafeiyu.memory.interaction import SENSITIVE
+                if SENSITIVE.search(human) or SENSITIVE.search(str(text or '')) or re.search(r'忘掉|忘记|删除|删掉|不许记|别记|别存|不要保存',human):raise
+                packet['draft']=str(text or '')[:1600]
+                if private_repair:
+                    if re.search(r'替我|帮我|记住|记下来|发给|发张|发图|执行|安排一下',human):raise
+                    if text.lstrip().startswith(('{','[','\x60')):
+                        from dafeiyu.dialogue.generation import _generation_object
+                        try:obj,_=_generation_object(text,False)
+                        except (ValueError,TypeError):obj={}
+                        reply=obj.get('reply')
+                        packet['draft']=reply[:1200] if isinstance(reply,str) else ''
+                    if talk_only or disclosure:
+                        policy+='接住对方自己讲的具体事和感受，给他继续说的余地。只用他表达过的感受，不补别人的动机或对话。笑声留给他自己解释。'
+                        self.review_stats['private_social_format_repairs']+=1
+                    else:
+                        policy+='对方想听你自己的选择。保留贴题的主观看法，用日常口吻说明偏好。'
+                        self.review_stats['private_choice_format_repairs']+=1
+                    policy+='草稿为空时依据human重新答这句话。只作聊天表达，不声称办过事或安排了行程。focus用self或social，claims留空。'
+                else:
+                    packet['上轮QQ回执']='上轮已向这位用户发出一张生成的图片。'
+                    policy+='回执能证实图片发出，画面细节仍需来源。'
+                    self.review_stats['photo_format_repairs']+=1
+                policy+='本轮只恢复当前私聊的文字，不写记忆、不触发工具。'
             raw = await asyncio.wait_for(
                 self.provider_call(event, json.dumps(packet, ensure_ascii=False),
                                    policy, 'generation_format'),
                 timeout=30,
             )
+            if wording_only:
+                from dafeiyu.dialogue.generation import empty_learning
+                obj=json.loads(raw)
+                if not isinstance(obj,dict):raise ValueError('Invalid private follow-up')
+                if private_repair and disclosure and re.fullmatch(r'[\s\[\]\d,，.]+',str(obj.get('reply') or '')):
+                    raise ValueError('Private reply contains only a numeric fragment')
+                if private_repair and (obj.get('claims')!=[] or not isinstance(obj.get('focus'),list)
+                        or not obj['focus'] or not all(v in ('self','social','feedback') for v in obj['focus'])):
+                    raise ValueError('Conversational repair introduced an unsupported claim')
+                obj={k:v for k,v in obj.items() if k in ('focus','reply','claims','expression')}
+                obj['learning']=empty_learning()
+                raw=json.dumps(obj,ensure_ascii=False)
             generated = parse_scoped(event,raw)
             return replace(generated, metadata_valid=False)
 
@@ -206,6 +348,7 @@ class GenerationWorkflow:
         if event.get_extra('dafeiyu_generation_final_text',None)==response.completion_text:return
         event.set_extra('dafeiyu_generation_valid',False)
         event.set_extra('fishworld_plan_change',None)
+        event.set_extra('fishworld_intent_eligible',False)
         event.set_extra('dafeiyu_learning_valid',False)
         event.set_extra('dafeiyu_learning_needs_check',False)
         event.set_extra('dafeiyu_learning_check_packet',None)
@@ -251,6 +394,14 @@ class GenerationWorkflow:
             offered.update(mood_evidence)
             current_sources = claim_sources(materials, tool_rows)
             current_sources.update(mood_evidence)
+            diary_sources=await private_diary.validated(self,event)
+            offered.update(diary_sources)
+            current_sources.update(diary_sources)
+            latest=world_prefetch.latest(self,event)
+            if latest:
+                # A selected excerpt can support only the facts in its actual text.
+                source={'kind':'external_action','data':latest}
+                current_sources['tool:world_now']=offered['tool:world_now']=source
             # A scoped receipt may have expired or been superseded since the request.
             if binding_scope(self.context,event):
                 live={r['id']:r for r in ledger_for(self).facts(self.context,event,time.time())}
@@ -260,6 +411,7 @@ class GenerationWorkflow:
                 invalid_world_spans=unsupported_world_spans(generated,current_sources)
             else:
                 invalid_world_spans=[]
+            if diary_sources:invalid_world_spans.extend(private_diary.unsupported(generated,current_sources))
             try:validate_claim_sources(generated, offered, current_sources)
             except ValueError:recover=True
             human=self.natural().input_snapshot(event)['text']
@@ -340,9 +492,20 @@ class GenerationWorkflow:
             sent=list(dict.fromkeys(r['text'] for r in confirmed if r.get('kind')=='reply' and r.get('text')))
             if sent:body='\n'.join(sent)
             else:
-                for span in invalid_world_spans:
-                    body=body.replace(span,'这件事我还没拿到确认')
+                body=ledger_for(self).repair_spans(self.context,event,body,invalid_world_spans,human,time.time(),
+                                                   generated.claims,current_sources)
                 body=await self.grounded_wording(event,body,final=True,memory=materials["memory"])
+                if not confirmed and private_diary.pages(event):
+                    body=private_diary.reading_reply(event,human,draft=body) or body
+                request=event.get_extra('dafeiyu_native_request',None)
+                if (getattr(request,'_dafeiyu_settled_private',False) is True and not confirmed and not tool_rows
+                        and not latest and not (generated.claims and not recover)
+                        and not event.get_extra('dafeiyu_world_action_scope') and not (event.get_extra(FLOW) or {}).get('intent')
+                        and not event.get_extra('dafeiyu_semantic_forgetting',False)):
+                    closing=without_travel_tail(body)
+                    if closing!=body:
+                        self.review_stats['private_travel_tails_removed']+=1
+                        body=closing or '嗯。'
             f=event.get_extra(FLOW)
             if f and f["auto"]:
                 share=not sent and followthrough.final_share(event,body)
@@ -358,11 +521,12 @@ class GenerationWorkflow:
             if not change and f and not recover:
                 change=accepted_plan(event,f,body)
             if (event.get_extra('fishworld_plan_scope') and not recover
-                    and privacy.get('action','none') == 'none' and change):
+                    and privacy.get('action','none') == 'none'):
                 from dafeiyu.memory.interaction import SENSITIVE
 
                 if not SENSITIVE.search(human) and not SENSITIVE.search(json.dumps(change,ensure_ascii=False)):
-                    event.set_extra('fishworld_plan_change',change)
+                    event.set_extra('fishworld_intent_eligible',True)
+                    if change:event.set_extra('fishworld_plan_change',change)
             event.set_extra('dafeiyu_generation_failure_kind',None)
             event.set_extra('dafeiyu_dialogue_last_review', 'contract')
             event.set_extra('dafeiyu_semantic_focus',list(generated.focus))
@@ -372,14 +536,27 @@ class GenerationWorkflow:
             if sent:
                 await self.natural().remember_delivered_reply(event)
                 await self.enqueue_learning(event)
-            if not recover and privacy.get("action","none")=="none" and not event.get_extra("dafeiyu_semantic_forgetting",False):
-                await self_mood.commit(self,event)
+            await self_mood.commit(self,event,withheld=bool(recover or privacy.get("action","none")!="none"
+                                   or event.get_extra("dafeiyu_semantic_forgetting",False)))
         except asyncio.CancelledError:
             event.set_extra('dafeiyu_public_ideas',[])
             response.completion_text = UNAVAILABLE
             raise
         except Exception as error:
             event.set_extra('dafeiyu_public_ideas',[])
+            if event.get_extra(self_mood.TURN):
+                self_mood.outcome(self,event,"withheld")
+            if stage=='format' and photo_reply.confirmed_image(event):
+                # The picture itself was the delivered answer. An invalid caption
+                # supplies neither learning metadata nor another outgoing QQ message.
+                response.completion_text=''
+                event.set_extra('dafeiyu_generation_final_text','')
+                event.set_extra('dafeiyu_generation_delivery_only',True)
+                event.set_extra('dafeiyu_generation_failure_kind',None)
+                event.set_extra('dafeiyu_dialogue_last_review','sent_image')
+                event.set_extra('dafeiyu_learning_pending',[])
+                self.review_stats['photo_only_turns']+=1
+                return
             if (self.model_verification_enabled() and stage=='format' and not event.get_extra('dafeiyu_recovery_attempts',0)
                     and not event.get_extra('dafeiyu_confirmed_delivery',[])
                     and not (event.get_extra('dafeiyu_reply_delivery',{}) or {}).get('expired')):
@@ -413,6 +590,7 @@ class GenerationWorkflow:
             if stage=='format':event.set_extra('dafeiyu_learning_state_urgent',True)
             delivered=any(r.get('kind')=='reply' and (r.get('text') or r.get('media_types'))
                 for r in event.get_extra('dafeiyu_confirmed_delivery',[]))
+            raw_text=response.completion_text
             response.completion_text = '' if delivered else UNAVAILABLE
             event.set_extra('dafeiyu_generation_final_text',response.completion_text)
             event.set_extra('dafeiyu_generation_delivery_only',delivered)
@@ -425,11 +603,16 @@ class GenerationWorkflow:
                 _finish=_raw.choices[0].finish_reason if _raw and getattr(_raw,'choices',None) else None
             except Exception:
                 _finish=None
-            logger.warning('Dialogue generation raw: finish=%s sample=%r',_finish,str(getattr(response,'completion_text',''))[:500])
+            raw_value=raw_text.lstrip() if isinstance(raw_text,str) else ''
+            shape=('empty' if not raw_value else 'json_like' if raw_value.startswith(('{','[','```')) else 'text')
+            logger.warning('Dialogue generation input: finish=%s shape=%s characters=%d',_finish,shape,len(raw_value))
             logger.warning('Dialogue generation unavailable (%s): %s; delivered_tail_suppressed=%s',stage,type(error).__name__,delivered)
 
     async def forget_legacy(self,event,turn,privacy):
         action=privacy['action'];ids=None if action=='forget_all' else privacy['ids']
+        if action in ('forget_all','forget_selected'):
+            from . import handovers
+            await asyncio.to_thread(handovers.forget,self,turn)
         if self._growth is not None and not turn.is_group and action in ('forget_all','forget_selected'):
             await asyncio.to_thread(self._growth.forget,turn.actor)
         meta=self.context.get_registered_star('astrbot_plugin_dafeiyu_draw')
