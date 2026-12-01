@@ -1,12 +1,21 @@
 """Small durable records scoped to the fish and the bound private conversation."""
 import copy
+from dataclasses import dataclass
 import math
 import re
 import time
 
-from .self_mood import apply_feelings, audience, mood_view
+from .self_mood import apply_feelings, audience, mood_view, number
 from . import mood_history
 from .intentions import Intentions
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class _ReplyWaitBinding:
+    """In-process snapshot held only while the confirmed QQ send is in flight."""
+    state: dict
+    binding: dict
+    key_hash: str
 
 
 def valid_photo(row):
@@ -91,28 +100,64 @@ class Followthrough(Intentions):
             if not scope or self.mood_scope(event)!=scope:
                 event.set_extra("dafeiyu_mood_write_result","scope_changed")
                 return False
-            old=self.store.data.get("self_mood")
-            now=time.time()
-            accepted=[]
-            new = apply_feelings(old, turn, changes, now, audience(event.unified_msg_origin),accepted=accepted)
-            if new is None:
-                seen=(old or {}).get("seen",[])
-                duplicate=any(t==turn for _,t,_ in seen) or bool(changes) and all(
-                    isinstance(c,dict) and any(s==c.get("source") for _,_,s in seen) for c in changes)
-                event.set_extra("dafeiyu_mood_write_result","duplicate" if duplicate else "rejected")
+            status, count = self._store_feelings(scope, event.unified_msg_origin, turn, changes, time.time())
+            if not count:
+                event.set_extra("dafeiyu_mood_write_result", status)
                 return False
-            previous=self.store.data.get("mood_journal")
-            journal=mood_history.append(previous,scope,old,new,accepted,now)
-            self.store.data["self_mood"]=new
-            self.store.data["mood_journal"]=journal
-            try:
-                self.store.save()
-            except Exception:
-                self.store.data["self_mood"]=old
-                self.store.data["mood_journal"]=previous
-                raise
-            event.set_extra("dafeiyu_mood_accepted",len(accepted))
+            event.set_extra("dafeiyu_mood_accepted", count)
             return True
+
+    def _store_feelings(self, scope, origin, turn, changes, now):
+        """Commit the mood and its journal together under the caller's binding lock."""
+        old = self.store.data.get("self_mood")
+        accepted = []
+        new = apply_feelings(old, turn, changes, now, audience(origin), accepted=accepted)
+        if new is None:
+            seen = (old or {}).get("seen", [])
+            duplicate = any(t == turn for _, t, _ in seen) or bool(changes) and all(
+                isinstance(c, dict) and any(s == c.get("source") for _, _, s in seen) for c in changes)
+            return ("duplicate" if duplicate else "rejected"), 0
+        previous = self.store.data.get("mood_journal")
+        journal = mood_history.append(previous, scope, old, new, accepted, now)
+        self.store.data.update(self_mood=new, mood_journal=journal)
+        try:
+            self.store.save()
+        except Exception:
+            self.store.data.update(self_mood=old, mood_journal=previous)
+            raise
+        return "updated", len(accepted)
+
+    def reply_wait_mood_binding(self, origin):
+        """Capture the owner's current private binding before the companion sends."""
+        owner = "7000000001"
+        if (origin != "dafeiyu-qq:FriendMessage:" + owner or self.storage_error
+                or not self.store or not self.config.get("enabled", True)):
+            return None
+        state = self.store.data
+        bound = state.get("binding") or {}
+        if (not state.get("key_hash") or bound.get("umo") != origin or bound.get("group_id")
+                or bound.get("message_type") != "FriendMessage" or bound.get("platform_id") != "dafeiyu-qq"
+                or bound.get("session_id") != owner or bound.get("sender_id") != owner
+                or bound.get("self_id") != "7000000002"):
+            return None
+        return _ReplyWaitBinding(state, bound, state["key_hash"])
+
+    async def record_reply_wait_mood(self, origin, key, sent_at, tone, *, binding):
+        """Record the companion's confirmed follow-up without inventing a chat or world source."""
+        if (not isinstance(binding, _ReplyWaitBinding) or not isinstance(key, str) or not key.strip()
+                or tone not in ("委屈", "生气") or not number(sent_at)):
+            return False
+        async with self.lock:
+            current = self.reply_wait_mood_binding(origin)
+            now = time.time()
+            if (current is None or binding.state is not current.state or binding.binding is not current.binding
+                    or binding.key_hash != current.key_hash or not 0 < sent_at <= now):
+                return False
+            source = audience("reply-wait:" + origin + "\0" + key)
+            turn = audience("reply-wait-turn:" + source)
+            changes = [{"source": source, "at": now, "tone": tone, "strength": 2, "delta": -2, "span": "短"}]
+            _, count = self._store_feelings((origin, current.key_hash), origin, turn, changes, now)
+            return bool(count)
 
     def owner_mood_history(self, scope, cutoff=0):
         if not self.store or self.storage_error or not self.config.get("enabled",True):

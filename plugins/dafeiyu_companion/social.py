@@ -4,6 +4,7 @@ import datetime as dt
 from decimal import Decimal,InvalidOperation
 import hashlib
 import json
+import sqlite3
 import time
 
 from astrbot.api import logger
@@ -14,7 +15,8 @@ from dafeiyu.dialogue.contracts import TurnContext
 from dafeiyu.dialogue.self_context import default_character
 from dafeiyu.initiative.social_intents import SocialIntentStore,SocialReply
 from dafeiyu.initiative.social_policy import choose,TZ
-from dafeiyu.social.store import DEFAULT,can_notify_profile
+from dafeiyu.social.store import DEFAULT,OWNER,can_notify_profile
+from .reply_expectation import expects_reply
 
 BOT='7000000002'
 PLATFORM='dafeiyu-qq'
@@ -142,7 +144,7 @@ class SocialEngine:
 
     def receipt(self,peer,body,since):
         rows=MemoryCatalog._read(self.root/'plugin_data/dafeiyu_runtime/outgoing.db',
-            'SELECT message_id,body FROM outgoing WHERE qq=? AND sent_at>=? ORDER BY sent_at DESC LIMIT 8',(peer,int(since)))
+            'SELECT message_id,body FROM outgoing WHERE qq=? AND sent_at>=? ORDER BY sent_at DESC,rowid DESC LIMIT 8',(peer,int(since)))
         return next((str(r['message_id']) for r in rows if r['body']==body.strip()[:1500]),'')
 
     async def send(self,row,epoch):
@@ -160,15 +162,30 @@ class SocialEngine:
         if current_epoch!=epoch or current_key!=row['decision'].get('_context_key'):
             await asyncio.to_thread(self.store.postpone,row['id'],self.clock()+60,'conversation_changed');return
         since=self.clock();body=row['decision']['private_message']
+        owner_epoch = None
+        previous_receipt = None
+        owner_question = peer == OWNER and expects_reply(body)
+        if owner_question:
+            try:
+                owner_epoch = await asyncio.to_thread(self.plugin.initiative.epoch)
+                previous_receipt = await asyncio.to_thread(self.receipt, peer, body, since)
+            except (OSError, sqlite3.Error) as error:
+                logger.warning('Could not prepare owner reply wait (%s)', type(error).__name__)
         if not body or not await asyncio.to_thread(self.store.begin_send,row['id'],epoch):return
         try:
-            await asyncio.wait_for(self.context.send_message(self.origin(peer),MessageChain(chain=[Plain(body)])),timeout=40)
+            routed=await asyncio.wait_for(self.context.send_message(self.origin(peer),MessageChain(chain=[Plain(body)])),timeout=40)
+            sent_at = self.clock()
             mid=await asyncio.to_thread(self.receipt,peer,body,since)
+            if owner_question and (not routed or previous_receipt is None or mid == previous_receipt):
+                mid = ''
             await asyncio.to_thread(self.store.finish_send,row['id'],mid,'' if mid else 'unconfirmed_delivery')
         except asyncio.CancelledError:
             await asyncio.to_thread(self.store.finish_send,row['id'],'','interrupted');raise
         except Exception as error:
             await asyncio.to_thread(self.store.finish_send,row['id'],'',type(error).__name__)
+        else:
+            if mid and owner_epoch is not None and OWNER not in self.plugin.state.get('care_disabled', []):
+                await asyncio.to_thread(self.plugin.initiative.arm_reply_wait, 'qq:' + mid, sent_at, owner_epoch)
 
     async def tick(self):
         if self.closed or self.lock.locked():return

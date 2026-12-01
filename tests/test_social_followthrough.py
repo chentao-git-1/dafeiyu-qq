@@ -14,6 +14,7 @@ import test_cognition as base
 from dafeiyu.dialogue.catalog import MemoryCatalog
 from dafeiyu.initiative.social_intents import SocialIntentStore,SocialReply,source_key
 from dafeiyu.initiative.social_policy import parse_decision,TZ
+from dafeiyu.initiative.spontaneous_store import InitiativeStore,REPLY_NUDGE_DELAY
 from dafeiyu.social.store import Store
 from dafeiyu.runtime.outbound import OutboundStore
 from data.plugins.dafeiyu_companion.social import SocialEngine
@@ -111,7 +112,8 @@ class SocialIntegration(unittest.IsolatedAsyncioTestCase):
             'enable_id_white_list':True,'id_whitelist':[f'dafeiyu-qq:FriendMessage:{p}' for p in (PEER,OTHER,OWNER)]}},
             get_using_provider_async=AsyncMock(return_value=self.provider),get_provider_by_id=lambda *a:self.provider)
         self.plugin=NS(path=self.root/'plugin_data/dafeiyu_companion/state.json',context=self.context,
-            family={'爸爸':OWNER,'田阿姨':PEER,'猛叔叔':OTHER})
+            family={'爸爸':OWNER,'田阿姨':PEER,'猛叔叔':OTHER},state={'care_disabled':[]})
+        self.plugin.initiative=InitiativeStore(self.plugin.path.with_name('proactive.db'),clock=lambda:self.now)
         self.engine=SocialEngine(self.plugin,lambda:self.now);self.plugin.social_engine=self.engine
         self.controller=NS(catalog=lambda:MemoryCatalog(self.root),metered_provider=lambda provider,*a,**kw:provider)
         self.cfg=NS(db_path=self.path,context=self.context,llm=NS(reply_provider_id='fake'),client=object())
@@ -134,6 +136,62 @@ class SocialIntegration(unittest.IsolatedAsyncioTestCase):
         gc.collect();self.tmp.cleanup()
 
     def row(self):return self.engine.store.get(source_key(self.post.tid,self.comment.tid,0,PEER))
+
+    async def contact(self, peer=OWNER, body='你更想聊哪一本书呀？'):
+        comment = self.comment.model_copy(update={'uin': int(peer)})
+        self.provider.text_chat.return_value = NS(completion_text=json.dumps(decision(self.now, body=body)))
+        await self.engine.handle_comment(self.post, comment, self.provider)
+        await self.engine.tick()
+        return self.engine.store.get(source_key(self.post.tid, comment.tid, 0, peer))
+
+    async def test_confirmed_new_question_to_owner_starts_wait(self):
+        body = '你更想聊哪一本书呀？'
+        self.outgoing.record(OWNER, body, {'message_id': '9000'}, at=self.now)
+        row = await self.contact(body=body)
+        self.assertEqual(row['message_id'], '10001')
+        self.now += REPLY_NUDGE_DELAY
+        self.assertEqual(self.plugin.initiative.reply_wait_due()['key'], 'qq:10001')
+
+    async def test_stale_identical_receipt_cannot_confirm_owner_question(self):
+        body = '你更想聊哪一本书呀？'
+        self.outgoing.record(OWNER, body, {'message_id': '9000'}, at=self.now)
+        self.context.send_message.side_effect = None
+        self.context.send_message.return_value = True
+        self.assertEqual((await self.contact(body=body))['status'], 'unknown')
+        self.now += REPLY_NUDGE_DELAY
+        self.assertIsNone(self.plugin.initiative.reply_wait_due())
+
+    async def test_owner_reply_during_delivery_prevents_wait(self):
+        send = self.context.send_message.side_effect
+
+        async def reply_during_send(origin, chain):
+            await send(origin, chain)
+            self.plugin.initiative.observe_incoming('new-owner-message', self.now)
+            self.engine.store.incoming(OWNER, 'new-owner-message', self.now)
+            return True
+
+        self.context.send_message.side_effect = reply_during_send
+        self.assertEqual((await self.contact())['status'], 'sent')
+        self.now += REPLY_NUDGE_DELAY
+        self.assertIsNone(self.plugin.initiative.reply_wait_due())
+
+    async def test_requested_space_prevents_wait_for_confirmed_question(self):
+        self.plugin.initiative.observe_incoming('need-space', self.now, needs_space=True)
+        self.assertEqual((await self.contact())['status'], 'sent')
+        self.now += REPLY_NUDGE_DELAY
+        self.assertIsNone(self.plugin.initiative.reply_wait_due())
+
+    async def test_disabled_automatic_care_prevents_wait_for_owner(self):
+        self.plugin.state['care_disabled'] = [OWNER]
+        self.assertEqual((await self.contact())['status'], 'sent')
+        self.now += REPLY_NUDGE_DELAY
+        self.assertIsNone(self.plugin.initiative.reply_wait_due())
+
+    async def test_other_author_question_and_owner_statement_do_not_start_wait(self):
+        self.assertEqual((await self.contact(peer=PEER))['status'], 'sent')
+        self.assertEqual((await self.contact(body='我还挺喜欢那本书的。'))['status'], 'sent')
+        self.now += REPLY_NUDGE_DELAY
+        self.assertIsNone(self.plugin.initiative.reply_wait_due())
 
     async def test_one_comment_generation_can_contact_its_author_without_review_or_second_generation(self):
         self.provider.text_chat.return_value=NS(completion_text=json.dumps(decision(self.now,public='接住你的邀请。')))

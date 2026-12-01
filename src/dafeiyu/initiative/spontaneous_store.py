@@ -2,11 +2,21 @@
 from contextlib import contextmanager
 import datetime as dt
 import json
+import math
 from pathlib import Path
 import sqlite3
 import time
 
 TZ=dt.timezone(dt.timedelta(hours=8))
+REPLY_NUDGE_DELAY = 12 * 3600
+
+
+def _incoming_precedes(stamp, previous):
+    # OneBot normally transports whole seconds. A distinct message seen after
+    # a send within that second may be the reply; avoid nudging in that case.
+    if stamp == int(stamp):
+        return stamp < int(previous)
+    return stamp < previous
 
 class InitiativeStore:
     def __init__(self,path,clock=time.time,rng=None):
@@ -20,7 +30,10 @@ class InitiativeStore:
                 CREATE TABLE IF NOT EXISTS incoming(mid TEXT PRIMARY KEY,at REAL);
                 CREATE TABLE IF NOT EXISTS evaluations(day TEXT,slot INTEGER,epoch INTEGER,status TEXT,at REAL,PRIMARY KEY(day,slot));
                 CREATE TABLE IF NOT EXISTS random_days(day TEXT PRIMARY KEY,budget INTEGER,opportunities TEXT,created REAL);
-                CREATE TABLE IF NOT EXISTS initiative_decisions(day TEXT,slot INTEGER,context_key TEXT,next_check_at REAL,PRIMARY KEY(day,slot));''')
+                CREATE TABLE IF NOT EXISTS initiative_decisions(day TEXT,slot INTEGER,context_key TEXT,next_check_at REAL,PRIMARY KEY(day,slot));
+                CREATE TABLE IF NOT EXISTS reply_waits(
+                    key TEXT PRIMARY KEY, sent_at REAL NOT NULL, due_at REAL,
+                    current INTEGER UNIQUE CHECK(current IS NULL OR current=1));''')
             for key,value in {'activated_at':clock(),'last_activity':clock(),'last_push':0,'pending_at':0,'epoch':0}.items():
                 db.execute('INSERT OR IGNORE INTO meta VALUES (?,?)',(key,json.dumps(value)))
             db.execute('INSERT OR IGNORE INTO meta VALUES (?,?)',('next_push_at',json.dumps(self.get(db,'last_push')+14400 if self.get(db,'last_push') else 0)))
@@ -133,16 +146,90 @@ class InitiativeStore:
         return True
     def finish(self,day,slot,status,error=''):
         with self.connect() as db:db.execute('UPDATE attempts SET status=?,error=? WHERE day=? AND slot=?',(status,error[:100],day,slot))
-    def observe_incoming(self,mid,stamp):
+    def observe_incoming(self,mid,stamp,*,needs_space=False):
         now=self.clock()
-        if not mid or not isinstance(stamp,(int,float)) or stamp>now+300:return False
+        if not mid or type(stamp) not in (int,float) or not math.isfinite(stamp) or stamp<0 or stamp>now+300:return False
         with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             if not db.execute('INSERT OR IGNORE INTO incoming VALUES (?,?)',(str(mid),now)).rowcount:return False
-            self.set(db,'last_activity',now);self.set(db,'epoch',self.get(db,'epoch')+1)
+            # Preserve the original proactive-send gate, including OneBot's second precision.
             if int(stamp)>=int(self.get(db,'pending_at')):self.set(db,'pending_at',0)
             db.execute('DELETE FROM incoming WHERE at<?',(now-30*86400,))
-            db.execute('DELETE FROM incoming WHERE mid NOT IN (SELECT mid FROM incoming ORDER BY at DESC LIMIT 2000)')
+            db.execute('DELETE FROM incoming WHERE mid NOT IN (SELECT mid FROM incoming ORDER BY at DESC,rowid DESC LIMIT 2000)')
+            owner = self.get(db, 'reply_last_incoming') or {}
+            waiting = db.execute('SELECT sent_at FROM reply_waits WHERE current=1').fetchone()
+            if (_incoming_precedes(stamp, owner.get('stamp', 0))
+                    or (waiting and _incoming_precedes(stamp, waiting['sent_at']))):
+                return False
+            epoch = self.get(db, 'epoch') + 1
+            self.set(db,'last_activity',now);self.set(db,'epoch',epoch)
+            self.set(db, 'reply_last_incoming', dict(mid=str(mid), stamp=max(owner.get('stamp', 0), stamp), epoch=epoch,
+                                                      needs_space=bool(needs_space)))
+            if waiting:
+                db.execute('UPDATE reply_waits SET current=NULL, due_at=NULL WHERE current=1')
         return True
+
+    def reply_epoch_for(self, mid):
+        """Identify the admitted owner event even if another handler ran in between."""
+        with self.connect() as db:
+            db.execute('BEGIN')
+            owner = self.get(db, 'reply_last_incoming') or {}
+            if (owner.get('mid') == str(mid) and not owner.get('needs_space')
+                    and owner['epoch'] == self.get(db, 'epoch')):
+                return owner['epoch']
+        return None
+
+    def arm_reply_wait(self, key, sent_at, epoch):
+        if (not isinstance(key, str) or not key.strip() or type(epoch) is not int
+                or type(sent_at) not in (int, float) or not math.isfinite(sent_at)
+                or sent_at < 0 or sent_at > self.clock() + 300):
+            return False
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            owner = self.get(db, 'reply_last_incoming') or {}
+            if (self.get(db, 'epoch') != epoch or owner.get('needs_space')
+                    or sent_at < owner.get('stamp', 0)):
+                return False
+            # Keep the first unanswered question, even after its nudge was claimed.
+            # Also remember later receipts' keys so replay cannot start a new cycle.
+            occupied = db.execute('SELECT 1 FROM reply_waits WHERE current=1').fetchone()
+            inserted = db.execute('INSERT OR IGNORE INTO reply_waits(key,sent_at,due_at,current) VALUES(?,?,?,?)',
+                                  (key, sent_at, None if occupied else sent_at + REPLY_NUDGE_DELAY,
+                                   None if occupied else 1)).rowcount
+            return bool(inserted and not occupied)
+
+    def reply_wait_due(self):
+        with self.connect() as db:
+            row = db.execute('SELECT key,sent_at FROM reply_waits WHERE current=1 AND due_at<=?',
+                             (self.clock(),)).fetchone()
+            return dict(row) if row else None
+
+    def claim_reply_nudge(self, key):
+        """Consume before transport so a crash or ambiguous receipt cannot resend."""
+        now = self.clock()
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute('UPDATE reply_waits SET due_at=NULL WHERE current=1 AND key=? AND due_at<=?',
+                              (key, now)).rowcount:
+                return False
+            self.set(db, 'pending_at', now)
+            self.set(db, 'last_activity', now)
+            self.set(db, 'last_push', now)
+            self.set(db, 'epoch', self.get(db, 'epoch') + 1)
+            return True
+
+    def cancel_reply_wait(self):
+        with self.connect() as db:
+            return bool(db.execute('UPDATE reply_waits SET current=NULL, due_at=NULL WHERE current=1').rowcount)
+
+    def defer_reply_nudge(self, key, seconds=3600):
+        if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError('Retry delay must be a positive number of seconds')
+        now = self.clock()
+        with self.connect() as db:
+            return bool(db.execute('UPDATE reply_waits SET due_at=? WHERE current=1 AND key=? AND due_at<=?',
+                                   (now + seconds, key, now)).rowcount)
+
     def observe_outgoing(self):
         with self.connect() as db:
             self.set(db,'last_activity',self.clock());self.set(db,'epoch',self.get(db,'epoch')+1)
