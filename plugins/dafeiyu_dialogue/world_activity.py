@@ -66,11 +66,16 @@ def now_facts(text):
 def parse_scoped(event, text):
     flow=event.get_extra(FLOW)
     mood=event.get_extra(MOOD_TURN)
-    if not flow and not mood:
+    heartbeat = bool(event.get_extra("fishworld_heartbeat_tasks"))
+    if not flow and not mood and not heartbeat:
         return parse_generation(text,recover_claims=True,recover_metadata=True)
     if mood:
         event.set_extra(MOOD_PROPOSAL,None)
     obj, recovered=_generation_object(text,True)
+    if heartbeat:
+        event.set_extra("fishworld_heartbeat_decision", {})
+        event.set_extra("fishworld_heartbeat_resting", False)
+        heartbeat_choice = obj.pop("heartbeat", None)
     if mood:
         event.set_extra("dafeiyu_mood_field_present","self_mood" in obj)
     proposal=obj.pop("self_mood",None)
@@ -86,6 +91,10 @@ def parse_scoped(event, text):
         if flow["auto"] and choice["share"]=="quiet" and obj.get("reply")=="":
             obj["reply"]="本轮自主活动。"
     generated=parse_generation(json.dumps(obj,ensure_ascii=False),recover_claims=True,recover_metadata=True)
+    if heartbeat and isinstance(heartbeat_choice, dict) and generated.metadata_valid and not recovered:
+        event.set_extra("fishworld_heartbeat_decision", heartbeat_choice)
+    if heartbeat and generated.metadata_valid and not recovered and generated.reply.strip("。！ ") == "不动":
+        event.set_extra("fishworld_heartbeat_resting", True)
     if flow:
         event.set_extra(EXT,choice)
     if mood and isinstance(proposal,dict):

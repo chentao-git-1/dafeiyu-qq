@@ -1,0 +1,116 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import json
+import unittest
+
+from astrbot_plugin_fishworld.core import StateStore, fresh_state
+from astrbot_plugin_fishworld.heartbeat_tasks import CHOICE, HeartbeatTasks, Receipt, proves_task
+from dafeiyu_dialogue.world_activity import parse_scoped
+
+
+class Event:
+    def __init__(self):
+        self.extras = {"fishworld_wake_id": "wake"}
+
+    def get_extra(self, name, default=None):
+        return self.extras.get(name, default)
+
+    def set_extra(self, name, value):
+        self.extras[name] = value
+
+
+class Plugin(HeartbeatTasks):
+    def follow_scope(self, event):
+        return self.store.data["binding"]["umo"], self.store.data["key_hash"]
+
+
+class HeartbeatTasksTest(unittest.TestCase):
+    def setUp(self):
+        root = TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.now = 1764518400
+        self.fish = Plugin()
+        self.fish.path = Path(root.name) / "state.json"
+        state = fresh_state(self.now)
+        self.binding = {"umo":"private-one"}
+        state.update(binding=self.binding, key_hash="key")
+        self.fish.store = SimpleNamespace(data=state)
+        self.notes = self.fish._heartbeat_notes(self.binding)
+        self.event = Event()
+
+    def start(self):
+        prompt, rows = self.fish.heartbeat_prompt_for(self.binding, self.now, {})
+        self.fish.heartbeat_prepare(self.event, None, self.now, {}, tasks=rows)
+        return prompt
+
+    def decision(self, **choices):
+        raw = {"reply":"这次先这样。","expression":"chat","focus":["self"],"learning":{},"claims":[],
+               "heartbeat":choices}
+        self.assertTrue(parse_scoped(self.event,json.dumps(raw)).metadata_valid)
+        self.event.set_extra("dafeiyu_generation_valid",True)
+
+    def observe(self, tool, text, **args):
+        self.fish.heartbeat_observe(self.event,SimpleNamespace(name=tool,mcp_server_name="fish-world"),args,text)
+
+    def test_authenticated_receipt_and_accepted_decision_complete_once(self):
+        key = self.notes.add("P0", "买蜂蜜面包")
+        self.assertIn(key, self.start())
+        ack = "好的，你买了蜂蜜面包，花了 3 贝。"
+        self.observe("world_do", ack, id="buy-bread")
+        self.observe("world_go", "好的，你出发前往书店。", place="bookstore")
+        self.decision(todo_done={"id":key,"evidence":ack}, todo_add={"priority":"P2","text":"找时间逛书店"})
+        self.fish.heartbeat_finish(self.event)
+        self.fish.heartbeat_finish(self.event)
+        self.assertEqual([r["text"] for r in self.notes.pending()], ["找时间逛书店"])
+        log = next((self.notes.directory/"activity").glob("*.md")).read_text()
+        self.assertEqual(log.count("已办好"), 1)
+        self.assertIn(ack, log)
+
+    def test_target_stage_and_scope_are_checked(self):
+        self.assertFalse(proves_task("去图书馆见面", "已到达图书馆", Receipt("已到达图书馆","arrive")))
+        self.assertFalse(proves_task("到图书馆", "已出发去图书馆", Receipt("已出发去图书馆","progress")))
+        self.assertFalse(proves_task("买蜂蜜面包", "你已经吃完了蜂蜜面包", Receipt("你已经吃完了蜂蜜面包","done")))
+        self.assertTrue(proves_task("到图书馆", "已到达图书馆", Receipt("已到达图书馆","arrive")))
+        self.assertFalse(proves_task("到图书馆", "买了图书馆纪念品", Receipt("你买了图书馆纪念品","done")))
+        self.assertTrue(proves_task("买好明早要吃的面包", "买了面包", Receipt("好的。你买了面包。","done")))
+        key = self.notes.add("P1","到书店")
+        self.start()
+        self.observe("world_go", "已到达书店")
+        self.decision(todo_done={"id":key,"evidence":"已到达书店"})
+        self.fish.store.data["key_hash"] = "other"
+        self.fish.heartbeat_finish(self.event)
+        self.assertTrue(self.notes.pending())
+
+    def test_invented_quote_and_unaccepted_generation_do_not_change_checkboxes(self):
+        key = self.notes.add("P1","买蜂蜜面包")
+        self.start()
+        self.observe("world_do","[E_FUNDS] 钱不够，不能买蜂蜜面包")
+        self.decision(todo_done={"id":key,"evidence":"你买了蜂蜜面包"})
+        self.fish.heartbeat_finish(self.event)
+        self.event = Event()
+        self.start()
+        self.observe("world_do","好的，你买了蜂蜜面包")
+        self.event.set_extra(CHOICE, {"todo_done":{"id":key,"evidence":"买了蜂蜜面包"}})
+        self.fish.heartbeat_finish(self.event)
+        self.assertEqual(len(self.notes.pending()), 1)
+
+    def test_only_a_valid_current_heartbeat_accepts_notebook_metadata(self):
+        with self.assertRaises(ValueError):
+            self.decision(todo_add={"priority":"P0","text":"不应录入"})
+
+    def test_pending_inbox_file_is_private_and_survives_a_failed_save(self):
+        state = StateStore(self.fish.path, self.now)
+        state.data["heartbeat"] = {"inbox": [{"text": "本地测试消息"}]}
+        state.save()
+        self.assertEqual(state.path.stat().st_mode & 0o777, 0o600)
+        first = state.path.read_bytes()
+        state.data["heartbeat"]["invalid"] = object()
+        with self.assertRaises(TypeError):
+            state.save()
+        self.assertEqual(state.path.read_bytes(), first)
+        self.assertEqual(list(state.path.parent.iterdir()), [state.path])
+
+
+if __name__ == "__main__":
+    unittest.main(argv=[__file__])

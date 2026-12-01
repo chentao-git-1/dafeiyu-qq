@@ -179,11 +179,17 @@ class GenerationWorkflow:
         food=(not event.get_extra("fishworld_wake_id") and event.is_private_chat()
               and asks_fridge_status(getattr(event,'message_str','') or ''))
         detailed=event.get_extra("dafeiyu_current_world_detail",False) and not food
-        if not (event.get_extra("fishworld_prefetch_world_now",False) or detailed or food):return
+        heartbeat = event.get_extra(world_prefetch.HEARTBEAT)
+        if not (heartbeat is not None or event.get_extra("fishworld_prefetch_world_now",False) or detailed or food):return
         from astrbot.core.agent.mcp_client import MCPTool
         from astrbot.core.agent.run_context import ContextWrapper
 
         scope=binding_scope(self.context,event)
+        if heartbeat is not None and not world_prefetch.heartbeat_current(heartbeat,event,scope):
+            world_prefetch.withdraw(event,request)
+            event.set_extra(world_prefetch.CACHE,(scope,None))
+            world_prefetch.report(self,event,"failed","heartbeat_expired_or_rebound")
+            return
         cached=event.get_extra(world_prefetch.CACHE)
         if cached is not None:
             prior,coverage=cached
@@ -200,21 +206,25 @@ class GenerationWorkflow:
             world_prefetch.report(self,event,"failed","scope_unavailable")
             return
         tool=request.func_tool.get_tool("world_now") if request.func_tool else None
-        if not isinstance(tool,MCPTool) or tool.mcp_server_name!="fish-world" or not getattr(tool,"active",True):
-            reason="tool_missing" if tool is None else "tool_inactive" if not getattr(tool,"active",True) else "wrong_tool"
-            world_prefetch.report(self,event,"failed",reason)
-            return
         slots=len(event.get_extra("dafeiyu_dialogue_tool_evidence",[]))
-        try:
-            result=await asyncio.wait_for(tool.call(ContextWrapper(context=None,tool_call_timeout=5)),5)
-        except asyncio.CancelledError:raise
-        except TimeoutError:
-            world_prefetch.report(self,event,"failed","timeout",slots=slots)
-            return
-        except Exception as exc:
-            reason="session_unavailable" if "MCP session is not available" in str(exc) else "call_exception"
-            world_prefetch.report(self,event,"failed",reason,slots=slots,code=type(exc).__name__)
-            return
+        native = isinstance(tool,MCPTool) and tool.mcp_server_name=="fish-world" and getattr(tool,"active",True)
+        if heartbeat is not None:
+            result = heartbeat.get("result")
+        else:
+            if not native:
+                reason="tool_missing" if tool is None else "tool_inactive" if not getattr(tool,"active",True) else "wrong_tool"
+                world_prefetch.report(self,event,"failed",reason)
+                return
+            try:
+                result=await asyncio.wait_for(tool.call(ContextWrapper(context=None,tool_call_timeout=5)),5)
+            except asyncio.CancelledError:raise
+            except TimeoutError:
+                world_prefetch.report(self,event,"failed","timeout",slots=slots)
+                return
+            except Exception as exc:
+                reason="session_unavailable" if "MCP session is not available" in str(exc) else "call_exception"
+                world_prefetch.report(self,event,"failed",reason,slots=slots,code=type(exc).__name__)
+                return
         if binding_scope(self.context,event)!=scope or event.get_extra("dafeiyu_semantic_forgetting"):
             world_prefetch.report(self,event,"failed","scope_changed",slots=slots)
             return
@@ -225,16 +235,21 @@ class GenerationWorkflow:
         # Existing observers receive the original MCP result, including unread speech.
         # The model receipt is independent of how many ordinary evidence slots are left.
         try:
-            await self.collect_tool_evidence(event,tool,{},result,observation=view)
+            if native:
+                await self.collect_tool_evidence(event,tool,{},result,observation=view)
         except asyncio.CancelledError:raise
         except Exception as exc:
             self.review_stats['world_prefetch_observer_error']+=1
             logger.warning("[world-prefetch] observer_error=%s",type(exc).__name__)
-        if binding_scope(self.context,event)!=scope or event.get_extra("dafeiyu_semantic_forgetting"):
+        if (binding_scope(self.context,event)!=scope or event.get_extra("dafeiyu_semantic_forgetting")
+                or heartbeat is not None and not world_prefetch.heartbeat_current(heartbeat,event,scope)):
+            world_prefetch.withdraw(event,request)
             world_prefetch.report(self,event,"failed","scope_changed",slots=slots)
             return
         if world_prefetch.latest(self,event)!=view.evidence():
             event.set_extra(world_prefetch.LATEST,(scope,view.evidence()))
+        if heartbeat is not None:
+            event.set_extra("dafeiyu_prefetched_heartbeat_evidence",event.get_extra(world_prefetch.LATEST)[1])
         event.set_extra(world_prefetch.CACHE,(scope,view.coverage))
         event.set_extra(world_prefetch.TEXT_KEY,view.text)
         world_prefetch.attach(event,request,view.text,view.coverage,detailed)

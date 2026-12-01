@@ -1,0 +1,161 @@
+"""Read the bound fish's native overview before deciding whether to wake the model."""
+import asyncio
+import re
+from datetime import datetime, timedelta
+from itertools import zip_longest
+
+from astrbot.api import logger
+from astrbot.core.agent.mcp_client import MCPTool
+from astrbot.core.agent.run_context import ContextWrapper
+
+from .core import BEIJING
+
+CLOCK = re.compile(r"(\d{2}-\d{2})\s+\S+\s+((?:[01]\d|2[0-3]):[0-5]\d)")
+SLEEP = re.compile(r"(?:正在)?(?:上床睡觉|睡觉|睡眠|补觉|午睡|小睡)(?:中)?")
+MESSAGE = re.compile(r"[^#\s（）]{1,20}#\d{1,12}（(?:消息|当面|留言)[，,]\s*"
+                     r"(?:今天|昨天|前天|(?:\d{4}-)?\d\d-\d\d)\s+\d\d:\d\d(?:[，,]\s*[^（）]{1,60})?）[：:]")
+MENU = re.compile(r"^[^>·（：\n]{1,50}（world_(?:do|go|update|find)\b[^）\n]*）[：:]$")
+EXCERPT_NOTICE = "〔本轮 world_now 节选，未列出的菜单与消息仍可按需查看。〕"
+EXCERPT_LIMIT = 3800
+
+
+def overview_text(result):
+    """Return the native text only when it represents a successful full overview read."""
+    if result is None or getattr(result, "isError", False):
+        return ""
+    parts = getattr(result, "content", ())
+    if not parts or not all(getattr(p, "type", None) == "text" and isinstance(p.text, str) for p in parts):
+        return ""
+    raw = "\n".join(p.text for p in parts).strip()
+    header, _, rest = raw.partition("\n")
+    if not CLOCK.fullmatch(header.partition(" · ")[0].strip()):
+        return ""
+    fields = rest.split("\n\n", 1)[0].splitlines()[:31]
+    if not any(line.startswith("你在：") and line[3:].strip() for line in fields):
+        return ""
+    core = [header, *(line for line in fields if line.startswith(("你在：", "在做：", "同时：")))]
+    if sum(len(line)+1 for line in [*core, EXCERPT_NOTICE]) > EXCERPT_LIMIT:
+        return ""
+    if any(CLOCK.fullmatch(line.partition(" · ")[0].strip()) for line in rest.splitlines()):
+        return ""  # Multiple native pages cannot establish one coherent current overview.
+    return raw
+
+
+def bounded_overview(result):
+    """Standalone prompt projection. Keep complete quotes and pair menu IDs with their source heading."""
+    raw = overview_text(result)
+    if not raw:
+        return ""
+    lines = raw.splitlines()
+    core = [lines[0]]
+    details = []
+    for line in lines[1:32]:
+        if not line or MENU.match(line) or MESSAGE.fullmatch(line):
+            break
+        if line.startswith(("你在：", "在做：", "同时：")):
+            core.append(line)
+        elif line.startswith(("未读：", "穿着：", "身体：", "钱包：", "自行车：", "同行：")) and len(line) <= 240:
+            details.append(line)
+    used = sum(len(line)+1 for line in [*core, EXCERPT_NOTICE])
+    if len(raw) <= 5000:
+        return raw
+    menus = []
+    current = None
+    for line in lines:
+        if MENU.fullmatch(line) and not re.search(r"做不了|不能做|不可用|解锁后|才能做", line):
+            current = []
+            menus.append((line, current))
+        elif current is not None and line.startswith("· "):
+            current.append(line)
+        else:
+            current = None
+    # Give each menu and the inbox a chance even when another section has dozens of entries.
+    columns = [("", unread_rows(result)), *menus, ("", details)]
+    selected = [[] for _ in columns]
+    for entries in zip_longest(*(values for _, values in columns)):
+        for index, entry in enumerate(entries):
+            if entry is None:
+                continue
+            title = columns[index][0] if not selected[index] else ""
+            cost = len(entry) + 1 + (len(title) + 1 if title else 0)
+            if cost <= min(1200, EXCERPT_LIMIT - used):
+                if title:
+                    selected[index].append(title)
+                selected[index].append(entry)
+                used += cost
+    return "\n".join([*core, *(line for group in selected for line in group), EXCERPT_NOTICE])
+
+
+def sleeping(result):
+    """Match the fish's current activity, excluding menu choices, history and quoted speech."""
+    overview = overview_text(result).partition("\n\n")[0]
+    for line in overview.splitlines()[1:32]:
+        if line.startswith(("· ", "> ")) or line.endswith(("：", ":")):
+            break
+        field, _, value = line.partition("：")
+        if field in ("在做", "同时"):
+            for activity in value.split("、"):
+                if SLEEP.fullmatch(re.split(r"[（(]", activity, 1)[0].strip()):
+                    return True
+    return False
+
+
+def unread_rows(result):
+    """Keep attributed speech together with its native timestamp and channel."""
+    lines = overview_text(result).splitlines()
+    rows = []
+    index = 0
+    while index < len(lines):
+        heading = lines[index]
+        index += 1
+        if "已经看到过" in heading or not MESSAGE.fullmatch(heading):
+            continue
+        start = index
+        while index < len(lines) and lines[index].startswith("> "):
+            index += 1
+        if any(line[2:].strip() for line in lines[start:index]):
+            rows.append("\n".join(lines[start - 1:index]))
+    return rows
+
+
+def unread(result):
+    if unread_rows(result):
+        return True
+    fields = overview_text(result).partition("\n\n")[0].splitlines()[1:32]
+    return any(re.match(r"^未读：\s*[1-9]\d*\s*(?:条|封|则|个|$)", line) for line in fields)
+
+
+def _binding_key(plugin, binding):
+    state = plugin.store.data
+    if (not plugin.config.get("enabled", True) or state.get("paused") or not binding
+            or binding.get("group_id") or state.get("binding") is not binding):
+        return None
+    return state.get("key_hash") or None
+
+
+async def read_overview(plugin, binding):
+    """Return one freshly dated MCP result, with the same binding before and after I/O."""
+    key = _binding_key(plugin, binding)
+    if not key:
+        return None
+    try:
+        tool = plugin.context.get_llm_tool_manager().get_func("world_now")
+        if not isinstance(tool, MCPTool) or tool.mcp_server_name != "fish-world" or not tool.active:
+            return None
+        result = await asyncio.wait_for(tool.call(ContextWrapper(context=None, tool_call_timeout=5)), 5)
+    except Exception as exc:
+        logger.warning("[鱼世界] 心跳读取 world_now 失败（%s）", type(exc).__name__)
+        return None
+    if key != _binding_key(plugin, binding):
+        return None
+    raw = overview_text(result)
+    if not raw:
+        return None
+    source = CLOCK.fullmatch(raw.splitlines()[0].partition(" · ")[0].strip())
+    now = datetime.now(BEIJING)
+    # The native timestamp has minute precision. Allow for one minute of clock skew.
+    for offset in (-1, 0, 1):
+        candidate = now + timedelta(minutes=offset)
+        if (candidate.strftime("%m-%d"), candidate.strftime("%H:%M")) == source.groups():
+            return result
+    return None

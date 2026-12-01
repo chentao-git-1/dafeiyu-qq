@@ -1,0 +1,184 @@
+"""Schedule native observations independently of notification polling and model turns."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import hashlib
+import json
+import re
+import time
+
+from astrbot.core.agent.mcp_client import MCPTool
+
+from .core import BEIJING, COMPLETION_KINDS, MAX_SEEN, has_wake_quota, in_quiet_hours
+from .heartbeat_world import overview_text, read_overview, sleeping, unread, unread_rows
+from .plans import missed_plans, select_plans
+
+
+INTERVAL = 300
+
+
+def active(cfg, state):
+    binding = state.get("binding")
+    return bool(cfg.get("heartbeat_enabled") and cfg["mode"] == "agent" and binding
+                and not binding.get("group_id") and state["cursor"] and not state["paused"])
+
+
+def speech_key(speech, observed):
+    header, sep, quote = speech.partition("\n")
+    day = datetime.fromtimestamp(observed, BEIJING).date()
+    relative = re.search(r"(?<=[，,])(\s*)(今天|昨天|前天)(?=\s)", header)
+    if relative:
+        days = ("今天", "昨天", "前天").index(relative[2])
+        header = header[:relative.start(2)] + (day - timedelta(days=days)).isoformat() + header[relative.end(2):]
+    return hashlib.sha256((header + sep + quote).encode()).hexdigest()
+
+
+def mark_delivered(record, received):
+    keys = [speech_key(item["text"], item["at"]) for item in received]
+    record["seen"] = list(dict.fromkeys([*record.get("seen", []), *keys]))[-MAX_SEEN:]
+
+
+def pending_prompt(inbox, result):
+    if not inbox:
+        return ""
+    snapshot = overview_text(result)
+    # A short overview reaches the model intact. Older messages and messages
+    # missing from a clipped overview need their own attributed copy.
+    rows = [{"首次观测时间": datetime.fromtimestamp(item["at"], BEIJING).strftime("%Y-%m-%d %H:%M"),
+             "鱼友原话": item["text"]} for item in inbox if len(snapshot) > 5000 or item["text"] not in snapshot]
+    if not rows:
+        return ""
+    return ("\n这些是之前读到、尚未交给你的鱼友消息。按首次观测时间理解原话中的日期；"
+            "它们与本轮现场中相同的发言是同一条。\n"
+            + json.dumps(rows, ensure_ascii=False).replace("<", "\\u003c"))
+
+
+def may_receive(dialogue, event):
+    star = getattr(dialogue, "star_cls", None) if getattr(dialogue, "activated", False) else None
+    if not star or not callable(getattr(star, "prefetch_world_now", None)):
+        return False
+    try:
+        return star.config.get("generation_contract", True) and star.selected(star.identity(event))
+    except (AttributeError, ValueError):
+        return False
+
+
+def has_native_access(request):
+    tools = getattr(request, "func_tool", None)
+    tool = tools.get_tool("world_now") if tools else None
+    return (isinstance(tool, MCPTool) and tool.mcp_server_name == "fish-world"
+            and tool.mcp_tool.name == "world_now" and tool.active)
+
+
+def attach_native_snapshot(request, snapshot, instruction):
+    from .heartbeat_world import bounded_overview
+    text = bounded_overview(snapshot["result"])
+    if not text:
+        return False
+    body = json.dumps({"tool":"world_now","result":text},ensure_ascii=False).replace("<","\\u003c")
+    section = "\n<!-- BEGIN_FISHWORLD_HEARTBEAT -->\n" + instruction + "\n" + body + "\n<!-- END_FISHWORLD_HEARTBEAT -->"
+    if section not in (request.system_prompt or ""):
+        request.system_prompt = (request.system_prompt or "") + section
+    return True
+
+
+def native_receipt(tool, result):
+    if getattr(tool, "mcp_server_name", None) != "fish-world" or result is None:
+        return False
+    if isinstance(result, dict):
+        parts, error, meta = result.get("content", []), result.get("isError"), result.get("_meta")
+    else:
+        parts, error, meta = getattr(result, "content", []), getattr(result, "isError", False), getattr(result, "meta", None)
+    if error or (meta or {}).get("dafeiyu_local_action_notice"):
+        return False
+    text = result if isinstance(result, str) else next((
+        (p.get("text") if isinstance(p, dict) else getattr(p, "text", "")) for p in (parts or ())
+        if (p.get("type") if isinstance(p, dict) else getattr(p, "type", "")) == "text"), "")
+    return bool(isinstance(text, str) and text.strip() and not text.lstrip().lower().startswith(("[e_", "error:", "错误：", "错误:")))
+
+
+async def tick(plugin, cfg, now):
+    """The caller holds the poller's lock through observation and queue reservation."""
+    store = plugin.store
+    state = store.data
+    binding = state["binding"]
+    scope = [binding["umo"], state["key_hash"]]
+    record = state.get("heartbeat") or {}
+    if record.get("scope") != scope:
+        record = {"scope": scope, "inbox": []}
+    slot = int(now // INTERVAL)
+    new_slot = slot != record.get("slot")
+    plan_in_progress = plugin._active_plan_offer and time.monotonic() < plugin._active_plan_offer["deadline"]
+    if not new_slot:
+        if (plan_in_progress or record.get("status") in ("sleeping", "failed", "unavailable", "quiet")
+                or now < plugin.next_delivery
+                or not has_wake_quota(state["wake_count"], cfg["max_wakes_per_day"])):
+            return
+
+    agent, notify = store.choose(cfg, now)
+    due, signals = [], []
+    if plugin._uses_plans(cfg) and plugin._plan_can_wake(cfg, now):
+        idle_opportunity = new_slot and has_wake_quota(state["idle_count"], cfg["max_idle_wakes_per_day"])
+        due, signals = select_plans(
+            state["world_plans"], state["pending"], now, joining=bool(agent) or idle_opportunity,
+            wake_kinds=cfg["wake_kinds"] & cfg["event_kinds"], wake_rows=agent,
+        )
+    offered = [] if new_slot else record.get("offered", [])
+    if not new_slot and not any(row["id"] not in offered for row in (*agent, *due)):
+        return
+
+    result = await read_overview(plugin, binding)
+    observed = time.time()
+    if (state is not store.data or state["binding"] is not binding or state["key_hash"] != scope[1]
+            or not active(cfg, state)):
+        return
+    # Charge a slow boundary-crossing observation to the slot and day it
+    # actually reached. The same snapshot can satisfy a coincident timer.
+    slot = int(observed // INTERVAL)
+    store.roll_day(observed)
+    # An overview can mark native speech as seen. Save the first read, even when
+    # sleep, quiet hours or the budget postpones the turn that can receive it.
+    inbox = list(record["inbox"])
+    known = set(record.get("seen", ()))
+    known.update(speech_key(item["text"], item["at"]) for item in inbox)
+    native_rows = unread_rows(result)
+    for row in native_rows:
+        key = speech_key(row, observed)
+        if key not in known:
+            inbox.append({"at": observed, "text": row})
+            known.add(key)
+    has_count_only = not native_rows and unread(result)
+    live_message = (record.get("pending_count", False)
+                    or has_count_only and not record.get("count_seen", False))
+    missed = missed_plans(state["world_plans"], now) if plugin._uses_plans(cfg) else []
+    idle = not (agent or notify or due or inbox or live_message)
+    reason = ""
+    if result is None or observed < plugin.next_delivery:
+        reason = "failed"
+    elif sleeping(result):
+        reason = "sleeping"
+    elif plan_in_progress:
+        reason = "busy"
+    elif in_quiet_hours(cfg["quiet_start"], cfg["quiet_end"], observed):
+        reason = "quiet"
+    elif (not has_wake_quota(state["wake_count"], cfg["max_wakes_per_day"]) or
+          (idle and not has_wake_quota(state["idle_count"], cfg["max_idle_wakes_per_day"]))):
+        reason = "quota"
+    record = dict(scope=scope, at=observed, slot=slot, status=reason or "observed", inbox=inbox,
+                  offered=offered, pending_count=live_message and not inbox,
+                  unconfirmed_wake=record.get("unconfirmed_wake"),
+                  seen=record.get("seen", []), count_only=has_count_only, count_seen=has_count_only and record.get("count_seen", False))
+    state["heartbeat"] = record
+    plugin._save()
+    if reason:
+        if reason != "busy":
+            plugin.heartbeat_rest(binding, observed, reason)
+        return
+
+    # The wake list controls urgency. Ordinary subscribed events join the
+    # private world turn without implicitly forwarding them to the owner's QQ.
+    signals.extend(row for row in state["pending"] if row["item"]["kind"] in COMPLETION_KINDS
+                   and row["item"]["kind"] not in cfg["event_kinds"])
+    batch = list({row["id"]: row for row in (*agent, *notify, *signals)}.values())
+    plugin._dispatch(cfg, observed, batch, idle=idle, due=due, missed=missed, heartbeat=(result, record))
+    plugin.delivery_failures = 0
