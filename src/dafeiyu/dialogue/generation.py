@@ -1,6 +1,7 @@
 """One main generation owns wording, attributed claims, learning proposals and speech intent."""
 from dataclasses import dataclass
 import json
+from dafeiyu.initiative.spontaneous_store import valid_reply_review_minutes
 
 BEGIN = '<!-- BEGIN_DAFEIYU_GENERATION -->'
 END = '<!-- END_DAFEIYU_GENERATION -->'
@@ -35,7 +36,7 @@ POLICY+='\ncharacter.growth记录过去特定情境中形成的倾向，由你�
 POLICY+='\nself_thoughts.intentions是自己持续保存的打算，可以自然谈起具体想尝试什么、为何在意，也可以调整或暂时放下。status=intent只表示想做，paused表示暂放，done只证明completed_work对应的小步骤已由工具完成；都不等于当前正在执行、整个项目完成或对人的承诺。不把打算当成已完成活动的证据，不每次聊天汇报内部计划、版本或后台过程。'
 POLICY+='\nrequested_agenda是实际保存的今天或明天行程，pending是计划、started是已开始、completed是已有完成记录，failed/unknown/expired分别是失败、结果不明和已过执行窗口。到时间不等于做过，作品细节仍查真实作品；没有生成的明日计划不能自行补成已保存的行程。'
 POLICY+='\n可选delivery字段用一句简短文字描述这段回复想怎样说，最多120字，只描述语气、节奏和情绪，不写要另说的话。结合真实关系记忆与当下内容自主决定，不因固定身份或聊天次数必须撒娇或变得更亲近；省略时按expression自然表达。'
-POLICY+='\n和主人私聊时最终 JSON 可附布尔字段 await_reply。问了真心想听答案的问题、发出邀约，或分享了希望听到他看法的事情时，可以填 true。告别、自己说不用回，或主人说在忙、想休息时填 false。由你按这次交流决定，也可以省略。照平常的口吻说话，无需特意在结尾加问句。'
+POLICY+='\n和主人私聊时最终 JSON 可附布尔字段 await_reply。问了真心想听答案的问题、发出邀约，或分享了希望听到他看法的事情时，可以填 true。若确实想稍后再想想要不要找他，可加 reply_after_minutes，填从这句话发出到那时的正整数分钟数。按事情急不急、你有多在意、此刻的心情和他是否方便，自行决定等多久；到时候也可以放下。告别、自己说不用回，或主人说在忙、想休息时填 false。两项都可省略。照平常的口吻说话，无需特意在结尾加问句。'
 POLICY+='\ndafeiyu_self的thoughts留空query时只读取当前打算；正在讨论具体旧项目或反思时，以该问题作query读取相关材料。interests里的初始兴趣只是过去的起点，项目可保留或暂放，当前没有记录的新好奇也可以自然表达，不需要旧作品为它作证。'
 
 
@@ -63,6 +64,7 @@ class Generation:
     delivery: str=''
     fishworld_plan: dict | None=None
     await_reply: bool | None=None
+    reply_after_minutes: int | None=None
 
 
 def empty_learning():
@@ -101,7 +103,7 @@ def _generation_object(raw,recover=False):
 def parse_generation(raw,recover_claims=False,recover_metadata=False):
     obj,framing_recovered = _generation_object(raw,recover_metadata)
     fields={'focus','reply','claims','learning','expression'}
-    if (set(obj)-(fields|{'sharing','relationship','delivery','fishworld_plan','await_reply'}) or not {'reply','learning'}.issubset(obj)
+    if (set(obj)-(fields|{'sharing','relationship','delivery','fishworld_plan','await_reply','reply_after_minutes'}) or not {'reply','learning'}.issubset(obj)
             or not recover_metadata and not fields.issubset(obj)):
         raise ValueError('Unexpected generation fields')
     reply, claims, learning = obj['reply'], obj.get('claims'), obj['learning']
@@ -140,10 +142,12 @@ def parse_generation(raw,recover_claims=False,recover_metadata=False):
         raise ValueError('Invalid learning proposal')
     delivery=obj.get('delivery','')
     if not isinstance(delivery,str) or len(delivery)>120:delivery=''
+    await_reply = obj.get('await_reply') if type(obj.get('await_reply')) is bool else None
+    minutes = obj.get('reply_after_minutes')
     return Generation(reply,tuple(claims) if claims_valid else (),learning,expression,tuple(focus),
         claims_valid,metadata_valid,framing_recovered,obj.get('sharing'),obj.get('relationship'),delivery,
         obj.get('fishworld_plan') if isinstance(obj.get('fishworld_plan'),dict) else None,
-        obj.get('await_reply') if type(obj.get('await_reply')) is bool else None)
+        await_reply, minutes if await_reply is True and valid_reply_review_minutes(minutes) else None)
 
 
 def claim_sources(materials, tool_results=()):

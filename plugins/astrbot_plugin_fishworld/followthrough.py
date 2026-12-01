@@ -10,6 +10,10 @@ from . import mood_history
 from .intentions import Intentions
 
 
+REPLY_WAIT_POLARITY = {"委屈": -1, "生气": -1, "别扭": -1, "失落": -1, "烦躁": -1,
+                      "期待": 1, "惦记": 0, "平静": 0}
+
+
 @dataclass(frozen=True, eq=False, repr=False)
 class _ReplyWaitBinding:
     """In-process snapshot held only while the confirmed QQ send is in flight."""
@@ -142,10 +146,20 @@ class Followthrough(Intentions):
             return None
         return _ReplyWaitBinding(state, bound, state["key_hash"])
 
-    async def record_reply_wait_mood(self, origin, key, sent_at, tone, *, binding):
+    def reply_wait_mood_view(self, origin):
+        """Read current affect for the bound owner without private evidence or locators."""
+        binding = self.reply_wait_mood_binding(origin)
+        if binding is None:
+            return None
+        view = mood_view(binding.state.get("self_mood"), time.time())
+        return {"score": view["score"], "tone": view["tone"],
+                "feelings": [{"tone": f["tone"], "strength": f["strength"]} for f in view.get("feelings", [])]}
+
+    async def record_reply_wait_mood(self, origin, key, sent_at, tone, *, binding, strength=2):
         """Record the companion's confirmed follow-up without inventing a chat or world source."""
         if (not isinstance(binding, _ReplyWaitBinding) or not isinstance(key, str) or not key.strip()
-                or tone not in ("委屈", "生气") or not number(sent_at)):
+                or not isinstance(tone, str) or tone not in REPLY_WAIT_POLARITY
+                or type(strength) is not int or not 1 <= strength <= 10 or not number(sent_at)):
             return False
         async with self.lock:
             current = self.reply_wait_mood_binding(origin)
@@ -155,7 +169,8 @@ class Followthrough(Intentions):
                 return False
             source = audience("reply-wait:" + origin + "\0" + key)
             turn = audience("reply-wait-turn:" + source)
-            changes = [{"source": source, "at": now, "tone": tone, "strength": 2, "delta": -2, "span": "短"}]
+            changes = [{"source": source, "at": now, "tone": tone, "strength": strength,
+                        "delta": REPLY_WAIT_POLARITY[tone] * strength, "span": "短"}]
             _, count = self._store_feelings((origin, current.key_hash), origin, turn, changes, now)
             return bool(count)
 

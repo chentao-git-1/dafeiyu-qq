@@ -16,7 +16,7 @@ from astrbot.api.star import Context, Star, register
 from astrbot.api.web import json_response
 from astrbot.core.cron.manager import _normalize_crontab_day_of_week
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
-from dafeiyu.initiative.spontaneous_store import InitiativeStore
+from dafeiyu.initiative.spontaneous_store import InitiativeStore, valid_reply_review_minutes
 from .spontaneous import InitiativeEngine
 from .social import SocialEngine
 from .reply_expectation import expects_reply, owner_needs_space
@@ -142,11 +142,15 @@ class Companion(Star):
                        and type(row.get('at')) in (int, float)]
             delivered = '\n'.join(dict.fromkeys(row['text'] for row in replies)).strip()
             decision = event.get_extra('dafeiyu_reply_expectation')
-            if type(decision) is not bool or delivered != event.get_extra('dafeiyu_generation_final_text'):
+            matching = type(decision) is bool and delivered == event.get_extra('dafeiyu_generation_final_text')
+            if not matching:
                 decision = expects_reply(delivered)
             if delivered and decision:
                 key = ('world:' if wake else 'chat:') + str(event.message_obj.message_id)
-                self.initiative.arm_reply_wait(key, max(row['at'] for row in replies), epoch)
+                sent_at = max(row['at'] for row in replies)
+                minutes = event.get_extra('dafeiyu_reply_after_minutes') if matching and not wake else None
+                after_minutes = minutes if valid_reply_review_minutes(minutes, sent_at) else None
+                self.initiative.arm_reply_wait(key, sent_at, epoch, after_minutes=after_minutes)
         self.initiative.observe_outgoing()
 
     def save(self):

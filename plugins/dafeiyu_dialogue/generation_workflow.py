@@ -362,6 +362,7 @@ class GenerationWorkflow:
     async def finalize_generation(self, event, response):
         if event.get_extra('dafeiyu_generation_final_text',None)==response.completion_text:return
         event.set_extra('dafeiyu_reply_expectation', None)
+        event.set_extra('dafeiyu_reply_after_minutes', None)
         original_object = isinstance(response.completion_text, str) and response.completion_text.lstrip().startswith('{')
         event.set_extra('dafeiyu_generation_valid',False)
         event.set_extra('fishworld_plan_change',None)
@@ -560,6 +561,8 @@ class GenerationWorkflow:
                     and privacy['action'] == 'none' and not event.get_extra('dafeiyu_public_privacy')
                     and body == generated.reply and private_diary.audience(self, event) == 'owner'):
                 event.set_extra('dafeiyu_reply_expectation', generated.await_reply)
+                if generated.await_reply and generated.reply_after_minutes is not None:
+                    event.set_extra('dafeiyu_reply_after_minutes', generated.reply_after_minutes)
         except asyncio.CancelledError:
             event.set_extra('dafeiyu_public_ideas',[])
             response.completion_text = UNAVAILABLE

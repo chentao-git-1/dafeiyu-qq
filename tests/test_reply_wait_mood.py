@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from test_fishworld_followthrough import Fish, StateStore
-from data.plugins.astrbot_plugin_fishworld.self_mood import mood_view
+from data.plugins.astrbot_plugin_fishworld.self_mood import apply_feelings, audience, mood_view
 
 
 OWNER = "7000000001"
@@ -48,7 +48,9 @@ class ReplyWaitMood(unittest.IsolatedAsyncioTestCase):
 
     async def test_disabled_wrong_owner_account_group_or_binding_cannot_receive_mood(self):
         self.assertIsNone(self.fish.reply_wait_mood_binding("other"))
+        self.assertIsNone(self.fish.reply_wait_mood_view("other"))
         self.fish.config["enabled"] = False
+        self.assertIsNone(self.fish.reply_wait_mood_view(ORIGIN))
         self.assertFalse(await self.record())
         self.fish.config["enabled"] = True
         bound = self.fish.store.data["binding"]
@@ -56,9 +58,49 @@ class ReplyWaitMood(unittest.IsolatedAsyncioTestCase):
                        {"sender_id": "other"}, {"session_id": "other"}, {"self_id": "other"}, {"platform_id": "other"}):
             with self.subTest(change=change), patch.dict(bound, change):
                 self.assertIsNone(self.fish.reply_wait_mood_binding(ORIGIN))
+                self.assertIsNone(self.fish.reply_wait_mood_view(ORIGIN))
                 self.assertFalse(await self.record())
         self.assertFalse(await self.record("低落"))
         self.assertIsNone(self.fish.store.data["self_mood"])
+
+    def test_read_only_view_decays_without_exposing_evidence_or_changing_state(self):
+        self.assertEqual(self.fish.reply_wait_mood_view(ORIGIN), {"tone": "平静", "score": 50, "feelings": []})
+        now = time.time()
+        changes = [{"source": "a"*24, "at": now, "tone": "委屈", "strength": 8, "span": "短", "delta": -4,
+                    "cause": {"kind": "event", "text": "仅本人能查到的原话"}},
+                   {"source": "b"*24, "at": now, "tone": "惦记", "strength": 4, "span": "短", "delta": 0,
+                    "cause": {"kind": "chat", "mid": "private-id", "start": 0, "size": 4, "digest": "d"*24}}]
+        row = apply_feelings(None, "c"*24, changes, now, audience(ORIGIN))
+        self.fish.store.data["self_mood"] = row
+        self.fish.store.save()
+        before = self.fish.path.read_bytes()
+        with patch("data.plugins.astrbot_plugin_fishworld.followthrough.time.time", return_value=now + 2*3600):
+            self.assertEqual(self.fish.reply_wait_mood_view(ORIGIN), {"score": 47, "tone": "委屈",
+                             "feelings": [{"tone": "委屈", "strength": 4}, {"tone": "惦记", "strength": 2}]})
+        self.assertEqual(self.fish.path.read_bytes(), before)
+        self.assertEqual(row["feelings"][0]["strength"], 8)
+
+    async def test_explicit_strength_applies_to_each_supported_tone(self):
+        expected = 50
+        for tone, strength, delta in (("委屈", 6, -6), ("生气", 10, -10), ("别扭", 1, -1), ("失落", 3, -3),
+                                      ("烦躁", 4, -4), ("期待", 8, 8), ("惦记", 9, 0), ("平静", 2, 0)):
+            with self.subTest(tone=tone):
+                self.assertTrue(await self.fish.record_reply_wait_mood(ORIGIN, tone, self.sent_at, tone,
+                                                                      binding=self.token, strength=strength))
+                expected += delta
+                self.assertEqual(self.fish.reply_wait_mood_view(ORIGIN)["score"], expected)
+                feeling = next(f for f in self.fish.store.data["self_mood"]["feelings"] if f["tone"] == tone)
+                self.assertEqual((feeling["strength"], feeling["span"]), (strength, "短"))
+                self.assertFalse(await self.fish.record_reply_wait_mood(ORIGIN, tone, self.sent_at, "生气",
+                                                                       binding=self.token, strength=10))
+
+    async def test_invalid_strength_rejects_without_claiming_the_wait(self):
+        for value in (0, 11, -1, 2.0, "2", True, None):
+            with self.subTest(value=value):
+                self.assertFalse(await self.fish.record_reply_wait_mood(ORIGIN, "private-wait-identifier",
+                                                                       self.sent_at, "惦记", binding=self.token, strength=value))
+        self.assertIsNone(self.fish.store.data["mood_journal"])
+        self.assertTrue(await self.record())
 
     async def test_waiting_writer_observes_unbind_rebind_and_key_rotation(self):
         async with self.fish.lock:

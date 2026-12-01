@@ -8,7 +8,15 @@ import sqlite3
 import time
 
 TZ=dt.timezone(dt.timedelta(hours=8))
-REPLY_NUDGE_DELAY = 12 * 3600
+_LAST_LOCAL_TIMESTAMP = dt.datetime.max.replace(tzinfo=TZ, microsecond=0).timestamp()
+
+
+def valid_reply_review_minutes(minutes, start=None):
+    """The resulting review time must fit the local dates used by the scheduler."""
+    if type(minutes) is not int or minutes <= 0:
+        return False
+    start = time.time() if start is None else start
+    return minutes <= (_LAST_LOCAL_TIMESTAMP - start) // 60
 
 
 def _incoming_precedes(stamp, previous):
@@ -33,7 +41,14 @@ class InitiativeStore:
                 CREATE TABLE IF NOT EXISTS initiative_decisions(day TEXT,slot INTEGER,context_key TEXT,next_check_at REAL,PRIMARY KEY(day,slot));
                 CREATE TABLE IF NOT EXISTS reply_waits(
                     key TEXT PRIMARY KEY, sent_at REAL NOT NULL, due_at REAL,
-                    current INTEGER UNIQUE CHECK(current IS NULL OR current=1));''')
+                    current INTEGER UNIQUE CHECK(current IS NULL OR current=1),
+                    planned INTEGER NOT NULL DEFAULT 0 CHECK(planned IN (0,1)));''')
+            db.execute('BEGIN IMMEDIATE')
+            if 'planned' not in {row['name'] for row in db.execute('PRAGMA table_info(reply_waits)')}:
+                db.execute('ALTER TABLE reply_waits ADD COLUMN planned INTEGER NOT NULL DEFAULT 0 CHECK(planned IN (0,1))')
+                # Existing waits used a fixed delay. Ask for a fresh plan without
+                # reviving receipts that were canceled or already consumed.
+                db.execute('UPDATE reply_waits SET due_at=0 WHERE current=1 AND due_at IS NOT NULL')
             for key,value in {'activated_at':clock(),'last_activity':clock(),'last_push':0,'pending_at':0,'epoch':0}.items():
                 db.execute('INSERT OR IGNORE INTO meta VALUES (?,?)',(key,json.dumps(value)))
             db.execute('INSERT OR IGNORE INTO meta VALUES (?,?)',('next_push_at',json.dumps(self.get(db,'last_push')+14400 if self.get(db,'last_push') else 0)))
@@ -179,10 +194,12 @@ class InitiativeStore:
                 return owner['epoch']
         return None
 
-    def arm_reply_wait(self, key, sent_at, epoch):
+    def arm_reply_wait(self, key, sent_at, epoch, after_minutes=None):
+        now = self.clock()
         if (not isinstance(key, str) or not key.strip() or type(epoch) is not int
                 or type(sent_at) not in (int, float) or not math.isfinite(sent_at)
-                or sent_at < 0 or sent_at > self.clock() + 300):
+                or sent_at < 0 or sent_at > now + 300
+                or (after_minutes is not None and not valid_reply_review_minutes(after_minutes, sent_at))):
             return False
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -193,23 +210,37 @@ class InitiativeStore:
             # Keep the first unanswered question, even after its nudge was claimed.
             # Also remember later receipts' keys so replay cannot start a new cycle.
             occupied = db.execute('SELECT 1 FROM reply_waits WHERE current=1').fetchone()
-            inserted = db.execute('INSERT OR IGNORE INTO reply_waits(key,sent_at,due_at,current) VALUES(?,?,?,?)',
-                                  (key, sent_at, None if occupied else sent_at + REPLY_NUDGE_DELAY,
-                                   None if occupied else 1)).rowcount
+            planned = after_minutes is not None
+            due_at = sent_at + after_minutes * 60 if planned else now
+            inserted = db.execute('INSERT OR IGNORE INTO reply_waits(key,sent_at,due_at,current,planned) VALUES(?,?,?,?,?)',
+                                  (key, sent_at, None if occupied else due_at, None if occupied else 1, planned)).rowcount
             return bool(inserted and not occupied)
 
     def reply_wait_due(self):
         with self.connect() as db:
-            row = db.execute('SELECT key,sent_at FROM reply_waits WHERE current=1 AND due_at<=?',
+            row = db.execute('SELECT key,sent_at,planned FROM reply_waits WHERE current=1 AND due_at<=?',
                              (self.clock(),)).fetchone()
-            return dict(row) if row else None
+            return dict(row, planned=bool(row['planned'])) if row else None
+
+    def schedule_reply_review(self, key, minutes):
+        now = self.clock()
+        if not valid_reply_review_minutes(minutes, now):
+            return False
+        with self.connect() as db:
+            return bool(db.execute('UPDATE reply_waits SET due_at=?, planned=1 WHERE current=1 AND key=? AND due_at<=?',
+                                   (now + minutes * 60, key, now)).rowcount)
+
+    def dismiss_reply_wait(self, key):
+        with self.connect() as db:
+            return bool(db.execute('UPDATE reply_waits SET current=NULL, due_at=NULL WHERE current=1 AND key=? AND due_at<=?',
+                                   (key, self.clock())).rowcount)
 
     def claim_reply_nudge(self, key):
         """Consume before transport so a crash or ambiguous receipt cannot resend."""
         now = self.clock()
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            if not db.execute('UPDATE reply_waits SET due_at=NULL WHERE current=1 AND key=? AND due_at<=?',
+            if not db.execute('UPDATE reply_waits SET due_at=NULL WHERE current=1 AND key=? AND planned=1 AND due_at<=?',
                               (key, now)).rowcount:
                 return False
             self.set(db, 'pending_at', now)

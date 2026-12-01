@@ -14,7 +14,7 @@ import test_cognition as base
 from dafeiyu.dialogue.catalog import MemoryCatalog
 from dafeiyu.initiative.social_intents import SocialIntentStore,SocialReply,source_key
 from dafeiyu.initiative.social_policy import parse_decision,TZ
-from dafeiyu.initiative.spontaneous_store import InitiativeStore,REPLY_NUDGE_DELAY
+from dafeiyu.initiative.spontaneous_store import InitiativeStore
 from dafeiyu.social.store import Store
 from dafeiyu.runtime.outbound import OutboundStore
 from data.plugins.dafeiyu_companion.social import SocialEngine
@@ -144,13 +144,15 @@ class SocialIntegration(unittest.IsolatedAsyncioTestCase):
         await self.engine.tick()
         return self.engine.store.get(source_key(self.post.tid, comment.tid, 0, peer))
 
-    async def test_confirmed_new_question_to_owner_starts_wait(self):
+    async def test_confirmed_new_question_to_owner_requires_a_model_plan(self):
         body = '你更想聊哪一本书呀？'
         self.outgoing.record(OWNER, body, {'message_id': '9000'}, at=self.now)
         row = await self.contact(body=body)
         self.assertEqual(row['message_id'], '10001')
-        self.now += REPLY_NUDGE_DELAY
-        self.assertEqual(self.plugin.initiative.reply_wait_due()['key'], 'qq:10001')
+        candidate = self.plugin.initiative.reply_wait_due()
+        self.assertEqual(candidate['key'], 'qq:10001')
+        self.assertFalse(candidate['planned'])
+        self.assertFalse(self.plugin.initiative.claim_reply_nudge('qq:10001'))
 
     async def test_stale_identical_receipt_cannot_confirm_owner_question(self):
         body = '你更想聊哪一本书呀？'
@@ -158,7 +160,6 @@ class SocialIntegration(unittest.IsolatedAsyncioTestCase):
         self.context.send_message.side_effect = None
         self.context.send_message.return_value = True
         self.assertEqual((await self.contact(body=body))['status'], 'unknown')
-        self.now += REPLY_NUDGE_DELAY
         self.assertIsNone(self.plugin.initiative.reply_wait_due())
 
     async def test_owner_reply_during_delivery_prevents_wait(self):
@@ -172,25 +173,21 @@ class SocialIntegration(unittest.IsolatedAsyncioTestCase):
 
         self.context.send_message.side_effect = reply_during_send
         self.assertEqual((await self.contact())['status'], 'sent')
-        self.now += REPLY_NUDGE_DELAY
         self.assertIsNone(self.plugin.initiative.reply_wait_due())
 
     async def test_requested_space_prevents_wait_for_confirmed_question(self):
         self.plugin.initiative.observe_incoming('need-space', self.now, needs_space=True)
         self.assertEqual((await self.contact())['status'], 'sent')
-        self.now += REPLY_NUDGE_DELAY
         self.assertIsNone(self.plugin.initiative.reply_wait_due())
 
     async def test_disabled_automatic_care_prevents_wait_for_owner(self):
         self.plugin.state['care_disabled'] = [OWNER]
         self.assertEqual((await self.contact())['status'], 'sent')
-        self.now += REPLY_NUDGE_DELAY
         self.assertIsNone(self.plugin.initiative.reply_wait_due())
 
     async def test_other_author_question_and_owner_statement_do_not_start_wait(self):
         self.assertEqual((await self.contact(peer=PEER))['status'], 'sent')
         self.assertEqual((await self.contact(body='我还挺喜欢那本书的。'))['status'], 'sent')
-        self.now += REPLY_NUDGE_DELAY
         self.assertIsNone(self.plugin.initiative.reply_wait_due())
 
     async def test_one_comment_generation_can_contact_its_author_without_review_or_second_generation(self):
