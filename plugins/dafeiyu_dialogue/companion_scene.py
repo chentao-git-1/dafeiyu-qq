@@ -1,16 +1,18 @@
 """Current, attributed facts for private questions about the fish and a companion."""
 import re
+from dafeiyu.memory.continuity import SELF_ADDRESS, SELF_SPEAKERS
 
 from .current_activity import HEADER, clock_at
 
 
+CHAT_SPEAKERS = ("本人", *SELF_SPEAKERS)
 LABEL = re.compile(r"[^#\s，,。！!？?：:<>]{1,20}#\d{1,12}")
 PEOPLE = re.compile(r"这里有 \d+ 只鱼(?:（第 \d+/\d+ 页）)?[：:]")
 ROW = re.compile(r"· (" + LABEL.pattern + r")(?: —— ([^<>\n]{1,90}))?")
 SUBJECT = r"(?:你们(?:俩|两个)?|你俩|你两个|你(?:现在)?(?:和|跟|陪)(?:她|他|[^，。？！,\s]{1,20}?))"
-STATUS = re.compile(r"^(?:那|所以|哦+|嗯+|听澜)?[，, ]*" + SUBJECT + r"(?:俩|现在|这会儿|这时|还|都|一块儿?|一起)*"
+STATUS = re.compile(rf"^(?:那|所以|哦+|嗯+|{SELF_ADDRESS})?[，, ]*" + SUBJECT + r"(?:俩|现在|这会儿|这时|还|都|一块儿?|一起)*"
                     r"(?:在(?:干|做|忙)(?:啥|嘛|什么)|干嘛|忙啥|在哪(?:儿|里)?|在一起(?:吗|没)|在一块(?:吗|没))(?:了|呢|啊|呀|哦|吗|嘛)*$")
-SUGGEST = re.compile(r"^(?:那|所以|听澜|要不|那就|可以|嗯+|哦+)?[，, ]*" + SUBJECT +
+SUGGEST = re.compile(rf"^(?:那|所以|{SELF_ADDRESS}|要不|那就|可以|嗯+|哦+)?[，, ]*" + SUBJECT +
                      r"(?:现在|就|先|一块儿?|一起|出去|可以|去|到|再)*(?:玩(?:一会儿?)?|逛(?:逛)?|走走|散步|出门)(?:去|吧|呀|啊|呗|哦|呢|嘛)*$")
 RULE = ("问到你们，接着说两人的事。同场能看见对方，同行是一起走，共同活动才说明在做同一件事。"
         "以前见过只说明当时，现场名单可能还有下一页。想约可以当面说或发消息，送到再说发了。"
@@ -32,7 +34,7 @@ def intent(human):
 
 
 ESCORT = re.compile(
-    r"(?:那|对了)?(?:听澜[，, ]*)?(?:你)?"
+    rf"(?:那|对了)?(?:{SELF_ADDRESS}[，, ]*)?(?:你)?"
     r"(?:(?:刚才|刚刚|之前)?不是(?:刚才|刚刚)?(?:说过|说好(?:了)?|说|答应过|答应了)?"
     r"|(?:刚才|刚刚)?(?:说好(?:了)?|答应过|答应了)|还记得)(?:要|会|得)?"
     r"(?:送|陪)(?P<peer>[^，,。！？?!\s]{1,25}?)(?:一(?:块儿?|起))?"
@@ -70,7 +72,7 @@ def related_intent(human, previous, history, labels, now):
     if not previous and history:
         row=history[-1]
         stamp=row.get("timestamp")
-        if row.get("speaker") in ("本人","鲸鲸") and isinstance(stamp,(int,float)) and 0<=now-stamp<=600:
+        if row.get("speaker") in CHAT_SPEAKERS and isinstance(stamp,(int,float)) and 0<=now-stamp<=600:
             previous=str(row.get("text") or "")
     if PERSONAL.search(previous):
         return ""
@@ -133,7 +135,7 @@ def subject(human,previous,history,labels,now):
     if previous and not continues.search(previous):
         return ""
     for row in reversed(history[-5:]):
-        if (row.get("speaker") not in ("鲸鲸","本人") or not isinstance(row.get("timestamp"),(int,float))
+        if (row.get("speaker") not in CHAT_SPEAKERS or not isinstance(row.get("timestamp"),(int,float))
                 or not 0<=now-row["timestamp"]<=600):
             break
         text=str(row.get("text") or "")
@@ -171,7 +173,7 @@ def single_escort_peer(human,previous,history,labels,now,view,mode):
     context=[previous] if previous else []
     for row in reversed((history or [])[-5:]):
         stamp=row.get("timestamp")
-        if (row.get("speaker") not in ("鲸鲸","本人") or not isinstance(stamp,(int,float))
+        if (row.get("speaker") not in CHAT_SPEAKERS or not isinstance(stamp,(int,float))
                 or not 0<=now-stamp<=600):
             break
         context.append(str(row.get("text") or ""))

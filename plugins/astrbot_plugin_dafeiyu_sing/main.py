@@ -19,6 +19,7 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 from dafeiyu.media.singing.intent import IntentStore, request_key, FOLLOW, intent_kind
 from dafeiyu.media.singing.singing import SingingError, SingingGate, synthesize
 from dafeiyu.dialogue.action_facts import record_action
+from dafeiyu.memory.continuity import SELF_SPEAKERS
 
 OWNER='7000000001'
 BOT='7000000002'
@@ -108,7 +109,7 @@ class DafeiyuSing(Star):
         if existing is not None:return existing
         text=self._text(event)
         history=event.get_extra('jingjing_actual_chat',[]) or []
-        last=next((row for row in reversed(history) if row.get('speaker')=='鲸鲸' and row.get('text')),None)
+        last=next((row for row in reversed(history) if row.get('speaker') in SELF_SPEAKERS and row.get('text')),None)
         offered=bool(last and time.time()-last.get('timestamp',0)<600 and re.search(r'想听哪首|唱哪首|给个主题|再唱个|再唱一|要不要.{0,10}唱|想听什么歌',last['text']))
         if not offered and req is not None:
             for row in reversed((getattr(req,'contexts',None) or [])[-4:]):

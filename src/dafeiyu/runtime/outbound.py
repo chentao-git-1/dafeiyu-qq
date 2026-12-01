@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
+from dafeiyu.memory.continuity import SELF_ADDRESS, SELF_SPEAKER, SELF_SPEAKERS
 
 BOT = '7000000002'
 PREFIX = 'dafeiyu-qq:FriendMessage:'
@@ -17,6 +18,8 @@ NOTE_HEADER = (MARKER + '\n这些是发给同一联系人、QQ接口已确认发
                '优先回答本人当前的新话题，不把旧消息当成刚刚发生，不重复发送。答应不等于已执行或已读。\n')
 BALANCE_NOTE = '\n应声或答应转告不代表已充值，余额只能依据真实查询。'
 ACK_NOTE = '\n本人这句是在应下上面最后一条实际发出的消息，接住这件事简短回应，不接回更早的话题或为旧聊天道歉。'
+ACK = re.compile(r'(?:好(?:的|呀|啦|嘞|哒)?|收到(?:了)?|知道了|行|可以)(?:[，,\s]*(?:'
+                 + SELF_ADDRESS + r'|宝宝))?[呀啊啦哦呢。！!～~\s]*')
 
 
 def message_id(receipt):
@@ -45,9 +48,9 @@ def outgoing_text(value):
     return ''.join(result).strip()[:1500]
 
 
-def anchor(row):
+def anchor(row, speaker=SELF_SPEAKER):
     stamp = dt.datetime.fromtimestamp(row['at'], TZ).strftime('%Y-%m-%d %H:%M:%S')
-    return '【鲸鲸已于' + stamp + '主动发出】\n' + row['text']
+    return '【' + speaker + '已于' + stamp + '主动发出】\n' + row['text']
 
 
 class OutboundStore:
@@ -131,6 +134,11 @@ def content_text(message):
     return ''.join(p.get('text', '') for p in value if isinstance(p, dict) and isinstance(p.get('text'), str)) if isinstance(value, list) else ''
 
 
+def has_anchor(contexts, row):
+    anchors = {anchor(row, speaker) for speaker in SELF_SPEAKERS}
+    return any(isinstance(m, dict) and m.get('role') == 'assistant' and content_text(m) in anchors for m in contexts)
+
+
 def user_minute(message):
     for reminder in reversed(re.findall(r'<system_reminder>(.*?)</system_reminder>', content_text(message), re.S)):
         match = re.search(r'Current datetime:\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2})', reminder)
@@ -145,7 +153,7 @@ def user_minute(message):
 def bridge(contexts, row, history=()):
     """Add an assistant anchor only when its position is supported by time evidence."""
     original = list(contexts or [])
-    if any(isinstance(m, dict) and m.get('role') == 'assistant' and content_text(m) == row['anchor'] for m in original):
+    if has_anchor(original, row):
         return original, False
     following = sorted((r for r in history if r.get('speaker') == '本人'
                         and isinstance(r.get('timestamp'), (int, float)) and r['timestamp'] > row['at']), key=lambda r: r['timestamp'])
@@ -166,7 +174,7 @@ def bridge(contexts, row, history=()):
         elif not original or dated and all(at is not None and at + 60 <= row['at'] for _, at in dated):
             position = len(original)
         elif not following:
-            sent = [r for r in history if r.get('speaker') == '鲸鲸']
+            sent = [r for r in history if r.get('speaker') in SELF_SPEAKERS]
             if sent and str(sent[-1].get('id')) == row['id']:
                 position = len(original)
     if position is None:
@@ -183,12 +191,12 @@ def reply_note(rows, human, history):
     recent = rows[-3:]
     note = (NOTE_HEADER
             + json.dumps([{'at': dt.datetime.fromtimestamp(r['at'], TZ).isoformat(), 'text': r['text']} for r in recent], ensure_ascii=False))
-    sent = [r for r in history if r.get('speaker') == '鲸鲸']
+    sent = [r for r in history if r.get('speaker') in SELF_SPEAKERS]
     latest = recent[-1]
     if re.search(r'饭钱|余额|充值', latest['text']):
         note += BALANCE_NOTE
     if (sent and str(sent[-1].get('id')) == latest['id']
-            and re.fullmatch(r'(?:好(?:的|呀|啦|嘞|哒)?|收到(?:了)?|知道了|行|可以)(?:[，,\s]*(?:哦鲸鲸|鲸鲸|宝宝))?[呀啊啦哦呢。！!～~\s]*', human.strip())):
+            and ACK.fullmatch(human.strip())):
         note += ACK_NOTE
     return note
 

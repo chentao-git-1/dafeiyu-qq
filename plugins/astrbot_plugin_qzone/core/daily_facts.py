@@ -10,8 +10,8 @@ import aiosqlite
 BOT = 7000000002
 ALLOWED = {'new_friend', 'voice_greeting', 'voice_updated'}
 FAMILY = {7000000001: '爸爸', 7000000011: '猛叔叔', 7000000012: '田阿姨', 7000000013: '定叔叔'}
-PRAISE = {'你真可爱': '夸鲸鲸可爱', '真可爱': '夸鲸鲸可爱', '好可爱': '夸鲸鲸可爱',
-          '好可爱呀': '夸鲸鲸可爱', '真棒': '夸鲸鲸做得不错', '你好棒': '夸鲸鲸做得不错'}
+PRAISE = {'你真可爱': '夸听澜可爱', '真可爱': '夸听澜可爱', '好可爱': '夸听澜可爱',
+          '好可爱呀': '夸听澜可爱', '真棒': '夸听澜做得不错', '你好棒': '夸听澜做得不错'}
 
 
 class DailyFacts:
@@ -99,7 +99,7 @@ class DailyFacts:
                 if uid == BOT or not start <= stamp <= end or content not in PRAISE:
                     continue
                 who = FAMILY.get(uid, '有朋友')
-                description = who + '在鲸鲸自己的公开空间评论里' + PRAISE[content]
+                description = who + '在听澜自己的公开空间评论里' + PRAISE[content]
                 if description not in seen_praise:
                     facts.append({'kind': 'public_praise', 'detail': description, 'source': 'own_public_comment'})
                     seen_praise.add(description)

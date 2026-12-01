@@ -4,9 +4,11 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import tempfile
 import time
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import patch
 
 ROOT=Path(__file__).parent
 STAGE=Path(sys.argv.pop(1))
@@ -16,6 +18,9 @@ from dafeiyu_natural_chat.recall_guard import own_life_question
 from dafeiyu_natural_chat.spoken_style import conversational_text, technical_turn, close_short_ack, conversational_mode, style_context, close_idle_questions
 from dafeiyu_natural_chat.interaction import parse_feedback, naturalness_feedback
 from dafeiyu_life.topic_context import relevant, world_profile
+from dafeiyu.dialogue.persona import compact_persona, semantic_persona
+from dafeiyu.dialogue.self_context import default_character
+from dafeiyu.memory import self_profile as profile
 
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,STAGE/path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
@@ -28,6 +33,41 @@ class Event:
     def get_extra(self,key,default=None):return self.extra.get(key,default)
     def set_extra(self,key,value):self.extra[key]=value
     def get_sender_id(self):return self.uid
+
+
+class PersonaIdentity(unittest.TestCase):
+    def test_name_and_self_reference_survive_prompt_assembly(self):
+        seed = (STAGE.parent / 'persona/live.md').read_text(encoding='utf-8')
+        for prompt in (seed, compact_persona(seed), semantic_persona(seed), profile.profile_context()):
+            with self.subTest(prompt=prompt[:20]):
+                self.assertIn('你叫陈听澜，自称听澜', prompt)
+                self.assertNotIn('鲸鲸', prompt)
+        identity = profile.identity_profile()
+        self.assertEqual((identity['name'], identity['self_name']), ('陈听澜', '听澜'))
+        character = default_character({'stable_profile': profile.self_profile()})
+        self.assertEqual(character['stable_profile'], identity)
+        self.assertNotIn('likes', character['stable_profile'])
+
+    def test_installed_profiles_keep_custom_names_and_preferences(self):
+        original = dict(profile.self_profile(), version='2.0', likes=['木工'], tone='安静而直接')
+        original.pop('self_name')
+        with tempfile.TemporaryDirectory() as folder:
+            filename = Path(folder) / 'self_profile.json'
+            with patch.object(profile, '__file__', str(Path(folder) / 'self_profile.py')):
+                self.addCleanup(profile.self_profile.cache_clear)
+                for fields, name, self_name in (
+                    ({'name': '哦鲸鲸'}, '陈听澜', '听澜'),
+                    ({'name': '阿溪'}, '阿溪', '阿溪'),
+                    ({'name': '陈溪', 'self_name': '小溪'}, '陈溪', '小溪'),
+                ):
+                    with self.subTest(fields=fields):
+                        saved = dict(original, **fields)
+                        filename.write_text(json.dumps(saved, ensure_ascii=False), encoding='utf-8')
+                        profile.self_profile.cache_clear()
+                        self.assertEqual(profile.self_profile(), dict(saved, name=name, self_name=self_name))
+                        self.assertIn(f'你叫{name}，自称{self_name}', profile.profile_context())
+                        self.assertEqual(json.loads(filename.read_text(encoding='utf-8')), saved)
+
 
 class PictureIntent(unittest.TestCase):
     def test_rhetorical_sharing(self):

@@ -103,7 +103,7 @@ class BreezeSpeech(TTSProvider):
             raise RuntimeError('Breeze speech failed: '+reason+' during '+phase) from None
 
     async def test(self):
-        await self.get_audio('你好，鲸鲸的新声音准备好啦。')
+        await self.get_audio('你好，听澜的新声音准备好啦。')
 
 
 if ADAPTER in provider_cls_map:
@@ -111,4 +111,4 @@ if ADAPTER in provider_cls_map:
 else:
     register_provider_adapter(ADAPTER,'BreezeBlue saved voice speech',provider_type=ProviderType.TEXT_TO_SPEECH,
         default_config_tmpl={'provider_type':'text_to_speech','model':MODEL,'voice':'','api_key':'',
-            'guidance_scale':2,'expressive_style':True},provider_display_name='鲸鲸 Breeze TTS 2')(BreezeSpeech)
+            'guidance_scale':2,'expressive_style':True},provider_display_name='听澜 Breeze TTS 2')(BreezeSpeech)

@@ -1,4 +1,5 @@
 """One entry for episode and exchange operations; existing stores stay separate."""
+from .continuity import SELF_SPEAKERS
 from .state import forbidden
 
 
@@ -25,7 +26,7 @@ class MemoryCoordinator:
         return self.exchanges().observe_forgetting(actor, origin, text)
 
     def recall_turn(self, actor, origin, text, actual_history, diagnostics=None):
-        exclude = [row['text'] for row in actual_history if row.get('speaker') == '鲸鲸']
+        exclude = [row['text'] for row in actual_history if row.get('speaker') in SELF_SPEAKERS]
         kwargs = {'diagnostics': diagnostics} if diagnostics is not None else {}
         return self.exchanges().recall(actor, origin, text, exclude=exclude, **kwargs)
 
