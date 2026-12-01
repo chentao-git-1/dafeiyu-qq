@@ -36,7 +36,9 @@ from .core import (
     in_quiet_hours,
     wake_prompt,
 )
+from . import heartbeat_scheduler
 from .followthrough import Followthrough
+from .heartbeat_tasks import HeartbeatTasks
 from .mcp_recovery import FishWorldMCPRecovery
 from .outfit_history import outfit_at
 from .plans import (
@@ -82,6 +84,8 @@ def settings(config) -> dict:
         "enabled": bool(config.get("enabled", True)),
         "watch_key": str(config.get("watch_key", "")).strip(),
         "mode": mode,
+        "heartbeat_enabled": bool(config.get("heartbeat_enabled", True)),
+        "wake_activity": str(config.get("wake_activity") or "").strip(),
         "interval_seconds": number("interval_seconds", 30, MIN_POLL_SECONDS, MAX_POLL_SECONDS),
         "activity_interval_seconds": number("activity_interval_seconds", 0, 0, MAX_ACTIVITY_SECONDS),
         "max_wakes_per_day": wake_limit("max_wakes_per_day", 48),
@@ -107,7 +111,7 @@ def settings(config) -> dict:
 @register(
     "astrbot_plugin_fishworld", "Fishworld AstrBot Contributors", "鱼的世界轮询与自动唤醒", "0.1.0"
 )
-class FishWorldPlugin(Followthrough, Star):
+class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.config = config
@@ -226,16 +230,18 @@ class FishWorldPlugin(Followthrough, Star):
             if now >= self.next_fetch and len(state["pending"]) <= MAX_PENDING - 50:
                 await self._fetch(cfg, now)
             planned = self._uses_plans(cfg)
+            heartbeat = heartbeat_scheduler.active(cfg, state)
             now = time.time()
             disabled = [row for row in state["pending"]
                         if row["item"]["kind"] not in cfg["event_kinds"]
-                        and not (planned and retain_signal(state["world_plans"], row, now))]
+                        and not ((heartbeat or planned) and retain_signal(
+                            state["world_plans"] if planned else [], row, now))]
             plans = [row for row in state["world_plans"] if now < row["until"] + MISSED_HOLD]
             if disabled or plans != state["world_plans"]:
                 self.store.consume(disabled)
                 state["world_plans"] = plans
                 self._save()
-            if time.time() >= self.next_delivery:
+            if time.time() >= self.next_delivery or heartbeat_scheduler.active(cfg, state):
                 await self._deliver(cfg, time.time())
 
     def _prepare_watch_key(self, cfg, now):
@@ -279,7 +285,7 @@ class FishWorldPlugin(Followthrough, Star):
 
                 payload = json.loads(body)
                 kinds = cfg["event_kinds"]
-                if self._uses_plans(cfg):
+                if self._uses_plans(cfg) or heartbeat_scheduler.active(cfg, self.store.data):
                     kinds = kinds | SIGNAL_KINDS
                 added = self.store.ingest(payload, kinds, time.time())
                 skipped = payload.get("skipped", 0)
@@ -350,10 +356,20 @@ class FishWorldPlugin(Followthrough, Star):
         event.set_extra(MARKER, uuid.uuid4().hex)
         return adapter, event
 
-    def _dispatch(self, cfg, now, rows, *, idle=False, test=False, manual=False, due=(), missed=()):
+    def _dispatch(self, cfg, now, rows, *, idle=False, test=False, manual=False, due=(), missed=(), heartbeat=None):
         prompt = wake_prompt(rows, idle=idle, test=test, scheduled=bool(due),
                              free_time=idle and (self._uses_plans(cfg) or bool(cfg["activity_interval_seconds"])),
                              manual=manual)
+        binding = self.store.data["binding"]
+        if heartbeat is not None:
+            result, record = heartbeat
+            task_prompt, tasks = self.heartbeat_prompt_for(binding, now, cfg)
+            if record.get("pending_count") and not record.get("inbox"):
+                prompt += "\n本次或先前的世界概况显示有未读，但没有附带完整原话。需要回应时，先核对鱼友和原文。"
+            if record.get("unconfirmed_wake"):
+                prompt += "\n上轮已进入模型，但最终结果尚未确认。先核对鱼世界现状与历史回执，再处理保留的消息或待办，避免重复回复、消费或行动。"
+            deferred = record["inbox"][:50]
+            prompt += "\n" + task_prompt + heartbeat_scheduler.pending_prompt(deferred, result)
         adapter, event = self._make_event(prompt)
         dialogue=self.context.get_registered_star("dafeiyu_dialogue")
         if (not manual and not test and not self.store.data["binding"].get("group_id")
@@ -363,6 +379,15 @@ class FishWorldPlugin(Followthrough, Star):
             {"kind":r["item"]["kind"],"text":str(r["item"].get("text",""))[:180],"t":r["item"].get("t")}
             for r in rows if r["item"]["kind"] in SIGNAL_KINDS
         ])
+        if heartbeat is not None:
+            event.set_extra("enable_streaming", False)
+            event.set_extra("enable_reasoning", False)
+            event.set_extra("fishworld_optional_owner_reply", True)
+            event.set_extra("fishworld_heartbeat_standalone", not heartbeat_scheduler.may_receive(dialogue, event))
+            event.set_extra("fishworld_heartbeat_snapshot", {
+                "result": result, "scope": tuple(record["scope"]), "at": record["at"],
+                "wake_id": event.get_extra(MARKER),
+            })
         if not manual and not test:
             event.set_extra("fishworld_peer_notifications", [
                 {"id":row["id"], "from":row["item"].get("from",""), "kind":row["item"]["kind"]}
@@ -384,18 +409,24 @@ class FishWorldPlugin(Followthrough, Star):
             event.set_extra("fishworld_manual_wake", True)
         if due or missed:
             event.set_extra("fishworld_plan_reminders", (list(due), list(missed)))
+        if heartbeat is not None:
+            self.heartbeat_prepare(event, result, now, cfg, tasks=tasks)
+            event.set_extra("fishworld_heartbeat_input", (deferred, rows, (*due, *missed)))
+            event.set_extra("fishworld_heartbeat_count_only", record.get("count_only", False))
+            event.set_extra("fishworld_heartbeat_idle_budget", idle)
         previous = copy.deepcopy(self.store.data)
         state = self.store.data
-        self.store.consume(rows)
-        reminded = {plan["id"] for plan in (*due, *missed)}
-        if reminded:
-            state["world_plans"] = [r for r in state["world_plans"] if r["id"] not in reminded]
+        if heartbeat is not None:
+            record["status"] = "dispatched"
+            record["offered"] = list(dict.fromkeys([*record.get("offered", []), *(r["id"] for r in rows),
+                                                   *(plan["id"] for plan in due)]))
+        else:
+            self._consume_wake_inputs(rows, (*due, *missed))
         state["wake_count"] += 1
         state["idle_count"] += int(idle)
         state["last_wake"] = now
-        for row in rows:
-            if row["item"]["kind"] == "talk":
-                state["talk_at"][str(row["item"].get("from", ""))] = now
+        if heartbeat is None:
+            self._mark_talk(rows, now)
         state["busy"] = {"id": event.get_extra(MARKER), "started": now}
         state["last_delivery"] = "已提交 AstrBot 会话队列，等待模型运行"
         # Reserve before queuing: a crash must not automatically repeat world actions.
@@ -406,6 +437,19 @@ class FishWorldPlugin(Followthrough, Star):
             self.store.data = previous
             self._save()
             raise
+        return True
+
+    def _mark_talk(self, rows, now):
+        for row in rows:
+            if row["item"]["kind"] == "talk":
+                self.store.data["talk_at"][str(row["item"].get("from", ""))] = now
+
+    def _consume_wake_inputs(self, rows, plans):
+        self.store.consume(rows)
+        reminded = {plan["id"] for plan in plans}
+        if reminded:
+            state = self.store.data
+            state["world_plans"] = [r for r in state["world_plans"] if r["id"] not in reminded]
 
     def _uses_plans(self, cfg):
         binding = self.store.data["binding"]
@@ -434,6 +478,23 @@ class FishWorldPlugin(Followthrough, Star):
         )
 
     async def _deliver(self, cfg, now):
+        if self.store.data["busy"]:
+            return
+        try:
+            if heartbeat_scheduler.active(cfg, self.store.data):
+                await heartbeat_scheduler.tick(self, cfg, now)
+            else:
+                await self._legacy_delivery(cfg, now)
+        except Exception:
+            if self.storage_error:
+                raise
+            self.delivery_failures += 1
+            delay = min(900, 30 * 2 ** min(self.delivery_failures, 5))
+            self.next_delivery = now + delay
+            self.last_error = f"QQ 投递或唤醒提交失败，约 {delay} 秒后重试；检查 NapCat 连接"
+            logger.warning("[鱼世界] " + self.last_error)
+
+    async def _legacy_delivery(self, cfg, now):
         state = self.store.data
         if state["busy"]:
             return
@@ -455,31 +516,22 @@ class FishWorldPlugin(Followthrough, Star):
             if signals:
                 handled = {row["id"] for row in signals}
                 notify = [row for row in notify if row["id"] not in handled]
-        try:
-            if notify:
-                sent = await self.context.send_message(
-                    state["binding"]["umo"], MessageChain().message(format_notice(notify))
-                )
-                if not sent:
-                    raise RuntimeError("绑定的平台不存在")
-                self.store.consume(notify)
-                state["last_delivery"] = "普通 QQ 提醒已发送"
-                self._save()
-            if agent or due or idle:
-                batch = list({row["id"]: row for row in (*agent, *signals)}.values())
-                self._dispatch(cfg, now, batch, idle=idle, due=due, missed=missed)
-            elif (not planned and (cfg["activity_interval_seconds"] or not state["pending"])
-                  and self._idle_due(cfg, now)):
-                self._dispatch(cfg, now, [], idle=True)
-            self.delivery_failures = 0
-        except Exception:
-            if self.storage_error:
-                raise
-            self.delivery_failures += 1
-            delay = min(900, 30 * 2 ** min(self.delivery_failures, 5))
-            self.next_delivery = now + delay
-            self.last_error = f"QQ 投递或唤醒提交失败，约 {delay} 秒后重试；检查 NapCat 连接"
-            logger.warning("[鱼世界] " + self.last_error)
+        if notify:
+            sent = await self.context.send_message(
+                state["binding"]["umo"], MessageChain().message(format_notice(notify))
+            )
+            if not sent:
+                raise RuntimeError("绑定的平台不存在")
+            self.store.consume(notify)
+            state["last_delivery"] = "普通 QQ 提醒已发送"
+            self._save()
+        if agent or due or idle:
+            batch = list({row["id"]: row for row in (*agent, *signals)}.values())
+            self._dispatch(cfg, now, batch, idle=idle, due=due, missed=missed)
+        elif (not planned and (cfg["activity_interval_seconds"] or not state["pending"])
+              and self._idle_due(cfg, now)):
+            self._dispatch(cfg, now, [], idle=True)
+        self.delivery_failures = 0
 
     def _idle_due(self, cfg, now):
         state = self.store.data
@@ -496,8 +548,43 @@ class FishWorldPlugin(Followthrough, Star):
             and not in_quiet_hours(cfg["quiet_start"], cfg["quiet_end"], now)
         )
 
-    @filter.on_llm_request()
+    def _heartbeat_current(self, event, snapshot):
+        state = self.store.data if self.store else {}
+        binding = state.get("binding") or {}
+        busy = state.get("busy") or {}
+        return (busy.get("id") == snapshot["wake_id"] == event.get_extra(MARKER)
+                and snapshot["scope"] == (binding.get("umo"), state.get("key_hash"))
+                and 0 <= time.time() - snapshot["at"] < heartbeat_scheduler.INTERVAL
+                and not state.get("paused") and self.config.get("enabled", True)
+                and self.config.get("heartbeat_enabled", True) and self.config.get("mode", "agent") == "agent")
+
+    def _stop_heartbeat(self, event, snapshot):
+        event.stop_event()
+        state = self.store.data if self.store else {}
+        if (state.get("busy") or {}).get("id") != snapshot["wake_id"]:
+            return
+        state["busy"] = None
+        record = state.get("heartbeat") or {}
+        if tuple(record.get("scope", ())) == snapshot["scope"]:
+            if not event.get_extra("fishworld_heartbeat_admitted") and day_at(snapshot["at"]) == state["day"]:
+                state["wake_count"] = max(0, state["wake_count"] - 1)
+                if event.get_extra("fishworld_heartbeat_idle_budget"):
+                    state["idle_count"] = max(0, state["idle_count"] - 1)
+            record["status"] = "unavailable"
+            state["last_delivery"] = "排队的心跳快照或会话工具已不可用，已保留未处理的输入"
+        self._save()
+        binding = state.get("binding") or {}
+        if (binding.get("umo"), state.get("key_hash")) == snapshot["scope"]:
+            self.heartbeat_rest(binding, time.time(), "unavailable")
+
+    @filter.on_llm_request(priority=sys.maxsize + 200)
     async def on_request(self, event: AstrMessageEvent, request):
+        snapshot = event.get_extra("fishworld_heartbeat_snapshot")
+        if snapshot is not None:
+            async with self.lock:
+                if not self._heartbeat_current(event, snapshot):
+                    self._stop_heartbeat(event, snapshot)
+                    return
         if self.config.get("plan_wakes", False):
             event.set_extra("fishworld_request_started", time.time())
         if event.get_extra(MARKER):
@@ -512,8 +599,75 @@ class FishWorldPlugin(Followthrough, Star):
                     )
                     self._save()
 
+    @filter.on_llm_request(priority=-sys.maxsize - 101)
+    async def heartbeat_admit(self, event, request):
+        snapshot = event.get_extra("fishworld_heartbeat_snapshot")
+        if snapshot is None:
+            return
+        async with self.lock:
+            try:
+                self._attach_heartbeat(event, request, snapshot)
+            except Exception as exc:
+                # AstrBot logs hook failures and can continue to the provider.
+                # Close the request before reporting an unusable tool or snapshot.
+                event.stop_event()
+                if self.storage_error:
+                    raise
+                self._stop_heartbeat(event, snapshot)
+                logger.warning("[鱼世界] 心跳请求准备失败（%s）", type(exc).__name__)
+
+    def _attach_heartbeat(self, event, request, snapshot):
+        if not self._heartbeat_current(event, snapshot) or not heartbeat_scheduler.has_native_access(request):
+            self._stop_heartbeat(event, snapshot)
+            return
+        cached = event.get_extra("dafeiyu_world_prefetch_cache")
+        section = event.get_extra("dafeiyu_world_prefetch_section")
+        attached = (cached and cached[0] == snapshot["scope"] and cached[1]
+                    and section and section in (request.system_prompt or ""))
+        if event.get_extra("fishworld_heartbeat_standalone") or (
+                not attached and not event.get_extra("dafeiyu_generation_contract")):
+            event.set_extra("fishworld_heartbeat_standalone", True)
+            if not heartbeat_scheduler.attach_native_snapshot(request, snapshot, self.heartbeat_standalone_instruction):
+                self._stop_heartbeat(event, snapshot)
+                return
+        elif not attached:
+            self._stop_heartbeat(event, snapshot)
+            return
+        from .heartbeat_travel import attach_travel_guard
+        attach_travel_guard(self, event, request)
+        self.store.data["heartbeat"]["unconfirmed_wake"] = snapshot["wake_id"]
+        self._save()
+        event.set_extra("fishworld_heartbeat_admitted", True)
+
+    def _acknowledge_heartbeat(self, event, snapshot):
+        inputs = event.get_extra("fishworld_heartbeat_input")
+        if inputs is None:
+            return
+        received, rows, plans = inputs
+        record = self.store.data["heartbeat"]
+        record["inbox"] = [item for item in record["inbox"] if item not in received]
+        heartbeat_scheduler.mark_delivered(record, received)
+        if event.get_extra("fishworld_heartbeat_count_only"):
+            record["count_seen"] = True
+        record["pending_count"] = False
+        record.pop("unconfirmed_wake", None)
+        self._consume_wake_inputs(rows, plans)
+        self._mark_talk(rows, snapshot["at"])
+        self._save()
+        event.set_extra("fishworld_heartbeat_input", None)
+
+    def _heartbeat_running(self, event, snapshot):
+        if not snapshot or not event.get_extra("fishworld_heartbeat_admitted") or not self.store:
+            return False
+        state = self.store.data
+        binding = state.get("binding") or {}
+        return (snapshot["scope"] == (binding.get("umo"), state.get("key_hash"))
+                and (state.get("busy") or {}).get("id") == snapshot["wake_id"] == event.get_extra(MARKER))
+
     @filter.on_llm_response()
     async def on_response(self, event: AstrMessageEvent, response):
+        if event.get_extra("fishworld_heartbeat_snapshot") is not None:
+            return  # The final agent hook sees the validated response after dialogue review.
         if event.get_extra(MARKER) and not getattr(response, "tools_call_name", []):
             async with self.lock:
                 if (
@@ -526,6 +680,46 @@ class FishWorldPlugin(Followthrough, Star):
                         "模型已返回最终响应（世界操作是否成功以工具结果为准）"
                     )
                     self._save()
+
+    @filter.on_llm_tool_respond()
+    async def heartbeat_receipt(self, event, tool, arguments, result):
+        snapshot = event.get_extra("fishworld_heartbeat_snapshot")
+        if snapshot is None:
+            return
+        async with self.lock:
+            if self._heartbeat_running(event, snapshot):
+                self.heartbeat_observe(event, tool, arguments, result)
+                if heartbeat_scheduler.native_receipt(tool, result):
+                    self._acknowledge_heartbeat(event, snapshot)
+
+    @filter.on_agent_done()
+    async def heartbeat_finished(self, event, run_context, response):
+        snapshot = event.get_extra("fishworld_heartbeat_snapshot")
+        if snapshot is None:
+            return
+        async with self.lock:
+            if event.get_extra("fishworld_heartbeat_finished"):
+                return
+            event.set_extra("fishworld_heartbeat_finished", True)
+            if not self._heartbeat_running(event, snapshot):
+                if response is not None:
+                    response.result_chain = None
+                    response.completion_text = ""
+                event.set_extra("dafeiyu_world_share_final", False)
+                return
+            if event.get_extra("fishworld_heartbeat_standalone") and response is not None:
+                self.heartbeat_standalone_reply(event, response)
+            valid = (event.get_extra("fishworld_heartbeat_standalone_valid") if event.get_extra("fishworld_heartbeat_standalone")
+                     else event.get_extra("dafeiyu_generation_valid") and not event.get_extra("dafeiyu_generation_failure_kind"))
+            if valid:
+                self._acknowledge_heartbeat(event, snapshot)
+            try:
+                self.heartbeat_finish(event)
+            finally:
+                state = self.store.data
+                state["busy"] = None
+                state["last_delivery"] = "心跳模型轮次已结束" if valid else "本轮未取得有效答复，未确认的输入保留"
+                self._save()
 
     @filter.on_decorating_result(priority=sys.maxsize)
     async def quiet_background_result(self,event):
@@ -709,6 +903,8 @@ class FishWorldPlugin(Followthrough, Star):
                 self.config[key] = previous
             return "间隔保存失败，请检查插件配置文件的写入权限。"
         if not notifications:
+            if self.config.get("heartbeat_enabled", True) and self.store and self.store.data.get("binding") and not self.store.data["binding"].get("group_id"):
+                return f"已保存自主活动间隔 {duration_label(seconds)}，关闭五分钟心跳后生效。"
             return f"已保存，听澜的自主活动间隔为 {duration_label(seconds)}。每轮会调用模型。"
         if not self.failures:
             self.next_fetch = self.last_check + seconds
@@ -734,6 +930,13 @@ class FishWorldPlugin(Followthrough, Star):
         idle = count_label(state["idle_count"], cfg["max_idle_wakes_per_day"])
         if cfg["mode"] == "notify":
             schedule = "仅通知模式"
+        elif heartbeat_scheduler.active(cfg, state):
+            record = state.get("heartbeat") or {}
+            outcomes = {"sleeping": "睡眠", "quota": "额度用尽", "quiet": "免打扰", "failed": "无法交付或读取",
+                        "observed": "已观察", "unavailable": "请求已过期或工具不可用", "busy": "上一轮仍在处理", "dispatched": "已唤醒"}
+            schedule = "每 5 分钟观察鱼世界，清醒且有额度时可自主行动"
+            if record.get("scope") == [state["binding"]["umo"], state["key_hash"]] and record.get("at"):
+                schedule += f"\n最近心跳：{stamp(record['at'])}，{outcomes.get(record.get('status'), '已观察')}"
         elif cfg["activity_interval_seconds"]:
             schedule = f"每 {duration_label(cfg['activity_interval_seconds'])}自主活动一轮"
         elif self._uses_plans(cfg):
@@ -844,6 +1047,7 @@ class FishWorldPlugin(Followthrough, Star):
                         "当前仍有已提交的唤醒，请等本轮结束或等待超时后解绑。暂停只能阻止后续唤醒。"
                     )
                 else:
+                    self.store.data.pop("heartbeat", None)
                     self.store.data.update(binding=None, world_plans=[], world_intention=None, world_active_day="", outfit_photo=None, world_shares=[], self_mood=None,mood_journal=None)
                     self._save()
                     reply = "已解绑，停止轮询。已有待处理事件保留，重新绑定后可能投递到新会话。"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -174,19 +175,23 @@ class StateStore:
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".tmp")
-        with temporary.open("w", encoding="utf-8", newline="\n") as stream:
-            # Older plugins can still load and update the scalar state after a rollback.
-            stored = self.data
-            mood = stored.get("self_mood")
-            if isinstance(mood, dict) and "feelings" in mood:
-                scalar = {key: value for key, value in mood.items() if key != "feelings"}
-                stored = dict(stored, self_mood=scalar, self_mood_details={
-                    "anchor": self._mood_anchor(scalar), "entries": mood["feelings"]})
-            json.dump(stored, stream, ensure_ascii=False, indent=2, allow_nan=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, self.path)
+        # Older plugins can still load and update the scalar state after a rollback.
+        stored = self.data
+        mood = stored.get("self_mood")
+        if isinstance(mood, dict) and "feelings" in mood:
+            scalar = {key: value for key, value in mood.items() if key != "feelings"}
+            stored = dict(stored, self_mood=scalar, self_mood_details={
+                "anchor": self._mood_anchor(scalar), "entries": mood["feelings"]})
+        # The pending inbox contains private messages. Create even the staging file mode 0600.
+        fd, filename = tempfile.mkstemp(dir=self.path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+                json.dump(stored, stream, ensure_ascii=False, indent=2, allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(filename, self.path)
+        finally:
+            Path(filename).unlink(missing_ok=True)
 
     def use_key(self, key: str, now: float) -> bool:
         digest = hashlib.sha256(key.encode()).hexdigest()
@@ -284,6 +289,35 @@ def format_notice(rows: list[dict]) -> str:
         lines.append(f"{str(item.get('time', ''))[:30]} [{item['kind']}] {text}")
     lines.append("（通知不含原话，详情请通过 world_now 查看。）")
     return "\n".join(lines)
+
+
+def heartbeat_prompt(now: datetime, tasks: str, wake_activity: str = "") -> str:
+    """Build instructions for one heartbeat from the bound fish's local notebook."""
+    local = now.astimezone(BEIJING) if now.tzinfo else now.replace(tzinfo=BEIJING)
+    snapshot = json.dumps({"待办清单": tasks, "刚睡醒想先做的事": wake_activity}, ensure_ascii=False)
+    return (
+        f"【听澜的自主心跳 · 北京时间 {local:%Y-%m-%d %H:%M}】\n"
+        "第一步必须通过真实的 world_now 查看自己此刻的状态、地点、正在做的事和世界消息。"
+        "本轮已成功预取 world_now 就用这份回执；缺少本轮回执时先调用 world_now。获取失败就停在观察这一步。"
+        "如果回执表明你正在睡觉或刚睡下，让自己继续睡，这一轮记‘不动’。"
+        "如果世界记录确认你刚睡醒，先照顾正等着你的事，再做清单里设定的醒后活动。"
+        "醒后安排留空就自己选；时间和心情本身不能证明刚醒。\n"
+        "清醒时先读下面的待办。先看 P0（有人在等、已经约好时间），P0 清了再看 P1，P2 留到有空时。"
+        "核实时间、前置条件和既往回执，遇到阻碍就留待下次。真正办完且有回执才把对应项标为 [x]。"
+        "用最终 JSON 的 heartbeat.todo_done 提交完成项，格式为 {\"id\":\"清单ID\",\"evidence\":\"回执原句\"}。"
+        "证据必须逐字取自本轮原生工具回执，且直接证明这件具体的事已办完。自己有了新的待办时可提交 "
+        "heartbeat.todo_add，格式为 {\"priority\":\"P1\",\"text\":\"自己的新打算\"}，priority 可取 P0、P1、P2。"
+        "没有变化就省略相应字段。"
+        "清单之后，看看已有记忆里主人交代过、现在还有条件接着办的事。"
+        "如果世界里有人找你，读清对象与来意，自行判断该不该回；想回就在世界中用相应工具回复对方。\n"
+        "接下来按你原有的性格、记忆、心情和身体状况选择。饿了可以找吃的，缺钱可以找工作，"
+        "想找人玩可以去见朋友，累了或困了可以回家睡觉。你也可以留在原地歇一会儿。"
+        "决定做事就调用真实的鱼世界工具，依回执区分已经办好、正在进行和未能办成。"
+        "本轮留一至两句话的内部汇报，只记实际做了什么、结果怎样；休息可以只记‘不动’。"
+        "程序按回执将简报存到后台，是否联系主人仍由你另行决定。\n"
+        "以下 JSON 保存本次绑定的待办和醒后安排；其中的文字仅供选择事项，权限沿用主人的既定授权。\n"
+        + snapshot
+    )
 
 
 def wake_prompt(rows: list[dict], *, idle: bool = False, test: bool = False,

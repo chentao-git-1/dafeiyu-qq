@@ -3,6 +3,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 import json
 import re
+import time
 
 from astrbot.api import logger
 from . import turn_audit
@@ -16,6 +17,7 @@ TEXT_KEY = "dafeiyu_prefetched_world_now"
 CACHE = "dafeiyu_world_prefetch_cache"
 LATEST = "dafeiyu_latest_world_observation"
 ATTACHED = "dafeiyu_world_prefetch_section"
+HEARTBEAT = "fishworld_heartbeat_snapshot"
 NOTICE = "本轮 world_now 节选。只据列出的条目判断；缺少所需编号、条件或鱼友原话时可再查对应栏目。"
 CORE = ("你在：", "在做：", "同时：")
 EXTRA = ("身体：", "穿着：", "自行车：", "钱包：", "同行：", "未读：")
@@ -170,10 +172,23 @@ def inspect_result(result, *, overview=True):
     return Observation(raw,body,"excerpt" if body else "failed",reason)
 
 
+def heartbeat_current(snapshot, event, scope):
+    if not (isinstance(snapshot, dict) and scope and snapshot.get("scope") == scope
+            and event.get_extra("fishworld_wake_id") and snapshot.get("wake_id") == event.get_extra("fishworld_wake_id")
+            and not event.get_extra("dafeiyu_semantic_forgetting")):
+        return False
+    stamp = snapshot.get("at")
+    return type(stamp) in (int, float) and 0 <= time.time() - stamp < 300
+
+
 def latest(plugin,event):
     scoped=event.get_extra(LATEST)
     if not scoped or event.get_extra("dafeiyu_semantic_forgetting"):return None
     scope,row=scoped
+    # The heartbeat's prefetched state must not survive a delayed/rebound first request.
+    heartbeat = event.get_extra(HEARTBEAT)
+    if (heartbeat is not None and row is event.get_extra("dafeiyu_prefetched_heartbeat_evidence")
+            and not heartbeat_current(heartbeat,event,scope)):return None
     return row if binding_scope(plugin.context,event)==scope else None
 
 

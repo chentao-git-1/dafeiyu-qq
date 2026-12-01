@@ -1,0 +1,272 @@
+"""A heartbeat's local notebook, action receipts, and private activity log."""
+from dataclasses import dataclass, field
+from datetime import datetime
+import json
+import re
+import time
+
+from astrbot.api import logger
+
+from .core import BEIJING, heartbeat_prompt
+from .heartbeat_notes import HeartbeatNotes
+from .heartbeat_world import overview_text
+
+
+TURN = "fishworld_heartbeat_tasks"
+CHOICE = "fishworld_heartbeat_decision"
+SPEECH = re.compile(r"^(?:已说出[。，,]|消息已(?:送到|送达|发出|发送)|已给.{1,25}发(?:去|了)|留言已(?:留|送|发))")
+IN_PROGRESS = re.compile(r"出发|开始|正在|路上|还剩.{0,5}分钟|将在")
+ARRIVED = re.compile(r"^(?:好的[。，,]\s*)?(?:你(?:已经|已)?(?:到了|到达)|已(?:经)?到达|到达[：:])")
+DONE = re.compile(r"^(?:好的[。，,]\s*)?(?:你(?:已经|已|成功)?(?:完成|做完|买[到好下了]|卖[出了]|吃[完了]|"
+                  r"喝[完了]|打包了|把.{1,45}(?:放进|放入|送给|交给)|换上了|拿到|钓到|领到)|完成[：:]|"
+                  r"已(?:完成|办妥|发布|发表|送达|换上|下单))")
+MEETING = re.compile(r"见面|会面|碰面|碰头|赴约|会合|汇合")
+MESSAGE_TASK = re.compile(r"回复|回信|答复|回话|回应|转告|捎话|通知|告诉|发消息|留言|问|聊|说")
+DESTINATION_TASK = re.compile(r"^(?:去|到|抵达|前往|赶到|返回|回到|回家|出发去)")
+ACTION_GROUPS = (r"买|购买|采购|打包|下单", r"吃|用餐", r"喝|饮用", r"卖|出售", r"钓|垂钓",
+                 r"穿上|换上|换装", r"发布|发表", r"阅读|读书|读完|看书")
+REST = {"sleeping": "不动，继续睡。", "quiet": "已查看世界，处于免打扰时段。",
+        "quota": "已查看世界，今天的模型唤醒额度已用完。", "failed": "本轮未取得可用的世界现状。",
+        "unavailable": "已查看世界，排队时快照过期或本轮工具不可用，待办保留。"}
+
+
+@dataclass
+class Receipt:
+    text: str
+    kind: str
+    context: str = ""
+
+
+@dataclass
+class HeartbeatTurn:
+    notes: HeartbeatNotes
+    scope: tuple
+    wake: str
+    tasks: dict
+    receipts: list = field(default_factory=list)
+    finished: bool = False
+
+
+def tool_receipt(tool, arguments, result):
+    if getattr(tool, "mcp_server_name", None) != "fish-world":
+        return None
+    name = getattr(tool, "name", "")
+    if name not in {"world_go", "world_say", "world_do", "world_update", "world_feed"}:
+        return None
+    if isinstance(result, dict):
+        parts, error, meta = result.get("content"), result.get("isError"), result.get("_meta")
+    else:
+        parts = getattr(result, "content", None)
+        error, meta = getattr(result, "isError", False), getattr(result, "meta", None)
+    if error or (meta or {}).get("dafeiyu_local_action_notice"):
+        return None
+    if isinstance(result, str):
+        text = result
+    else:
+        text = "\n".join(part.get("text", "") if isinstance(part, dict) else getattr(part, "text", "")
+                         for part in parts or ())
+    lines = text.strip().splitlines()
+    if not lines:
+        return None
+    head = lines[0].strip()
+    if not head or len(head) > 500 or head.startswith(("[E_", "错误", "Error")):
+        return None
+    if name == "world_say" and SPEECH.match(head):
+        # A nearby recipient can hear an in-person utterance. A sent letter proves only delivery.
+        in_person = head.startswith("已说出")
+        place = next((s.partition(" · 在")[2].split(" · ")[0] for s in lines if s.startswith("—— 现在 ") and " · 在" in s), "")
+        who = str(arguments.get("fish") or "")
+        return Receipt(head, "face" if in_person else "speech", f"{who} {place}")
+    if name == "world_go" and ARRIVED.match(head):
+        return Receipt(head, "arrive", str(arguments.get("place") or ""))
+    action = re.sub(r"^好的[。，,]\s*", "", head).split("。", 1)[0]
+    if re.match(r"^(?:你|已|正在)", action) and IN_PROGRESS.search(action):
+        return Receipt(head, "progress")
+    if name != "world_go" and DONE.match(head):
+        return Receipt(head, "done")
+    return None
+
+
+def proves_task(task, evidence, receipt):
+    if not isinstance(evidence, str) or not 3 <= len(evidence.strip()) <= 500:
+        return False
+    if evidence.strip() not in receipt.text or receipt.kind == "progress":
+        return False
+    # The model picks the relevant task and quotes the observation. Also check the
+    # stage locally: arrival alone cannot settle a meeting, purchase or delivery.
+    if MEETING.search(task) and receipt.kind != "face":
+        return False
+    if MESSAGE_TASK.search(task) and not MEETING.search(task) and receipt.kind not in ("face", "speech"):
+        return False
+    if receipt.kind == "arrive" and not DESTINATION_TASK.search(task.lstrip("0123456789:： ")):
+        return False
+    if receipt.kind in ("face", "speech") and not (MEETING.search(task) or MESSAGE_TASK.search(task)):
+        return False
+    if receipt.kind in ("face", "speech"):
+        peer = re.search(r"(?:跟|和|给|找|向|回复|告诉|通知)([^\s，。]{1,20}?)(?=在|于|见面|碰头|会合|说|问|发|聊|回|$)", task)
+        if peer and peer[1] not in receipt.text + receipt.context:
+            return False
+        if MEETING.search(task):
+            venue = re.search(r"(?:在|到|去)([^\s，。]{2,25}?)(?=跟|和|找|碰面|见面|碰头|会合|赴约)", task)
+            if venue and venue[1] not in receipt.context:
+                return False
+    destination_goal = re.split(r"[，,。；;]", task, maxsplit=1)[0]
+    visit_action = re.search(r"买|取|送|见|领|吃|喝|等|钓|读|打工|工作|拍|玩|回话|转告", destination_goal)
+    if receipt.kind == "arrive" and visit_action:
+        return False
+    if (receipt.kind == "done" and not visit_action
+            and DESTINATION_TASK.match(destination_goal.lstrip("0123456789:： "))):
+        return False
+    # Distinguish doing different things with the same object. An item appearing
+    # in a wallet balance, shop suggestion or an unrelated receipt is not proof.
+    native = re.sub(r"^好的[。，,]\s*", "", receipt.text).split("。", 1)[0] + " " + receipt.context
+    # The first verb identifies the requested operation ("买明早吃的面包" is a purchase).
+    # If the task explicitly joins several operations, a lone receipt must cover each.
+    clauses = re.split(r"然后|并且|并|再|之后|[，；;]", task)
+    for clause in clauses:
+        actions = [(m.start(), m.end(), group) for group in ACTION_GROUPS if (m := re.search(group, clause))]
+        if actions:
+            _, end, group = min(actions)
+            if not re.search(group, native):
+                return False
+            if group == ACTION_GROUPS[0]:
+                # A purchase of another item sharing a flavour or classifier is insufficient.
+                item = clause[end:].rsplit("的", 1)[-1].strip(" 。！")
+                item = re.sub(r"^(?:好|到|下|上)?\s*(?:[一二两三四五六七八九十\d]+\s*[个份盒杯瓶包本张条只碗]\s*)?", "", item)
+                if item and item not in native:
+                    return False
+    words = re.findall(r"[\u3400-\u9fff]{2,}|[A-Za-z0-9_-]{2,}", task)
+    return any(word in native or any(word[i:i+2] in native for i in range(len(word)-1))
+               for word in words)
+
+
+class HeartbeatTasks:
+    heartbeat_standalone_instruction = (
+        '\n世界行动仍使用这轮原有工具。最终只返回一个 JSON 对象：'
+        '{"heartbeat":{},"owner_reply":""}。待办改动放在 heartbeat 内。'
+        '决定休息时可以写 heartbeat.summary 为“不动”。'
+        'owner_reply 默认留空；只有确实想向主人分享或交付时才填写要发的短消息。'
+        '内部记录由程序根据这一轮的动作回执生成。'
+    )
+
+    def _heartbeat_notes(self, binding):
+        return HeartbeatNotes(self.path.parent, binding, self.store.data["key_hash"])
+
+    def heartbeat_prompt_for(self, binding, now, cfg):
+        notes = self._heartbeat_notes(binding)
+        tasks = notes.pending()
+        # A very large hand-edited file must not displace the current world view.
+        # Rows stay in the file and appear in priority order on subsequent rounds.
+        offered = []
+        lines = ["文件：" + str(notes.path.relative_to(self.path.parent))]
+        used = 0
+        for task in tasks:
+            line = f'{task["priority"]} [{task["id"]}] {task["text"]}'
+            if used + len(line) > 5000:
+                if not offered:
+                    lines.append(line[:4750] + "…（长条目仅展示节选，核对全文后由主人勾选）")
+                lines.append(f"另有 {len(tasks)-len(offered)} 条待办留在文件中。")
+                break
+            offered.append(task)
+            lines.append(line)
+            used += len(line)
+        if not tasks:
+            lines.append("当前没有未完成事项。")
+        prompt = heartbeat_prompt(datetime.fromtimestamp(now, BEIJING), "\n".join(lines),
+                                  cfg.get("wake_activity", ""))
+        return prompt, offered
+
+    def heartbeat_prepare(self, event, result, now, cfg, *, tasks):
+        binding = self.store.data["binding"]
+        turn = HeartbeatTurn(self._heartbeat_notes(binding), (binding["umo"], self.store.data["key_hash"]),
+                             event.get_extra("fishworld_wake_id"), {r["id"]: r["text"] for r in tasks})
+        for signal in event.get_extra("fishworld_completion_signals", []) or ():
+            if signal.get("kind") in ("done", "arrive") and isinstance(signal.get("text"), str):
+                turn.receipts.append(Receipt(signal["text"], signal["kind"]))
+        # Only native timestamped completion records, never menus or unread quotations.
+        section = overview_text(result).partition("\n上次看过之后：\n")[2]
+        for line in section.splitlines():
+            match = re.fullmatch(r"\d\d:\d\d\s+(.{2,180})", line)
+            if not match:
+                break
+            words = match[1]
+            if ARRIVED.match(words):
+                turn.receipts.append(Receipt(words, "arrive"))
+            elif DONE.match(words) and not IN_PROGRESS.search(words):
+                turn.receipts.append(Receipt(words, "done"))
+        event.set_extra(TURN, turn)
+
+    def _heartbeat_turn(self, event):
+        turn = event.get_extra(TURN)
+        if (not isinstance(turn, HeartbeatTurn) or turn.finished or not turn.wake
+                or turn.wake != event.get_extra("fishworld_wake_id") or self.follow_scope(event) != turn.scope
+                or self.store.data.get("paused") or event.get_extra("dafeiyu_semantic_forgetting")):
+            return None
+        return turn
+
+    def heartbeat_observe(self, event, tool, arguments, result):
+        turn = self._heartbeat_turn(event)
+        if turn:
+            receipt = tool_receipt(tool, arguments, result)
+            if receipt and receipt not in turn.receipts:
+                turn.receipts.append(receipt)
+
+    def heartbeat_standalone_reply(self, event, response):
+        if not event.get_extra("fishworld_heartbeat_standalone"):
+            return
+        body = str(getattr(response, "completion_text", "") or "").strip()
+        # The private protocol or an unparseable draft must never be rendered as a QQ message.
+        response.result_chain = None
+        response.completion_text = ""
+        event.set_extra("_llm_reasoning_content", "")
+        event.set_extra("dafeiyu_world_share_final", False)
+        if not self._heartbeat_turn(event) or getattr(response, "role", "assistant") != "assistant":
+            return
+        try:
+            obj = json.loads(body)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(obj, dict) or not isinstance(obj.get("heartbeat"), dict):
+            return
+        event.set_extra(CHOICE, obj["heartbeat"])
+        event.set_extra("fishworld_heartbeat_standalone_valid", True)
+        reply = obj.get("owner_reply")
+        if isinstance(reply, str) and 0 < len(reply.strip()) <= 600 and not event.get_extra("dafeiyu_confirmed_delivery"):
+            response.completion_text = reply.strip()
+            event.set_extra("dafeiyu_world_share_final", True)
+
+    def heartbeat_finish(self, event):
+        turn = self._heartbeat_turn(event)
+        if not turn:
+            return
+        turn.finished = True
+        valid = event.get_extra("dafeiyu_generation_valid") or event.get_extra("fishworld_heartbeat_standalone_valid")
+        choice = event.get_extra(CHOICE, {}) if valid else {}
+        completed = None
+        try:
+            done = (choice or {}).get("todo_done")
+            if isinstance(done, dict) and isinstance(done.get("id"), str):
+                task = turn.tasks.get(done["id"])
+                match = next((r for r in turn.receipts if task and proves_task(task, done.get("evidence"), r)), None)
+                if match and turn.notes.complete(done["id"], task):
+                    completed = f"已办好：{task}。{match.text[:160]}"
+            add = (choice or {}).get("todo_add")
+            if (isinstance(add, dict) and add.get("priority") in ("P0", "P1", "P2")
+                    and isinstance(add.get("text"), str) and 0 < len(add["text"].strip()) <= 160
+                    and len(add["text"].splitlines()) == 1 and "<!--" not in add["text"]):
+                turn.notes.add(add["priority"], add["text"], occasion=turn.wake)
+            summary = " ".join(r.text[:160] for r in turn.receipts[-2:])
+            if not summary:
+                rest = (choice or {}).get("summary") == "不动" or (valid and event.get_extra("fishworld_heartbeat_resting"))
+                summary = "不动。" if rest else "查看了世界，本轮没有新的行动回执。"
+            turn.notes.record(time.time(), completed or summary)
+        except (OSError, ValueError) as exc:
+            logger.warning("[鱼世界] 心跳笔记更新失败（%s）", type(exc).__name__)
+
+    def heartbeat_rest(self, binding, now, reason):
+        try:
+            notes = self._heartbeat_notes(binding)
+            notes.pending()  # Create the editable file even when the first slot is asleep.
+            notes.record(now, REST[reason])
+        except (OSError, ValueError) as exc:
+            logger.warning("[鱼世界] 心跳笔记写入失败（%s）", type(exc).__name__)

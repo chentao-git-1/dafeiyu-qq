@@ -443,7 +443,9 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                                 (not route_turn and not fact_check.private_inspection(event) and not (event.get_extra(FLOW) or {}).get('intent'))):
                             await self.prefetch_place_history(event, req, source['text'])
                 if not event.get_extra('dafeiyu_provider_json_mode', False):
-                    if event.get_extra('fishworld_prefetch_world_now') and event.get_extra('dafeiyu_generation_contract'):
+                    if event.get_extra(world_prefetch.HEARTBEAT) is not None:
+                        await self.prefetch_world_now(event, req)
+                    elif event.get_extra('fishworld_prefetch_world_now') and event.get_extra('dafeiyu_generation_contract'):
                         world_prefetch.report(self,event,'failed','provider_mode_unavailable')
                     await fact_check.prepare(self,event,req,source)
                 await action_continuity.prepare_companions(self,event,req)
@@ -473,6 +475,8 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
 
     @filter.on_llm_response(priority=-sys.maxsize + 1)
     async def review_response(self, event, response):
+        if event.get_extra("fishworld_heartbeat_standalone"):
+            return  # The FishWorld hook consumes the private notebook protocol at agent completion.
         if (event.get_extra("fishworld_optional_owner_reply") and not getattr(response,"tools_call_name",[])
                 and (not event.get_extra(ACTIVE_KEY,False) or not event.get_extra("dafeiyu_generation_contract",False))):
             quiet_result(event,response)
