@@ -229,9 +229,12 @@ def grounded_change(context, choice, legacy):
     else:
         cause = {"kind": "event" if key.startswith(("event","encounter")) else key.partition(":")[0], "text": quote}
     resolves = choice.get("settles")
-    return {"source": source[0], "at": source[1], "tone": choice.get("tone"), "delta": delta,
-            "strength": choice.get("strength", max(1, abs(delta))), "span": choice.get("span", "中"), "cause": cause,
-            "settles": context["available"].get(resolves) if isinstance(resolves, str) else None}
+    change = {"source": source[0], "at": source[1], "tone": choice.get("tone"), "delta": delta,
+              "strength": choice.get("strength", max(1, abs(delta))), "cause": cause,
+              "settles": context["available"].get(resolves) if isinstance(resolves, str) else None}
+    if "span" in choice:
+        change["span"] = choice["span"]
+    return change
 
 
 def outcome(plugin, event, status):

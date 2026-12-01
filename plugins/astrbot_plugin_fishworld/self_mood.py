@@ -12,7 +12,8 @@ MAX_FEELINGS = 8
 MAX_TURN_FEELINGS = 3
 HALF_LIVES = {"短": 2 * 3600, "中": HALF_LIFE, "长": 12 * 3600}
 MARK = re.compile(r"[0-9a-f]{24}")
-TONES = frozenset("平静 开心 愉快 轻快 期待 好奇 安心 放松 感动 惊喜 满足 惦记 担心 紧张 低落 失落 委屈 烦躁 生气 复杂".split())
+SHORT_TONES = ("得意", "害羞", "别扭", "扫兴")
+TONES = frozenset("平静 开心 愉快 轻快 期待 好奇 安心 放松 感动 惊喜 满足 惦记 担心 紧张 低落 失落 委屈 烦躁 生气 复杂".split()).union(SHORT_TONES)
 WORLD_CAUSES = {"event", "world_do", "world_go", "world_say"}
 
 
@@ -127,8 +128,10 @@ def apply_feelings(row, turn, changes, now, scope, *, accepted=None):
         if (not marked(source) or source in previous_sources or not number(stamp) or stamp <= floor
                 or not now - REPLAY_WINDOW <= stamp <= now + 60 or type(delta) is not int or abs(delta) > 10):
             continue
-        entry = {"source": source, "scope": scope, "at": min(stamp, now), "tone": change.get("tone"),
-                 "strength": change.get("strength"), "span": change.get("span", "中"), "cause": change.get("cause", {})}
+        tone = change.get("tone")
+        span = change.get("span", "短" if tone in SHORT_TONES else "中")
+        entry = {"source": source, "scope": scope, "at": min(stamp, now), "tone": tone,
+                 "strength": change.get("strength"), "span": span, "cause": change.get("cause", {})}
         if not valid_feeling(entry):
             continue
         identity = (source, entry["tone"])
