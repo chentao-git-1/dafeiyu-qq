@@ -14,10 +14,11 @@ from test_fishworld_followthrough import (
     followthrough, result, toolset,
 )
 from data.plugins.astrbot_plugin_fishworld.self_mood import HALF_LIFE, MAX_MARKS, REPLAY_WINDOW, mood_view, next_mood
-from data.plugins.astrbot_plugin_fishworld.self_mood import apply_feelings, audience, valid_mood
+from data.plugins.astrbot_plugin_fishworld.self_mood import TONES, apply_feelings, audience, valid_mood
 from data.plugins.dafeiyu_dialogue import self_mood
 from data.plugins.dafeiyu_dialogue.prompt_cache import project_turn_data
 from data.plugins.dafeiyu_dialogue.world_activity import FLOW
+from dafeiyu.dialogue.persona import compact_persona, semantic_persona
 from dafeiyu.dialogue.review import ReviewResult
 from dafeiyu.media.voice.expression import speech_plan
 from dafeiyu.memory.exchanges import ExchangeStore
@@ -39,6 +40,13 @@ def feeling(source, quote, delta=6, tone="感动"):
 
 
 class MoodScale(unittest.TestCase):
+    def test_qq_persona_keeps_the_same_expression_choices_when_compacted(self):
+        seed = (Path(__file__).resolve().parents[1] / "persona/live.md").read_text(encoding="utf-8")
+        for prompt in (seed, compact_persona(seed), semantic_persona(seed)):
+            for phrase in ("得意", "害羞", "别扭", "扫兴", "平常没什么感觉也照常聊", "对方正忙就给空间"):
+                with self.subTest(phrase=phrase):
+                    self.assertIn(phrase, prompt)
+
     def test_delayed_feeling_ages_before_it_changes_the_score(self):
         now = 1_000_000
         missed = {"source": "d"*24, "at": now-36*3600, "tone": "失落", "strength": 8,
@@ -126,6 +134,40 @@ class CharacterMood(unittest.IsolatedAsyncioTestCase):
 
     def score(self, event):
         return self.fish.read_self_mood(event, self.fish.mood_scope(event))["score"]
+
+    async def test_chat_prompt_offers_only_storable_tones(self):
+        _, request = await self.begin("听澜，今天怎么样？")
+        messages = [{"role": "system", "content": request.system_prompt}, {"role": "user", "content": "今天怎么样？"}]
+        project_turn_data(messages, "TEST_CONTRACT")
+        _, marker, policy = messages[0]["content"].partition("tone可用")
+        self.assertTrue(marker)
+        offered = set(policy.partition("。")[0].split("、"))
+        self.assertEqual(offered, TONES)
+        self.assertTrue({"得意", "害羞", "别扭", "扫兴"} <= offered)
+
+    async def test_small_feelings_from_chat_and_own_action_fade_after_restart(self):
+        chat, _ = await self.begin("朋友都夸你的画好看，我还把草图也挂上去了", ident="qq_sketch")
+        await self.finish(chat, {"feelings": [
+            feeling("chat", "夸你的画好看", 1, "害羞"),
+            feeling("chat", "把草图也挂上去了", -1, "别扭"),
+            dict(feeling("chat", "夸你的画好看", 1, "感动"), strength=4),
+        ]})
+        world, _ = await self.begin("", auto=True)
+        tool = NS(name="world_do", mcp_server_name="fish-world")
+        await followthrough.tool_result(self.plugin, world, tool, {"id": "frame-sketch"},
+                                        result("你把素描装进了画框，右角留着折痕。"))
+        await self.finish(world, {"feelings": [
+            dict(source="world_do:1", tone="得意", strength=4, delta=1),
+            dict(source="world_do:1", tone="扫兴", strength=4, delta=-1, span="长"),
+        ]}, quiet=True)
+
+        row = StateStore(self.fish.path, time.time()).data["self_mood"]
+        self.assertTrue(valid_mood(row))
+        effects = {f["tone"]: (f["cause"]["kind"], f["span"]) for f in row["feelings"]}
+        self.assertEqual(effects, {"害羞": ("chat", "短"), "别扭": ("chat", "短"), "感动": ("chat", "中"),
+                                   "得意": ("world_do", "短"), "扫兴": ("world_do", "长")})
+        later = mood_view(row, row["at"] + 12 * 3600)
+        self.assertEqual({f["tone"]: f["strength"] for f in later["feelings"]}, {"感动": 1, "扫兴": 2})
 
     async def test_mixed_chat_feelings_recall_and_voice(self):
         root = self.fish.path.parent
@@ -312,9 +354,9 @@ class CharacterMood(unittest.IsolatedAsyncioTestCase):
             event, _ = await self.begin("世界的后台提示", auto=True, events=[note])
             await self.finish(event, feeling("event1", "手绘明信片", 5, "惊喜"), quiet=True)
             self.assertEqual(self.score(event), expected)
-        idle, _ = await self.begin("世界的后台提示", auto=True)
+        idle, _ = await self.begin("后台检查：还没有收到QQ回复", auto=True)
         self.assertEqual(idle.get_extra(self_mood.TURN)["sources"], {})
-        await self.finish(idle, feeling("chat", "后台提示"), quiet=True)
+        await self.finish(idle, feeling("chat", "还没有收到QQ回复", -1, "别扭"), quiet=True)
         self.assertEqual(self.score(idle), 55)
 
     async def test_native_world_receipts(self):

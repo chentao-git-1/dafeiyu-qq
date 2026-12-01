@@ -11,6 +11,7 @@ from astrbot.api.event import MessageChain
 from astrbot.core.message.components import Plain
 from dafeiyu.initiative.spontaneous_store import InitiativeStore,TZ
 from .conversation_evidence import recent_interactions, review_initiative
+from .reply_expectation import expects_reply
 
 OWNER='7000000001';SESSION='dafeiyu-qq:FriendMessage:'+OWNER
 
@@ -173,6 +174,16 @@ class InitiativeEngine:
                 logger.warning('[initiative-review] MiMo failed (%s), using the session model', type(error).__name__)
         return await review_initiative(provider, source, body, recent, previous)
 
+    async def question_receipt(self, body, since):
+        social = getattr(self.plugin, 'social_engine', None)
+        if social is None:
+            return None
+        try:
+            return await asyncio.to_thread(social.receipt, OWNER, body, since)
+        except Exception as error:
+            logger.warning('[initiative] Could not verify private delivery (%s)', type(error).__name__)
+            return None
+
     async def tick_semantic(self):
         if self.lock.locked():return
         async with self.lock:
@@ -211,6 +222,8 @@ class InitiativeEngine:
                 if not await self.review(provider, source, body, recent, previous, controller):
                     await asyncio.to_thread(self.store.finish_evaluation,day,slot,'filtered',minutes)
                     await asyncio.to_thread(self.store.diagnose,'skip','semantic_review_declined');return
+                since = self.clock()
+                previous_receipt = await self.question_receipt(body, since) if expects_reply(body) else None
                 async with self.plugin.lock:
                     if (not self.allowed() or not await self.source_valid(source)
                             or not await asyncio.to_thread(self.store.reserve,day,slot,source['id'],source['kind'],epoch)):return
@@ -221,7 +234,15 @@ class InitiativeEngine:
                 try:sent=await asyncio.wait_for(self.context.send_message(SESSION,MessageChain(chain=[Plain(body)])),timeout=40)
                 except Exception as error:
                     await asyncio.to_thread(self.store.finish,day,slot,'unknown',type(error).__name__);return
+                sent_at = self.clock()
                 await asyncio.to_thread(self.store.finish,day,slot,'sent' if sent else 'unknown','' if sent else 'send_not_confirmed')
+                if sent and previous_receipt is not None:
+                    receipt = await self.question_receipt(body, since)
+                    if receipt and receipt != previous_receipt and OWNER not in self.plugin.state.get('care_disabled', []):
+                        try:
+                            await asyncio.to_thread(self.store.arm_reply_wait, 'qq:' + receipt, sent_at, epoch)
+                        except Exception as error:
+                            logger.warning('[initiative] Could not record the reply wait (%s)', type(error).__name__)
             except asyncio.CancelledError:
                 await asyncio.to_thread(self.store.finish_evaluation,day,slot,'unknown')
                 await asyncio.to_thread(self.store.finish,day,slot,'unknown','interrupted');raise

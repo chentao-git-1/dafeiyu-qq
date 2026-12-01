@@ -1,12 +1,15 @@
 """Attribute a private exchange before choosing or reviewing a spontaneous follow-up."""
 import json
 import re
+import sqlite3
 
+from dafeiyu.dialogue.catalog import MemoryCatalog
 from dafeiyu.dialogue.retrieval import json_object
 from dafeiyu.dialogue.review import structured_result
 from dafeiyu.initiative.spontaneous_policy import (
     INITIATIVE_REVIEW_POLICY, parse_initiative_review, review_initiative as review_other,
 )
+from dafeiyu.memory.interaction import SENSITIVE, privacy_time
 
 
 OWNER_REPORT = re.compile(r"(?:了[吗没嘛吧？?]|了没有|了吗|了没|好[了没]|完[了没]|怎么样了|还顺利吗|"
@@ -17,6 +20,41 @@ OWNER_STATEMENT = re.compile(r"(?:^|[，,。；;！!\n])\s*(?:我(?!想让你|�
 QUOTED = re.compile(r"“[^”]*”|「[^」]*」|『[^』]*』|\"[^\"]*\"")
 IMPERATIVE = re.compile(r"^(?:记得|记住要|别忘了|赶紧|快去|先去|麻烦|别光|去.{1,20}[吧呀]|多(?:吃|穿|休息))")
 NON_EVENT = re.compile(r"假如|假设|如果|比如|假装|举个例|编个故事|听说|她说|他说")
+
+
+def waiting_message(plugin, key, sent_at=None):
+    """Read what was sent to the owner from its original, still-visible source."""
+    from .spontaneous import OWNER, SESSION
+
+    engine = plugin.initiative_engine
+    source, _, mid = key.partition(":")
+    now = engine.clock()
+    if not mid:
+        return ""
+    try:
+        if source == "chat":
+            natural = engine.active("dafeiyu_natural_chat")
+            if not callable(getattr(natural, "exchange_store", None)):
+                return ""
+            path = natural.exchange_store().path
+            sql = ("SELECT reply AS body FROM exchanges WHERE qq=? AND origin=? AND message_id=? "
+                   "AND at BETWEEN ? AND ?")
+            params = (OWNER, SESSION, mid)
+        elif source == "qq":
+            path = plugin.path.parent.parent / "dafeiyu_runtime/outgoing.db"
+            sql = "SELECT body FROM outgoing WHERE qq=? AND message_id=? AND sent_at BETWEEN ? AND ?"
+            params = (OWNER, mid)
+        else:
+            # Internal world wakes do not have a saved private chat exchange.
+            return ""
+        cutoff = max(now - 30 * 86400, privacy_time(path, SESSION))
+        if sent_at is not None and sent_at < cutoff:
+            return ""
+        rows = MemoryCatalog._read(path, sql, (*params, cutoff, now))
+    except (OSError, sqlite3.Error):
+        return ""
+    body = rows[0]["body"] if rows else ""
+    return body.strip() if isinstance(body, str) and not SENSITIVE.search(body) else ""
 
 
 def recent_interactions(items, owner, origin):
