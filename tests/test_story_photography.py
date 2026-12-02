@@ -253,8 +253,7 @@ class PhotoTool(unittest.IsolatedAsyncioTestCase):
 
 class WorldDiaryCover(unittest.IsolatedAsyncioTestCase):
     def assert_life_portrait(self, call):
-        self.assertIsNone(call.kwargs['reference'])
-        self.assertIn('蓝紫色长发的女孩', call.args[1])
+        self.assertEqual(call.kwargs['reference'], self.sheet)
 
     async def asyncSetUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -456,6 +455,7 @@ class WorldDiaryCover(unittest.IsolatedAsyncioTestCase):
         prompt = request.args[1]
         self.assertIn('主画面', prompt)
         self.assertIn('小分镜', prompt)
+        self.assertIn('听澜露脸的格子里始终是同一个人', prompt)
         for excluded in ('希望下周会更有耐心', '邮票册', '不分格', '不拼贴', '单一镜头铺满画幅'):
             self.assertNotIn(excluded, prompt)
         _, first = prompt.split('第1格', 1)
@@ -487,6 +487,51 @@ class WorldDiaryCover(unittest.IsolatedAsyncioTestCase):
         self.assertIn('第3格', request.args[1])
         for detail in details:
             self.assertIn(detail, request.args[1])
+
+    async def test_separate_life_portrait_and_landscape_only_attach_reference_to_the_portrait(self):
+        text = '早上我坐在陶坊给白瓷杯上釉。下午看到旧船坞的紫色浮标在水面摇晃。'
+        await self.candidate(text, ['09:15  完成：坐在陶坊给白瓷杯上釉',
+                                    '13:05  事件：旧船坞的紫色浮标在水面摇晃'])
+        paths = await prepare_post_images(self.context, text, editorial=self.editorial, layout='separate')
+        self.assertEqual(len(set(paths)), 2)
+        portrait, harbor = self.generate.await_args_list
+        self.assertIn('白瓷杯', portrait.args[1])
+        self.assert_life_portrait(portrait)
+        self.assertIn('紫色浮标', harbor.args[1])
+        self.assertIn('镜头后', harbor.args[1])
+        self.assertIsNone(harbor.kwargs['reference'])
+
+    async def test_manual_group_photo_preserves_both_people_and_their_requested_outfits(self):
+        scene = '听澜和思思在窗边合影，听澜穿深绿外套，思思戴黄色围巾。'
+        event = NS(message_str='发空间，画一张听澜和思思的合影', get_messages=lambda: [])
+        paths = await prepare_post_images(self.context, '朋友来了。', event, image_prompt=scene)
+        self.generate.assert_awaited_once()
+        call = self.generate.await_args
+        self.assert_life_portrait(call)
+        self.assertIn(scene, call.args[1])
+        self.assertIn('只', call.args[1].split('合影', 1)[1])
+        self.assertNotEqual(Path(paths[0]).read_bytes(), self.sheet.read_bytes())
+
+    async def test_owner_can_omit_the_face_reference_for_one_qzone_portrait(self):
+        event = NS(message_str='发空间自拍，这次不用脸部参考图', get_messages=lambda: [])
+        await prepare_post_images(self.context, '窗边自拍', event, image_prompt='听澜靠窗看书', shows_face=True)
+        self.generate.assert_awaited_once()
+        self.assertIsNone(self.generate.await_args.kwargs['reference'])
+        self.assertIn('蓝紫色长发的女孩', self.generate.await_args.args[1])
+        await prepare_post_images(self.context, '窗边自拍', image_prompt='听澜靠窗看书', shows_face=True)
+        self.assertEqual(self.generate.await_count, 2)
+        self.assert_life_portrait(self.generate.await_args)
+
+    async def test_qzone_does_not_supply_tinglans_likeness_to_another_person_or_an_unseen_face(self):
+        for scene in ('思思的自拍，只有她一个人。', '只拍听澜的背影，不露脸。', '听澜拍下杯沿，只露手。'):
+            with self.subTest(scene=scene):
+                self.generate.reset_mock()
+                await prepare_post_images(self.context, '这张照片记个念。', image_prompt=scene)
+                self.generate.assert_awaited_once()
+                call = self.generate.await_args
+                self.assertIsNone(call.kwargs['reference'])
+                self.assertNotIn('蓝紫色长发的女孩', call.args[1])
+                self.assertIn(scene, call.args[1])
 
     async def test_two_distinct_moments_allow_a_requested_collage_and_default_to_two_photos(self):
         text = '清早我在花房剪了一束月季。晚上我坐在陶坊给白瓷杯上釉。'
@@ -631,7 +676,27 @@ class WorldDiaryCover(unittest.IsolatedAsyncioTestCase):
         self.generate.assert_not_awaited()
         self.assertEqual(list(self.draw.image_dir.iterdir()), [])
         await prepare_post_images(self.context, text, editorial=self.editorial)
-        self.assert_life_portrait(self.generate.await_args)
+        self.generate.assert_awaited_once()
+        self.assertIsNone(self.generate.await_args.kwargs['reference'])
+        self.assertIn('蓝紫色长发的女孩', self.generate.await_args.args[1])
+
+    async def test_qzone_prefers_private_reference_and_can_use_one_legacy_portrait(self):
+        legacy = self.sheet.parents[1] / 'dafeiyu/media/drawing/tinglan-reference.jpg'
+        legacy.parent.mkdir(parents=True)
+        PillowImage.new('RGB', (16, 24), 'purple').save(legacy)
+        with patch.object(framing, 'STORY_REFERENCE', legacy):
+            await prepare_post_images(self.context, '听澜和思思的合影', shows_face=True)
+            self.assertEqual(self.generate.await_args.kwargs['reference'], self.sheet)
+            self.sheet.unlink()
+            paths = await prepare_post_images(self.context, '听澜和思思的合影', shows_face=True)
+        self.assertEqual(self.generate.await_count, 2)
+        self.assertEqual(self.generate.await_args.kwargs['reference'], legacy)
+        prompt = self.generate.await_args.args[1]
+        for assumed_layout in ('四张头像', '上排睁眼', '右下的小图'):
+            self.assertNotIn(assumed_layout, prompt)
+        self.assertEqual(len(paths), 1)
+        with PillowImage.open(paths[0]) as published:
+            self.assertEqual(published.size, (18, 18))
 
     async def test_explicit_image_brief_keeps_a_single_image(self):
         text = '我在陶坊给白瓷杯画格纹。晚上回钟楼给铜铃换红绳。'

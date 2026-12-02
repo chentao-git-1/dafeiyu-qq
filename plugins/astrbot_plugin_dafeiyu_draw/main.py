@@ -152,7 +152,7 @@ class DafeiyuDraw(Star):
 
     async def generate_for_qzone(self, prompt: str, *, presentation: str = 'artwork',
                                  shows_face: bool | None = None, reference_request: str = '',
-                                 collage: bool = False) -> str:
+                                 collage: bool = False, use_character_reference: bool = False) -> str:
         """Generate one bounded cover file without sending a QQ chat message."""
         if not self.config.get("enabled") or not self.config.get("api_key"):
             raise DrawingError("画图服务未启用")
@@ -163,6 +163,7 @@ class DafeiyuDraw(Star):
             description, reference = photo_input(
                 str(prompt)[:3000], presentation, face_sheet,
                 shows_face=shows_face, reference_request=reference_request,
+                use_character_reference=use_character_reference,
             )
             size = output_size(reference_request, prompt, collage=collage, shows_face=shows_face)
             raw, _, dimensions = await generate(

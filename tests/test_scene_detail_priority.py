@@ -5,10 +5,21 @@ from unittest import IsolatedAsyncioTestCase, main
 from unittest.mock import AsyncMock
 
 from astrbot_plugin_dafeiyu_draw.photo_reference import photo_input
-from astrbot_plugin_qzone.core.post_images import prepare_post_images
+from astrbot_plugin_qzone.core.post_images import prepare_post_images, world_cover_scene
 
 
 class RenderDetail(IsolatedAsyncioTestCase):
+    def test_diary_distinguishes_a_shared_portrait_from_someone_elses_portrait(self):
+        for caption, face_hint, expected in (
+            ("我和店员一起合影", None, True),
+            ("我看见店员在自拍", True, False),
+            ("思思的自拍", None, False),
+            ("我和店员一起合影，只拍背影", False, False),
+        ):
+            with self.subTest(caption=caption):
+                _, visible = world_cover_scene(caption, ["12:00  事件：" + caption], face_hint)
+                self.assertEqual(visible, expected)
+
     def test_current_action_keeps_contact_and_explicit_selfie(self):
         scene = "食堂里上班中的自拍，一手端着汤碗，另一手举手机自拍。"
         for request, selfie in (("看看你上班的样子", False), ("想看你的自拍", True)):

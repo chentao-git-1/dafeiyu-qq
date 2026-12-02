@@ -73,6 +73,49 @@ class Native(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(obj.llm.generate_post.await_count,1)
         self.assertEqual(obj.service.publish_post.await_args.kwargs['text'],'今天把一个小念头慢慢想明白。')
 
+    async def test_saved_character_reference_choice_survives_autonomous_publication(self):
+        for directive, expected in (
+                ('不用脸部参考图', '不用脸部参考图'), ('按我已经上传的参考图画', '用脸部参考图'),
+                ('照着听澜的角色参考图画', '用脸部参考图')):
+            with self.subTest(directive=directive):
+                obj = self.publisher()
+                drawing = NS(generate_for_qzone=AsyncMock(return_value='new-illustration'))
+                obj.context.get_registered_star = lambda _: NS(activated=True, star_cls=drawing)
+                words = '自己发条动态，' + directive + '，别提私聊的蓝色门牌'
+                request = event(words, parts=[Plain(words), Image.fromURL('https://example.invalid/private.png')])
+                await obj.dafeiyu_qzone_publish(request, image_prompt='蓝色门牌', shows_face=True)
+                drawing.generate_for_qzone.assert_awaited_once()
+                call = drawing.generate_for_qzone.await_args
+                self.assertEqual(call.kwargs['reference_request'], expected)
+                self.assertNotIn('蓝色门牌', str(call))
+                self.assertEqual(obj.service.publish_post.await_args.kwargs['images'], ['new-illustration'])
+                self.assertNotIn('蓝色门牌', obj.service.publish_post.await_args.kwargs['text'])
+
+    async def test_request_to_draw_from_new_attachment_does_not_substitute_the_saved_sheet(self):
+        obj = self.publisher()
+        words = '自己发条动态，按我这条消息所附的图作参考'
+        request = event(words, parts=[Plain(words), Image.fromURL('https://example.invalid/new-reference.png')])
+        result = await obj.dafeiyu_qzone_publish(request)
+        self.assertIn('已保存的听澜角色参考图', result)
+        self.assertIn('尚未发布', result)
+        obj.service.publish_post.assert_not_awaited()
+        obj.llm.generate_post.assert_not_awaited()
+
+    async def test_attachment_publication_requires_permission_separate_from_reference(self):
+        for words, attach in (
+                ('正文：今天这一张。附上我刚发的这张参考图', True),
+                ('正文：今天这一张。别直接发这张参考图', False),
+                ('自己发条动态，举例：“配这张参考图”', False)):
+            with self.subTest(words=words):
+                obj = self.publisher()
+                url = 'https://example.invalid/owner-attachment.png'
+                drawing = NS(generate_for_qzone=AsyncMock(return_value='new-illustration'))
+                obj.context.get_registered_star = lambda _: NS(activated=True, star_cls=drawing)
+                request = event(words, parts=[Plain(words), Image.fromURL(url)])
+                await obj.dafeiyu_qzone_publish(request, text='今天这一张。')
+                self.assertEqual(obj.service.publish_post.await_args.kwargs['images'], [url if attach else 'new-illustration'])
+                self.assertEqual(drawing.generate_for_qzone.await_count, 0 if attach else 1)
+
     async def test_requested_diary_layout_reaches_the_image_generator(self):
         for wording, layout in (('配图拼成一张', 'collage'), ('图片分开发', 'separate')):
             with self.subTest(wording=wording):

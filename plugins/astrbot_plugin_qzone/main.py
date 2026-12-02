@@ -1009,6 +1009,8 @@ class QzonePlugin(Star):
         self.cfg.client = event.bot
         try:
             scope = material_scope(event)
+            if scope['reference_request'] == 'attachment' and not scope['text_only']:
+                return "当前空间配图只能使用已保存的听澜角色参考图。这条消息里的附件不能用作绘图参考，动态尚未发布。"
             autonomous = scope['autonomous_text']
             if autonomous:text='';topic=''
             text = text.strip() or await self.llm.generate_post(topic=topic, event=event)
@@ -1021,7 +1023,8 @@ class QzonePlugin(Star):
                     (with_image or scope['use_supplied_images'] or scope['explicit_scene'] or scope['image_layout'] != 'auto') and not scope['text_only'],
                     (image_prompt or scope['image_direction']) if scope['explicit_scene'] else '',
                     editorial=getattr(getattr(self, 'llm', None), 'editorial', None),require_supplied=scope['use_supplied_images'],
-                    shows_face=shows_face, layout=scope['image_layout'], owner_direction=scope['image_direction'])
+                    shows_face=shows_face, layout=scope['image_layout'], owner_direction=scope['image_direction'],
+                    reference_request=scope['reference_request'], canvas_request=scope['canvas_request'])
             except Exception:
                 logger.warning("QQ空间配图未完成，未提交发布")
                 return "这次配图未完成，QQ空间尚未发布，没有自动重试；可以稍后重新发起，或明确要求纯文字发布。"
