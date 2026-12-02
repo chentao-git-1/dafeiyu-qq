@@ -178,8 +178,9 @@ class DafeiyuDraw(Star):
             descriptor = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "wb") as output:
                 output.write(encoded)
-            logger.info("Qzone cover generated: requested=%s width=%s height=%s upload_bytes=%s",
-                        size, dimensions[0], dimensions[1], len(encoded))
+            source = "private_sheet" if reference == face_sheet else "legacy_sheet" if reference else "text_only"
+            logger.info("Qzone cover generated: artifact=%s reference=%s requested=%s width=%s height=%s upload_bytes=%s",
+                        path.name, source, size, dimensions[0], dimensions[1], len(encoded))
             self._prune()
             return str(path)
 

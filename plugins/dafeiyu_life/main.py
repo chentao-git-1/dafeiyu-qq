@@ -31,13 +31,13 @@ class JingjingLife(Star):
             owner_wishes=settings.get('life_direction',''))
         self.task = None
         context.register_web_api(
-            "/dafeiyu_life/status", self.status, ["GET"], "鲸鲸日常运行状态"
+            "/dafeiyu_life/status", self.status, ["GET"], "听澜日常运行状态"
         )
         context.register_web_api(
             "/dafeiyu_life/bootstrap",
             self.bootstrap,
             ["POST"],
-            "首次建立鲸鲸自己的手帐",
+            "首次建立听澜自己的手帐",
         )
         context.register_web_api('/dafeiyu_life/opportunity', self.opportunity, ['POST'], '在原有日常额度内评估一次自主活动')
 
@@ -59,13 +59,13 @@ class JingjingLife(Star):
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                logger.warning('[鲸鲸自己的打算] 本次未更新：%s',type(error).__name__)
+                logger.warning('[听澜自己的打算] 本次未更新：%s',type(error).__name__)
             try:
                 await self.engine.advance()
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                logger.warning("[鲸鲸日常] 本次未完成：%s", failure_code(error))
+                logger.warning("[听澜日常] 本次未完成：%s", failure_code(error))
             await asyncio.sleep(60 if self.engine.agenda_enabled else 300)
 
     def actor(self, event):
@@ -273,7 +273,7 @@ class JingjingLife(Star):
         except ValueError as error:
             return str(error)
 
-    @filter.command("鲸鲸日常")
+    @filter.command("听澜日常", alias={"鲸鲸日常"})
     async def daily_command(self, event):
         try:
             self.actor(event)

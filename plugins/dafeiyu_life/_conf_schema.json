@@ -1,7 +1,7 @@
 {
   "life_direction": {
     "type": "text",
-    "description": "主人当前希望的生活方向，供夜间规划参考；具体主题和次数由鲸鲸决定，可留空",
+    "description": "主人当前希望的生活方向，供夜间规划参考；具体主题和次数由听澜决定，可留空",
     "default": ""
   },
   "nightly_agenda": {

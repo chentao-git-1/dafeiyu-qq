@@ -3,12 +3,14 @@ import asyncio
 from datetime import datetime
 import json
 import re
+import sqlite3
 
 from astrbot.api import logger
 from astrbot.api.event import MessageChain
 from astrbot.core.message.components import Plain
 from dafeiyu.dialogue.retrieval import json_object
 from dafeiyu.initiative.spontaneous_store import TZ, valid_reply_review_minutes
+from dafeiyu.memory.interaction import SENSITIVE
 from dafeiyu.runtime.outbound import message_id
 
 from .conversation_evidence import waiting_message
@@ -21,6 +23,8 @@ NUDGE_PROMPT = (
     "真着急的时候可以直说，闹别扭时也可能惜字，语气跟着你此刻真正在意的事走。"
     "你之前在 QQ 私聊里向爸爸说了想听他答复的话。现在由你决定这件事还值不值得惦记。"
     "结合原话、当前北京时间、已经等了多久，以及自己的心情考虑。"
+    "留意爸爸先前亲口说过的安排。若他说在开会或要休息，给他留时间。对照具体邀约的截止时间，"
+    "他改口以后按最新说法理解。旧消息里的明天从那次往来理解。"
     "你可以还在赌气，想先晾一晾；也可以还有些期待、惦记他，或者已经不想问了。"
     "错过原本的时间、事情已过，或再问没什么意义，都可以放下。"
     "等待多久再考虑由你选；考虑时依然可以等或放下。别因定时检查到了就催，也别每分钟重复想同一件事。"
@@ -37,7 +41,7 @@ SEND_OPTION = (
 )
 
 
-async def decide_reply_wait(provider, wait, now, previous_question, mood):
+async def decide_reply_wait(provider, wait, now, previous_question, mood, recent=()):
     planned = wait["planned"]
     details = {
         "首次规划": not planned,
@@ -47,6 +51,8 @@ async def decide_reply_wait(provider, wait, now, previous_question, mood):
     }
     if previous_question:
         details["上次实际发出的问题"] = previous_question
+    if recent:
+        details["发问前爸爸在同一私聊的原话"] = recent
     if mood is not None:
         details["当前心情"] = mood
     options = SEND_OPTION if planned else "这是首次安排，只能决定过多久再考虑，或直接放下。"
@@ -88,6 +94,27 @@ class ReplyNudgeEngine:
     def previous_question(self, key, sent_at=None):
         return waiting_message(self.plugin, key, sent_at)
 
+    def review_input(self, key, sent_at):
+        question = self.previous_question(key, sent_at)
+        if not question:
+            return "", []
+        try:
+            origin, _, mid = key.partition(":")
+            # A confirmed exchange is normally recorded just after its QQ delivery receipt.
+            sources = self.plugin.initiative_engine.conversation_candidates(
+                before=sent_at, include_message_id=mid if origin == "chat" else None)
+        except (OSError, sqlite3.Error):
+            return question, []
+        recent = []
+        for source in sources:
+            words, at = source["evidence"], source["recorded_at"]
+            if len(words) <= 400 and not SENSITIVE.search(words):
+                recent.append({"这次往来记录于": datetime.fromtimestamp(at, TZ).isoformat(timespec="minutes"),
+                               "爸爸原话": words})
+            if len(recent) == 3:
+                break
+        return question, list(reversed(recent))
+
     async def tick(self):
         if self.lock.locked():
             return
@@ -100,7 +127,7 @@ class ReplyNudgeEngine:
             context = self.plugin.context
             key, sent_at = wait["key"], wait["sent_at"]
             try:
-                question = await asyncio.to_thread(self.previous_question, key, sent_at)
+                question, recent = await asyncio.to_thread(self.review_input, key, sent_at)
                 provider = await context.get_using_provider_async(SESSION)
                 if provider is None:
                     raise RuntimeError("Owner chat provider unavailable")
@@ -108,7 +135,7 @@ class ReplyNudgeEngine:
                 if callable(getattr(controller, "metered_provider", None)):
                     provider = controller.metered_provider(provider, "reply_nudge", structured=False)
                 decision = await asyncio.wait_for(
-                    decide_reply_wait(provider, wait, engine.clock(), question, engine.current_mood()), timeout=25)
+                    decide_reply_wait(provider, wait, engine.clock(), question, engine.current_mood(), recent), timeout=25)
             except Exception as error:
                 await asyncio.to_thread(store.defer_reply_nudge, key)
                 logger.warning("Reply nudge generation unavailable (%s)", type(error).__name__)
@@ -119,7 +146,7 @@ class ReplyNudgeEngine:
                 body, tone = decision["text"], decision["tone"]
                 since = engine.clock()
                 before = await engine.question_receipt(body, since)
-            if question and await asyncio.to_thread(self.previous_question, key, sent_at) != question:
+            if question and await asyncio.to_thread(self.review_input, key, sent_at) != (question, recent):
                 store.dismiss_reply_wait(key)
                 return
             if not self.allowed():

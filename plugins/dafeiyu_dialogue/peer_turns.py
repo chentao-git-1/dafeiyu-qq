@@ -111,6 +111,19 @@ def for_turn(db,ctx,peers,items):
     scheduled,onsite=visit_context(db,ctx,items,places)
     ctx["onsite_agreements"]={p:item["second"]["id"] for p,item in onsite.items()}
     selected=list(dict.fromkeys([*peers,*sorted(onsite),*sorted(scheduled),*sorted(waits,key=lambda p:by_peer[p][-1]["at"],reverse=True)]))
+    reunion = None
+    scene = ctx.get("visit_scene") or {}
+    today = datetime.fromtimestamp(now, SHANGHAI).date()
+    if len(selected) < 3 and scene and -5 <= now-scene["at"] <= 90 and "的路上" not in scene["place"]:
+        nearby = {label.rpartition("#")[2] for label in scene["nearby"]}
+        if nearby:
+            rows = db.execute("SELECT peer,MAX(at) AS latest FROM peer_recent WHERE scope=? AND at BETWEEN ? AND ? "
+                              "GROUP BY peer ORDER BY latest DESC,peer",
+                              (ctx["scope"], max(ctx["cutoff"], now-2*86400), now))
+            reunion = next((r["peer"] for r in rows if r["peer"] in nearby and r["peer"] not in selected
+                            and datetime.fromtimestamp(r["latest"], SHANGHAI).date() < today), None)
+            if reunion:
+                selected.append(reunion)
     out={}
     for peer in selected[:3]:
         recent=db.execute("SELECT * FROM peer_recent WHERE scope=? AND peer=? AND at BETWEEN ? AND ? "
@@ -119,7 +132,10 @@ def for_turn(db,ctx,peers,items):
         if not recent:continue
         name=next((r["name"] for r in reversed(recent) if r["name"] and not r["name"].startswith("#")),"")
         entry={"鱼友":name+"#"+peer}
-        if peer in peers or peer in scheduled or peer in onsite:entry["最近原话"]=[attributed(r) for r in recent]
+        if peer in peers or peer in scheduled or peer in onsite or peer == reunion:
+            entry["最近原话"]=[attributed(r) for r in recent]
+        if peer == reunion:
+            entry["这次在场，上次交谈日期"] = datetime.fromtimestamp(recent[-1]["at"], SHANGHAI).date().isoformat()
         if peer in waits:entry["等待的来由"]=waits[peer]
         # An older appointment never replaces a newer destination named in the conversation.
         agreed=[x for x in items if x["peer"]==peer and x["status"]=="已约好" and x["place"]

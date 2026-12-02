@@ -3,7 +3,6 @@ import hashlib
 import re
 from pathlib import Path
 
-from dafeiyu.life.topic_context import world_profile
 from dafeiyu.media.drawing import framing
 from dafeiyu.media.drawing.drawing import DrawingError
 
@@ -28,6 +27,9 @@ WINDOW_ACTION = re.compile(r"(?<!随)手(?!机)|手腕|手臂|肘|(?:扶|搭|撑
 SPECIAL_SEAT = re.compile(r"抱膝|盘腿|跷腿|翘腿|蜷腿|抬腿|抬脚")
 CLOSE_CROP = re.compile(r"特写|近景|近照|半身|只拍.{0,5}脸|衣着(?:细节)?留在[^。\n]{0,12}外")
 PHONE_IN_FRAME = re.compile(r"镜子|镜面|对镜|自拍的(?:样子|过程|人)|正在自拍|举着手机的样子")
+OWN_BACK = re.compile(r"(?:陈?听澜|我自己)(?:本人)?(?:的|全身)?(?:背影|背对(?:着)?(?:镜头|相机)|背向(?:镜头|相机))")
+OWN_REFLECTION = re.compile(r"(?:镜中|镜面上|镜子里)(?:清楚地?)?(?:映出|能看到|能看见|照出)"
+                            r"(?:陈?听澜|我自己)(?:本人)?的?(?:正脸|侧脸|脸|五官)")
 OFF_CAMERA = re.compile(r"不露脸|不露出脸|只(?:拍|有|见)背影|纯风景|空镜头|听澜(?:本人)?不(?:出|入)镜|"
                         r"画面(?:中|里)?(?:无人|没有人物)|(?:不拍|不要|不需要)(?:自拍|人像|人物)")
 ON_CAMERA = re.compile(r"^(?:一张|随手|日常|对镜)?(?:自拍|自画像)|"
@@ -137,15 +139,24 @@ def candid_scene(description: str, request: str, selfie: bool) -> str:
     return prior + marker + SHOT_CLAUSE.sub(keep_scene, current).rstrip("，, ")
 
 
-def face_in_frame(description: str, shows_face: bool | None, portrait: bool, request: str) -> bool:
-    if type(shows_face) is bool:
-        return shows_face
+def current_frame(description: str) -> str:
     brief = description.partition("以这些听澜自己的作品为灵感：")[0]
     for marker in ("\n爸爸指定的画面要求：", "\n本轮完整画面描述："):
         _, found, current = brief.rpartition(marker)
         if found and current.strip():
             brief = current
-    return not OFF_CAMERA.search(brief) and (portrait or specifically_requested(request, FACE_REQUEST) or bool(ON_CAMERA.search(brief)))
+    return brief
+
+
+def face_in_frame(description: str, shows_face: bool | None, portrait: bool, request: str) -> bool:
+    if type(shows_face) is bool:
+        return shows_face
+    brief = current_frame(description)
+    if OFF_CAMERA.search(brief):
+        return False
+    if specifically_requested(brief, OWN_BACK):
+        return specifically_requested(brief, OWN_REFLECTION)
+    return portrait or specifically_requested(request, FACE_REQUEST) or bool(ON_CAMERA.search(brief))
 
 
 def photo_input(description: str, presentation: str, face_sheet: Path, *,
@@ -179,8 +190,7 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
         return description, None
     style = ""
     if presentation == "story_photo":
-        city = world_profile()["city"]["name"]
-        style = (f"画一幅清透细腻的二维动画插画，用柔和的明暗和现场光线画出{city}生活里的这一刻。"
+        style = ("画一幅清透细腻的二维动画插画，按本次提供的地点、时间与动作取景，用现场光线表现这一刻。"
                  "每个镜头从已描述的动作或景物里选一个视觉重点。沿用指定的角度和裁切；"
                  "画面里有接触动作时，画清相接处的遮挡、受力或贴合。"
                  "挑一处看得见的材质，用它在现场光线下的明暗表现质感，周围景物保持简洁。")
@@ -195,7 +205,9 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
             if reference is None and use_character_reference and framing.STORY_REFERENCE and framing.STORY_REFERENCE.is_file():
                 reference = framing.STORY_REFERENCE
             if reference:
-                identity = ("借参考图辨认陈听澜，沿用她的脸型、眉眼、鼻唇和头发。合影中只有听澜使用这组五官。"
+                identity = ("借参考图辨认陈听澜，沿用她的脸型、眉眼、鼻唇和头发。"
+                            "如果参考图有正、侧、背三视图，那是同一个人。全身入镜时按设定保留双腿和腰后的鲸尾。"
+                            "合影中只有听澜使用这组五官。"
                             "只在听澜露脸的画面使用这些特征。其他人物保留各自的外貌，空镜与背影按场景要求。"
                             "让本次画面决定姿势、视线、表情、服装、光照、背景与构图。")
                 return style + identity + "\n本次画面要求：" + description, reference
@@ -205,5 +217,8 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
             return (style + CHARACTER + "由此刻的注意对象和相机位置决定头部转向、视线和面部透视。"
                     "\n本次画面要求：" + description), None
         return description, None
+    if specifically_requested(current_frame(description), OWN_BACK):
+        return (style + "听澜背向镜头，保留蓝紫色长卷发。只画取景内能看到的部分；拍到腰腿时，"
+                "她有普通双腿，腰后伸出一条蓝白鲸尾。衣着按此刻场景。\n本次画面要求：" + description), None
     return (style + "把镜头对准描述中的景物、物件或其他人物。拍摄者在镜头后，"
             "描述点明的手或背影可以自然入画。\n本次画面要求：" + description), None

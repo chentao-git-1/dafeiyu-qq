@@ -10,7 +10,7 @@ import time
 from astrbot.core.agent.mcp_client import MCPTool
 
 from . import heartbeat_pace
-from .core import BEIJING, COMPLETION_KINDS, MAX_SEEN, has_wake_quota, in_quiet_hours
+from .core import BEIJING, COMPLETION_KINDS, MAX_SEEN, day_at, has_wake_quota, in_quiet_hours
 from .heartbeat_pace import INTERVAL
 from .heartbeat_world import EXCERPT_LIMIT, overview_minute, overview_text, read_overview, sleeping, unread, unread_rows
 from .plans import missed_plans, select_plans
@@ -20,6 +20,26 @@ def active(cfg, state):
     binding = state.get("binding")
     return bool(cfg.get("heartbeat_enabled") and cfg["mode"] == "agent" and binding
                 and not binding.get("group_id") and state["cursor"] and not state["paused"])
+
+
+def daily_counts(record, now):
+    counts = record.get("counts")
+    if isinstance(counts,dict) and counts.get("day") == day_at(now):
+        return counts
+    return {"day":day_at(now), "observations":0, "admissions":0, "shares":0}
+
+
+def count_event(record, now, kind, wake_id=None):
+    counts = daily_counts(record, now)
+    if wake_id is not None:
+        key = kind + "_recent"
+        recent = counts.get(key, [])
+        if wake_id in recent:
+            return False
+        counts[key] = [*recent[-31:], wake_id]
+    counts[kind] += 1
+    record["counts"] = counts
+    return True
 
 
 def dated_speech(speech, observed):
@@ -180,6 +200,8 @@ async def tick(plugin, cfg, now):
     # actually reached. The same snapshot can satisfy a coincident timer.
     slot = int(observed // INTERVAL)
     store.roll_day(observed)
+    if result is not None:
+        count_event(record, observed, "observations")
     # An overview can mark native speech as seen. Save the first read, even when
     # sleep, quiet hours or the budget postpones the turn that can receive it.
     inbox = list(record["inbox"])

@@ -184,6 +184,28 @@ class HeartbeatScheduler(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.state["pending"],self.state["heartbeat"]["inbox"]),([],[]))
         self.context.send_message.assert_not_awaited()
 
+    async def test_daily_status_distinguishes_observation_admission_and_actual_share(self):
+        self.active="睡觉（11:00 结束）"
+        await self.fish.check()
+        self.assertIn("心跳观察 1 次，进入模型 0 轮，确认发到 QQ 的分享 0 轮", self.fish._status())
+        self.now+=300
+        self.active=""
+        await self.fish.check()
+        event = await self.finish()
+        event.unified_msg_origin = self.binding["umo"]
+        event.set_extra("dafeiyu_world_share_final",True)
+        await self.fish.remember_spoken_intention(event)
+        event.set_extra("dafeiyu_confirmed_delivery",[{"kind":"notice","text":"等一下"}])
+        await self.fish.remember_spoken_intention(event)
+        self.assertIn("心跳观察 2 次，进入模型 1 轮，确认发到 QQ 的分享 0 轮", self.fish._status())
+        event.set_extra("dafeiyu_confirmed_delivery",[{"kind":"reply","media_types":["image"]}])
+        await self.fish.remember_spoken_intention(event)
+        await self.fish.remember_spoken_intention(event)
+        self.fish.store = StateStore(self.fish.path,self.now)
+        self.assertIn("心跳观察 2 次，进入模型 1 轮，确认发到 QQ 的分享 1 轮", self.fish._status())
+        self.now+=86400
+        self.assertIn("心跳观察 0 次，进入模型 0 轮，确认发到 QQ 的分享 0 轮", self.fish._status())
+
     async def test_urgent_wake_does_not_move_the_periodic_slot(self):
         await self.fish.check()
         self.assertEqual(self.state["idle_count"],1)

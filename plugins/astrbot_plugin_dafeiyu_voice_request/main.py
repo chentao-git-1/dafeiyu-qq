@@ -133,7 +133,8 @@ class DafeiyuVoiceRequest(Star):
             intent='text' if brief and not event.get_extra('jingjing_any_tool',False) else ('voice' if random.random()<probability else 'text')
         if any(isinstance(part, Record) for part in result.chain):
             result.result_content_type=ResultContentType.GENERAL_RESULT;return
-        text = ' '.join(part.text.strip() for part in result.chain if isinstance(part, Plain) and part.text.strip())
+        parts = [part.text.strip() for part in result.chain if isinstance(part, Plain) and part.text.strip()]
+        text = ' '.join(parts)
         if not text:
             return
         if intent=='text':
@@ -141,6 +142,18 @@ class DafeiyuVoiceRequest(Star):
             # segmentation and its after-send hooks still run. Suppress only TTS.
             self.select_text(event,result)
             return
+        # Restore the reviewed pauses only when every spoken fragment still matches in order.
+        reviewed = event.get_extra('dafeiyu_generation_final_text')
+        if isinstance(reviewed, str) and reviewed:
+            rest = reviewed
+            for fragment in parts:
+                rest = rest.lstrip()
+                if not rest.startswith(fragment):
+                    break
+                rest = rest[len(fragment):]
+            else:
+                if not rest.strip():
+                    text = reviewed
         original_chain=list(result.chain)
         original_content_type=result.result_content_type
         result.result_content_type=ResultContentType.GENERAL_RESULT
@@ -175,7 +188,6 @@ class DafeiyuVoiceRequest(Star):
                 else:
                     chain.append(part)
             result.chain = chain
-            event.set_extra('_dafeiyu_explicit_voice_sent', True)
             event.set_extra('_dafeiyu_voice_coalesced',True)
             logger.info('Single voice reply synthesized')
         except Exception as error:

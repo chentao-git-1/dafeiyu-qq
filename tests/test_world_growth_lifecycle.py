@@ -73,6 +73,17 @@ class WorldGrowth(unittest.IsolatedAsyncioTestCase):
         self.store.reconcile(GLOBAL, result)
         self.assertIsNone(self.store.claim(GLOBAL))
 
+    def test_bookstore_habit_needs_distinct_days_and_preserves_what_was_witnessed(self):
+        rows = [action(n,self.now-3*86400+n,activity='visit_bookstore') for n in range(3)]
+        snapshot = dict(self.snapshot, actions=rows)
+        self.store.reconcile(GLOBAL, world_experiences(snapshot,self.now))
+        self.assertIsNone(self.store.claim(GLOBAL))
+        rows.extend(action(10+n,self.now-(2-n)*86400,activity='visit_bookstore') for n in range(2))
+        self.store.reconcile(GLOBAL, world_experiences(snapshot,self.now))
+        evidence = self.store.claim(GLOBAL)['packet']['experiences']
+        self.assertEqual(len(evidence),3)
+        self.assertEqual({r['details']['activity_context'] for r in evidence},{'在鱼世界抵达书店'})
+
     async def test_removed_action_and_rebinding_revoke_the_old_tendency(self):
         await self.app.sync_growth()
         self.commit('在阅读中留意新的细节')

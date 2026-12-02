@@ -53,7 +53,7 @@ class NativeTextDelivery(unittest.IsolatedAsyncioTestCase):
         self.metric_patch=patch('astrbot.core.platform.astr_message_event.Metric.upload',new=AsyncMock())
         self.metric_patch.start();self.addCleanup(self.metric_patch.stop)
 
-    async def deliver(self,mode='text',failure=False,group=False,body='我刚写了两句小诗。\n\n想留一点没说满的余味。'):
+    async def deliver(self,mode='text',failure=False,group=False,body='我刚写了两句小诗。\n\n想留一点没说满的余味。',reviewed=None):
         self.v._intent=lambda event:mode
         self.tts.get_audio.side_effect=RuntimeError('synthetic synthesis failure') if failure else None
         message=f.event('你最近在做什么').message_obj
@@ -64,7 +64,9 @@ class NativeTextDelivery(unittest.IsolatedAsyncioTestCase):
         bot=NS(send_private_msg=AsyncMock(),send_group_msg=AsyncMock())
         event=AiocqhttpMessageEvent('你最近在做什么',message,PlatformMetadata('aiocqhttp','test','dafeiyu-qq'),
             message.group_id if group else f.OWNER,bot)
-        event.set_result(event.chain_result([Plain(body)]).set_result_content_type(ResultContentType.LLM_RESULT))
+        if reviewed is not None:event.set_extra('dafeiyu_generation_final_text',reviewed)
+        chunks=body if isinstance(body,list) else [body]
+        event.set_result(event.chain_result([Plain(part) for part in chunks]).set_result_content_type(ResultContentType.LLM_RESULT))
         reliability=ReplyReliability(AiocqhttpMessageEvent.send)
         async def send(chain):return await reliability.send(event,chain)
         event.send=send
@@ -99,6 +101,14 @@ class NativeTextDelivery(unittest.IsolatedAsyncioTestCase):
         parts=bot.send_private_msg.await_args.kwargs['message']
         self.assertEqual(sum(p['type']=='record' for p in parts),1)
         self.assertEqual(self.before_native_type,ResultContentType.GENERAL_RESULT)
+        self.assertEqual(event.get_extra('dafeiyu_confirmed_delivery')[0]['media_types'],['audio'])
+
+    async def test_split_voice_keeps_reviewed_pause_only_for_the_same_words(self):
+        final='还有点委屈。\n\n你回来啦。'
+        await self.deliver(mode='voice',body=['还有点委屈。','你回来啦。'],reviewed=final)
+        self.tts.get_audio.assert_awaited_with(final)
+        await self.deliver(mode='voice',body=['我好多了。','你回来啦。'],reviewed=final)
+        self.tts.get_audio.assert_awaited_with('我好多了。 你回来啦。')
 
     async def test_short_code_block_preserves_format_as_one_message(self):
         body='```python\nprint("第一句。")\nprint("第二句。")\n```'

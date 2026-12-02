@@ -307,7 +307,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                 from .group_context import history
                 req.prompt=json.dumps({'speaker_qq':turn.actor,'text':source['text']},ensure_ascii=False)
                 if not event.get_extra('dafeiyu_group_context_prepared',False):
-                    req.contexts=history(snapshot.items)
+                    req.contexts=history(snapshot.items, origin=turn.origin)
                     event.set_extra('dafeiyu_group_context_prepared',True)
             ranked = None
             on_demand=bool(event.get_extra('dafeiyu_generation_contract',False))

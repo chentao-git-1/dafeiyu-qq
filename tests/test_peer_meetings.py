@@ -139,6 +139,19 @@ class PeerMeetings(PeerRig,IsolatedAsyncioTestCase):
         self.assertIn("等待的来由",q.system_prompt)
         self.assertEqual(self.sent,[])
 
+    async def test_reunion_recalls_last_days_words_only_for_fish_present_by_id(self):
+        await self.save([self.row("20:30","昨天看的那页画着只狐狸。",day="2026-11-29"),
+                         self.row("21:30","我喜欢那只狐狸的耳朵。",own=True,day="2026-11-29"),
+                         self.row("20:45","同名鱼说的其他事。",peer="4888",day="2026-11-29")])
+        _, req = await self.request(peer=None,nearby=["栖墨#9101"])
+        self.assertIn("2026-11-29",req.system_prompt)
+        self.assertIn("我喜欢那只狐狸的耳朵。",req.system_prompt)
+        self.assertNotIn("同名鱼说的其他事",req.system_prompt)
+        self.assertNotIn("双方约的地点",req.system_prompt)
+        _, absent = await self.request(peer=None,nearby=["路人#9111"])
+        self.assertNotIn("狐狸",absent.system_prompt)
+        self.assertEqual(self.sent,[])
+
     async def test_ten_minute_claim_is_not_sent_while_eating_without_route(self):
         await self.save(self.waiting_lines())
         self.reader.side_effect=None;self.reader.return_value=self.watch_view(activity="吃关东煮",end="19:54")

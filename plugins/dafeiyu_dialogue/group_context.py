@@ -2,11 +2,19 @@
 import json
 
 
-def history(items,limit=12,budget=8000):
-    exchanges=sorted((r for r in items if r.kind=='exchange' and r.visibility=='group'),key=lambda r:r.recorded_at)[-limit:]
+def history(items, *, origin, limit=12, budget=8000):
+    exchanges=sorted((r for r in items if r.kind=='exchange' and r.visibility=='group' and r.origin==origin),
+                     key=lambda r:r.recorded_at)
     pairs=[];used=0
     for row in reversed(exchanges):
-        body=json.loads(row.text)
+        if len(pairs) >= limit:
+            break
+        try:
+            body=json.loads(row.text)
+        except (TypeError,ValueError):
+            continue
+        if not isinstance(body,dict) or not all(isinstance(body.get(k),str) for k in ('human','reply')):
+            continue
         pair=[{'role':'user','content':json.dumps({'speaker_qq':row.owner,'text':body['human']},ensure_ascii=False)},
             {'role':'assistant','content':body['reply']}]
         size=sum(len(p['content']) for p in pair)
