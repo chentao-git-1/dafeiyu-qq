@@ -16,6 +16,7 @@ PASSENGER_SEAT = ("普通椅面托住髋和大腿，静坐时小腿从座椅前�
                   "若人物正在做别的动作或指定了姿势，按那一刻实际的支点来画。")
 FACE_REQUEST = re.compile(r"(?:脸部|面部|五官|脸型|人脸|长相)(?:的)?参考(?:图|照)?|"
                           r"(?:按|用|照着|沿用|对照)[^，。！？\n]{0,12}(?:参考图|参考照)(?:里|中|上)?的?(?:脸|五官|长相)")
+OMIT_REFERENCE = re.compile(r"(?:不用|不要用?|别用|无需|不必用)(?:我给的|这张|那张|任何)?参考(?:图|照)")
 SELFIE_REQUEST = re.compile(r"自拍|对镜(?:拍|照)|\bselfie\b", re.I)
 SELFIE_ACTION = re.compile(r"(?:(?:陈)?听澜|她)?(?:[侧側]身|伸手|单手|另?一只手|另?一手)*"
                            r"(?:[举舉抬拿握](?:着|著|起|高)?(?:自己的)?手[机機])(?:朝向自己|对着自己)?自拍(?:照)?")
@@ -30,6 +31,7 @@ PHONE_IN_FRAME = re.compile(r"镜子|镜面|对镜|自拍的(?:样子|过程|人
 OWN_BACK = re.compile(r"(?:陈?听澜|我自己)(?:本人)?(?:的|全身)?(?:背影|背对(?:着)?(?:镜头|相机)|背向(?:镜头|相机))")
 OWN_REFLECTION = re.compile(r"(?:镜中|镜面上|镜子里)(?:清楚地?)?(?:映出|能看到|能看见|照出)"
                             r"(?:陈?听澜|我自己)(?:本人)?的?(?:正脸|侧脸|脸|五官)")
+SCENE_ONLY = re.compile(r"只拍(?:风景|空镜|背影)")
 OFF_CAMERA = re.compile(r"不露脸|不露出脸|只(?:拍|有|见)背影|纯风景|空镜头|听澜(?:本人)?不(?:出|入)镜|"
                         r"画面(?:中|里)?(?:无人|没有人物)|(?:不拍|不要|不需要)(?:自拍|人像|人物)")
 ON_CAMERA = re.compile(r"^(?:一张|随手|日常|对镜)?(?:自拍|自画像)|"
@@ -148,7 +150,15 @@ def current_frame(description: str) -> str:
     return brief
 
 
-def face_in_frame(description: str, shows_face: bool | None, portrait: bool, request: str) -> bool:
+def face_in_frame(description: str, shows_face: bool | None, portrait: bool, request: str, *, private_photo=False) -> bool:
+    if private_photo and shows_face is not False:
+        brief = current_frame(description)
+        if specifically_requested(request, SCENE_ONLY) or re.search(r"(?:别拍|不要拍)(?:你|听澜)的脸", request):
+            return False
+        if specifically_requested(brief, OWN_BACK):
+            return specifically_requested(brief, OWN_REFLECTION)
+        if re.search(r"听澜(?:本人)?(?:不[出入]镜|在镜头外)|只拍(?:听澜的)?背影|画面(?:里|中)?无人|纯风景|空镜头", brief):
+            return False
     if type(shows_face) is bool:
         return shows_face
     brief = current_frame(description)
@@ -166,9 +176,15 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
     """Attach an identity image only to a picture that includes Tinglan's face."""
     framing.image_facts(presentation)
     source = chat_request if chat_request is not None else reference_request
-    match_face = specifically_requested(source, FACE_REQUEST)
     shows_face = face_in_frame(description, shows_face, portrait, source)
-    prefer_reference = use_character_reference and (match_face or not FACE_REQUEST.search(source))
+    reference_choice = None
+    for clause, _ in SHOT_CLAUSE.findall(source):
+        if FACE_REQUEST.search(clause):
+            reference_choice = specifically_requested(clause, FACE_REQUEST)
+        elif OMIT_REFERENCE.search(clause):
+            reference_choice = False
+    match_face = reference_choice is True
+    prefer_reference = use_character_reference and reference_choice is not False
 
     if presentation == "story_photo" and shows_face and chat_request is not None:
         pose = requested_direction(chat_request, requested_pose)
@@ -200,7 +216,7 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
             if SEATED_WINDOW.search(current) and not SPECIAL_SEAT.search(current + source):
                 style += PASSENGER_SEAT
     if shows_face:
-        if match_face or prefer_reference or (presentation == "artwork" and not use_character_reference):
+        if match_face or prefer_reference or (presentation == "artwork" and not use_character_reference and reference_choice is None):
             reference = face_sheet if face_sheet.is_file() else None
             if reference is None and use_character_reference and framing.STORY_REFERENCE and framing.STORY_REFERENCE.is_file():
                 reference = framing.STORY_REFERENCE

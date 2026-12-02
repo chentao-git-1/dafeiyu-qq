@@ -74,6 +74,7 @@ def fresh_state(now: float) -> dict:
         "self_mood": None,
         "mood_journal": None,
         "growth_actions": None,
+        "sleep_wake": None,
         "world_shares": [],
         "world_active_day": "",
         "talk_at": {},
@@ -215,6 +216,15 @@ class StateStore:
             self.data.update(day=today, wake_count=0, idle_count=0)
         self.data["talk_at"] = {k: v for k, v in self.data["talk_at"].items() if now - v < 86400}
 
+    def last_sleep_wake(self) -> int | None:
+        from .growth_actions import scope_for
+        record = self.data.get("sleep_wake")
+        scope = scope_for(self.data)
+        if scope and isinstance(record, dict) and record.get("scope") == scope and type(record.get("t")) is int:
+            if 10**12 <= record["t"] < 10**13:
+                return record["t"]
+        return None
+
     def ingest(self, payload: Any, enabled: set[str], now: float) -> int:
         """Commit next cursor AND received events together, before any delivery."""
         if (
@@ -244,10 +254,21 @@ class StateStore:
             additions.append({"id": identity, "item": item, "received": now})
         if len(self.data["pending"]) + len(additions) > MAX_PENDING:
             raise ValueError("待投递队列已满，保留旧游标")
-        from .growth_actions import collect
+        from .growth_actions import collect, scope_for
         ledger = collect(self.data, () if baseline else items, now)
-        previous = {key: self.data[key] for key in ("pending", "cursor", "growth_actions")}
+        previous = {key: self.data.get(key) for key in ("pending", "cursor", "growth_actions", "sleep_wake")}
         self.data.update(pending=[*previous["pending"], *additions], cursor=payload["cursor"], growth_actions=ledger)
+        scope = scope_for(self.data)
+        if not baseline and scope and isinstance(ledger, dict) and ledger.get("scope") == scope and type(ledger.get("since")) is int:
+            # Only the system's own completion carries a wake time. Notice delivery can be minutes later.
+            last = self.last_sleep_wake() or 0
+            for item in items:
+                stamp = item.get("t")
+                if (item["kind"] == "done" and item.get("from") is None
+                        and (item["text"] == "睡觉：睡了一觉" or item["text"].startswith(("睡觉：睡了一觉，", "睡觉：睡了一觉。")))
+                        and type(stamp) is int and max(last + 1, 10**12, ledger["since"]) <= stamp <= (now + 5) * 1000):
+                    self.data["sleep_wake"] = {"scope": scope, "t": stamp}
+                    last = stamp
         try:
             self.save()
         except Exception:

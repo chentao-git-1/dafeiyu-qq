@@ -10,7 +10,7 @@ from astrbot.api import logger
 from astrbot.core.agent.run_context import ContextWrapper
 
 from . import live_progress as progress, peer_history as peers
-from . import action_continuity, transit_scene
+from . import action_continuity, personal_actions, transit_scene
 from .route_receipts import ROUTE, current_route, fish_tool
 from .world_activity import FLOW, add_packet, raw_text
 from .world_observation import SHANGHAI, binding_scope
@@ -29,7 +29,8 @@ def bound(plugin, event, check):
 
 
 def private_inspection(event):
-    return bool((event.get_extra(KEY) or {}).get("social"))
+    check = event.get_extra(KEY) or {}
+    return bool(check.get("social") or check.get("personal"))
 
 
 def prior_reply(contexts):
@@ -175,10 +176,10 @@ async def verify_social(plugin, event, check, social, *, direct=True):
             event.set_extra("dafeiyu_dialogue_tool_evidence", rows)
 
 
-async def view_for(plugin, event, check):
+async def view_for(plugin, event, check, *, check_sleep=False):
     now = time.time()
     if check["view_read"]:
-        if progress.fresh(check["view"], now):
+        if progress.fresh(check["view"], now, check_sleep=check_sleep):
             return check["view"]
         if not check["view"] or check["view_reads"] >= 2:
             return None
@@ -186,7 +187,7 @@ async def view_for(plugin, event, check):
         return None
     for carrier in (() if check.get("dirty") else (event.get_extra(FLOW) or {}, event.get_extra(ROUTE) or {})):
         view = carrier.get("view")
-        if carrier.get("scope") == check["scope"] and view and "activities" in view and progress.fresh(view, now):
+        if carrier.get("scope") == check["scope"] and view and "activities" in view and progress.fresh(view, now, check_sleep=check_sleep):
             view = transit_scene.with_departure(plugin, event, view, now)
             check.update(view=view, view_read=True)
             return view
@@ -195,7 +196,7 @@ async def view_for(plugin, event, check):
     plugin.review_stats["live_state_reads"] += 1
     view = await current_route(plugin.context, event, check["scope"], details=True)
     check["view"] = (transit_scene.with_departure(plugin, event, view, time.time())
-                     if bound(plugin,event,check) and progress.fresh(view, time.time()) else None)
+                     if bound(plugin,event,check) and progress.fresh(view, time.time(), check_sleep=check_sleep) else None)
     return check["view"]
 
 
@@ -223,7 +224,13 @@ async def prepare(plugin, event, req, source):
                      view=None, view_read=False, view_reads=0, social=None, packet={}, past={}, incidental={},
                      last_reply=prior_reply(getattr(req,"contexts",None)), native_peers={})
         event.set_extra(KEY, check)
-        check["social"] = start_social(plugin, event, check, source)
+        personal = personal_actions.classify(human, getattr(req, "contexts", None), event)
+        if personal:
+            view = await view_for(plugin, event, check, check_sleep=personal["kind"] == "sleep")
+            check["personal"] = personal
+            check["packet"]["本轮生活动作"] = await personal_actions.prepare(plugin, event, check, personal, view, read)
+        else:
+            check["social"] = start_social(plugin, event, check, source)
         plugin._last_peer_question = None
         if check["social"]:
             await verify_social(plugin, event, check, check["social"])
@@ -235,13 +242,15 @@ async def prepare(plugin, event, req, source):
             check["packet"]["鱼友往来"] = dict(查询成功=s["read"], 对象=s["name"], 所问日期=str(s["target"]),
                                                已核实的原话=[peers.quote(r,s["name"]) for r in s["selected"]],
                                                其他日期的线索=[peers.quote(r,s["name"]) for r in s.get("earlier",[])[-1:]])
-        elif (focus := progress.status_question(human)):
+        elif not personal and (focus := progress.status_question(human)):
             check["focus"] = focus
             view = await view_for(plugin,event,check)
             check["packet"]["本轮现状"] = compact(view, focus) if view else None
     if bound(plugin,event,check) and check["packet"]:
-        if event.get_extra("dafeiyu_provider_json_mode", True):
+        if event.get_extra("dafeiyu_provider_json_mode", True) or check.get("personal"):
             add_packet(req, PACKET, check["packet"])
+        if check.get("personal"):
+            personal_actions.restrict_request(req, check["personal"])
         if check["social"] and fish_tool(req.func_tool, "world_say"):
             # Asking to inspect a conversation is not a request to message the fish.
             req.func_tool = copy.copy(req.func_tool)
@@ -264,6 +273,8 @@ def observe(plugin, event, tool, args, result):
     check = event.get_extra(KEY)
     if not check or getattr(tool, "mcp_server_name", None) != "fish-world" or not bound(plugin,event,check):
         return
+    if check.get("personal") and not failed(result):
+        personal_actions.observe(check["personal"], tool.name, args or {}, raw_text(result))
     if tool.name in ("world_go", "world_do", "world_update"):
         # A world mutation invalidates any pre-action snapshot.
         check.update(view=None, view_read=False, dirty=True)
@@ -321,6 +332,8 @@ async def _verified_wording(plugin, event, text):
         return text
     if not bound(plugin,event,check):
         return "这次的鱼世界记录我暂时核实不了。"
+    if check.get("personal"):
+        text = personal_actions.wording(check["personal"], text)
     social = check["social"]
     contacts = plugin.context.get_registered_star("astrbot_plugin_fishworld").star_cls.store.data.get("talk_at") or {}
     names = tuple(n.partition("#")[0] for n in contacts if n.partition("#")[0])

@@ -104,6 +104,46 @@ class PhotoTool(unittest.IsolatedAsyncioTestCase):
         draw.context=NS(get_config=lambda *args:{'platform_settings':{}})
         return draw
 
+    async def test_private_bedside_photo_with_visible_face_uses_uploaded_sheet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            draw = self.drawing(root)
+            sheet = root / 'references' / FACE_SHEET
+            sheet.parent.mkdir()
+            PillowImage.new('RGB', (12, 12), 'blue').save(sheet)
+            scene = '听澜侧躺在枕头上，穿格子睡衣，脸颊被枕头压红了。'
+            with patch.object(adapter, 'generate', AsyncMock(return_value=(b'fixture', '.png', (18, 18)))) as generate:
+                await draw.draw_tool(f.event('拍个照看看'), scene, 'story_photo', shows_face=True)
+                self.assertEqual(generate.await_args.kwargs['reference'], sheet)
+                self.assertIn('格子睡衣', generate.await_args.args[1])
+                await draw.draw_tool(f.event('只拍床头灯'), '床头一盏灯', 'story_photo', shows_face=False)
+                self.assertIsNone(generate.await_args.kwargs['reference'])
+
+    async def test_private_reference_respects_opt_out_camera_subject_and_group_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            draw = self.drawing(root)
+            sheet = root / 'references' / FACE_SHEET
+            sheet.parent.mkdir()
+            PillowImage.new('RGB', (12, 12), 'blue').save(sheet)
+            shots = [
+                ('拍个照，这次别用参考图', '听澜的侧脸', True, '', None),
+                ('拍个照', '思思的自拍', None, '', None),
+                ('拍个照', '听澜的背影，思思面对镜头', None, '', None),
+                ('拍个照', '听澜的背影，思思面对镜头', True, '', None),
+                ('只拍风景', '空镜头，湖面倒映山色', True, '', None),
+                ('拍个照', '听澜的背影，镜中映出听澜的侧脸', None, '', sheet),
+                ('拍个照', '听澜和思思的合影', True, '', sheet),
+                ('拍个照', '听澜的侧脸', True, 'example-group', None),
+            ]
+            with patch.object(adapter, 'generate', AsyncMock(return_value=(b'fixture', '.png', (18, 18)))) as generate:
+                for request, scene, visible, group, expected in shots:
+                    with self.subTest(request=request, scene=scene, group=group):
+                        event = f.event(request)
+                        with patch.object(event, 'get_group_id', return_value=group):
+                            await draw.draw_tool(event, scene, 'story_photo', shows_face=visible)
+                        self.assertEqual(generate.await_args.kwargs['reference'], expected)
+
     async def test_life_snapshot_follows_action_unless_the_user_directs_the_shot(self):
         scene = '听澜坐在书桌前看书，手压着书页，抬头看镜头笑。'
         with tempfile.TemporaryDirectory() as tmp:
@@ -117,7 +157,7 @@ class PhotoTool(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('抓住她正在做这件事的瞬间', generate.await_args.args[1])
                     self.assertNotIn('抬头看镜头笑', generate.await_args.args[1])
                     self.assertNotIn('依照对方指定的拍法', generate.await_args.args[1])
-                    self.assertIsNone(generate.await_args.kwargs['reference'])
+                    self.assertEqual(generate.await_args.kwargs['reference'], sheet)
                 await draw.draw_tool(f.event('这次请歪头看镜头笑'), scene, 'story_photo',
                                      shows_face=True, requested_pose='歪头看镜头笑')
                 self.assertTrue(generate.await_args.args[1].endswith('依照对方指定的拍法：这次请歪头看镜头笑'))
@@ -147,7 +187,7 @@ class PhotoTool(unittest.IsolatedAsyncioTestCase):
                 for request in ('哦哦，让我看看你那边', '给我看看你，不用我给的脸部参考图'):
                     await draw.draw_tool(f.event(request), scene, 'story_photo', shows_face=True)
                     prompt = generate.await_args.args[1]
-                    self.assertIsNone(generate.await_args.kwargs['reference'])
+                    self.assertEqual(generate.await_args.kwargs['reference'], None if '不用' in request else refs / FACE_SHEET)
                     for part in ('37路', '砖红色', '阔腿裤', '放在大腿上', '行道树', '表情放松', '脚底着地', '手掌和手指完整入画'):
                         self.assertIn(part, prompt)
                     for part in ('举着手机自拍', '看镜头', '参考侧颜', '真实感自拍', '扶着车窗边'):
@@ -156,7 +196,7 @@ class PhotoTool(unittest.IsolatedAsyncioTestCase):
                 self.assertNotEqual(*selected)
                 for pose in ('向左回头', '朝右看', '正面看镜头'):
                     await draw.draw_tool(f.event(pose), scene, 'story_photo', shows_face=True, requested_pose=pose)
-                    self.assertIsNone(generate.await_args.kwargs['reference'])
+                    self.assertEqual(generate.await_args.kwargs['reference'], refs / FACE_SHEET)
                     self.assertTrue(generate.await_args.args[1].endswith(pose))
                     self.assertFalse(any(view in generate.await_args.args[1] for view in VIEWS))
                 await draw.draw_tool(f.event('给我一张自拍'), scene, 'story_photo', shows_face=True)

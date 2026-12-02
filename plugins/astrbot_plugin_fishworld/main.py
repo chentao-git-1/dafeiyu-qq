@@ -1103,7 +1103,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                 else:
                     self.store.data.pop("heartbeat", None)
                     self.store.data.pop("recent_instant", None)
-                    self.store.data.update(binding=None, world_plans=[], world_intention=None, world_active_day="", outfit_photo=None, world_shares=[], self_mood=None,mood_journal=None,growth_actions=None)
+                    self.store.data.update(binding=None, world_plans=[], world_intention=None, world_active_day="", outfit_photo=None, world_shares=[], self_mood=None,mood_journal=None,growth_actions=None,sleep_wake=None)
                     self._save()
                     reply = "已解绑，停止轮询。已有待处理事件保留，重新绑定后可能投递到新会话。"
             elif action in ("暂停", "继续", "恢复"):

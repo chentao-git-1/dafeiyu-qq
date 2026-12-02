@@ -2,7 +2,7 @@
 from collections import deque
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -29,7 +29,9 @@ OUTCOMES = (
     ('cancel', re.compile(r'(?:已取消订单|订单已取消)[：:]\s*[「“]?(?P<item>'+ITEM+r')[」”]?(?=[。，；！]|$)')),
 )
 COMMANDS = (('fridge-', 'store'), ('throw-', 'discard'), ('order-', 'order'))
-LABELS = {'store':'放进冰箱','discard':'扔掉','remove':'取出','order':'下单','cancel':'取消订单','operation':'世界操作'}
+LABELS = {'store':'放进冰箱','discard':'扔掉','remove':'取出','order':'下单','cancel':'取消订单','operation':'世界操作','sleep':'开始睡觉'}
+NATIVE_SLEEP_START = re.compile(r"(?:好的[，,]\s*)?你开始睡觉了[。！!]?$")
+SLEEP_FOOTER = re.compile(r"^—— 现在 ((?:[01]\d|2[0-3]):[0-5]\d) · [^\n]*在做：睡觉(?:$|[ ·（(])", re.M)
 CLAUSE = re.compile(r'[^，,。！？!?；;\n]+[，,。！？!?；;\n]*|[，,。！？!?；;\n]+')
 PREFIX = re.compile(r'^(?:(?:我(?:自己)?|已经|早就|刚才|刚刚|刚把|刚|现在|这次|今天早上|早上|上午|中午|之前|先前|当时|也|都|就|给你|确实|真的|先)\s*)*')
 # Only unambiguously first-person completed reports (including dropped subjects).
@@ -410,12 +412,19 @@ class WorldReceipts:
             return None
         return next((r for r in reversed(self.completed) if r.command==command),None)
 
+    def sleep_start(self, context, event, now):
+        if self._bound(context, event, now):
+            row = next((r for r in reversed(self.completed) if r.action == "sleep"), None)
+            if row:
+                return datetime.fromisoformat(row.when).replace(tzinfo=SHANGHAI)
+        return None
+
     def _add(self, action, item, status, now, when, command=''):
         entry = Receipt(action,item,status,now,when,command)
         if self.rows and self.rows[-1] == entry:
             return self.rows[-1]
         self.rows.append(entry)
-        if status=='confirmed' and action in ('store','remove','discard') and command and when[:10]==self.day:
+        if status=='confirmed' and action in ('store','remove','discard','sleep') and command and when[:10]==self.day:
             if not any((r.action,r.item,r.when)==(action,item,when) for r in self.completed):
                 self.completed.append(entry)
                 self._journal(entry)
@@ -484,6 +493,13 @@ class WorldReceipts:
                     acks[command]=fact
                     event.set_extra(TURN_ACKS,(self.scope,acks))
                     break
+        if command == "sleep" and NATIVE_SLEEP_START.fullmatch(text.partition("\n")[0].strip()):
+            footer = SLEEP_FOOTER.search(text)
+            if footer:
+                stamp = datetime.fromisoformat(f"{day}T{footer[1]}").replace(tzinfo=SHANGHAI)
+                if timedelta(0) <= local - stamp < timedelta(minutes=3):
+                    self._add("sleep", "", "confirmed", now, stamp.strftime("%Y-%m-%dT%H:%M"), command)
+                    return
         for line in text[:18000].splitlines():
             line=line.strip()
             if name=='world_now':

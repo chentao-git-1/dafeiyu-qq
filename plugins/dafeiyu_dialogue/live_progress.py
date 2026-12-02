@@ -94,13 +94,16 @@ def timestamp(value):
         return None
 
 
-def fresh(view, now):
+def fresh(view, now, *, check_sleep=False):
     stamp = timestamp((view or {}).get('time'))
     if stamp is None or not -10 <= now - stamp <= 90:
         return False
     if view.get("departure") and stamp < view["departure"] <= now:
         return False
-    deadlines = [a.get('until') for a in view.get('activities', [])]
+    # A fresh observation can still show the fish sleeping after a projected wake.
+    deadlines = [a.get('until') for a in view.get('activities', [])
+                 if not (check_sleep and a.get('name') == '睡觉'
+                         and (end := timestamp(a.get('until'))) is not None and end <= stamp)]
     if view.get('kind') == 'trip':
         deadlines.append(view.get('arrive'))
     return not any(end <= now for value in deadlines if (end := timestamp(value)) is not None)

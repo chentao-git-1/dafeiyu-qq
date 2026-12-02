@@ -11,6 +11,7 @@ import time
 
 from .prompt_cache import project_turn_data
 from .route_receipts import route_tools
+from .personal_actions import personal_tools
 from .wardrobe import outfit_tools
 from . import turn_audit
 
@@ -265,6 +266,7 @@ class ProviderContracts:
             if own:
                 scoped=route_tools(kwargs)
                 if scoped is kwargs:scoped=outfit_tools(kwargs)
+                if scoped is kwargs:scoped=personal_tools(kwargs)
                 first_route=scoped is not kwargs
                 kwargs=scoped
                 kwargs['request_max_retries']=1
