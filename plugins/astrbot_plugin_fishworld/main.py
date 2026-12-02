@@ -664,7 +664,10 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             request.system_prompt = request.system_prompt.replace(previous, "", 1)
         request.system_prompt += personal_context
         request._fishworld_personal_context = personal_context
-        self.store.data["heartbeat"]["unconfirmed_wake"] = snapshot["wake_id"]
+        record = self.store.data["heartbeat"]
+        record["unconfirmed_wake"] = snapshot["wake_id"]
+        if not event.get_extra("fishworld_heartbeat_admitted"):
+            heartbeat_scheduler.count_event(record, time.time(), "admissions", snapshot["wake_id"])
         self._save()
         event.set_extra("fishworld_heartbeat_admitted", True)
 
@@ -843,6 +846,22 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
 
     @filter.after_message_sent(priority=-sys.maxsize - 2)
     async def remember_spoken_intention(self,event):
+        snapshot = event.get_extra("fishworld_heartbeat_snapshot")
+        if snapshot and event.get_extra("fishworld_heartbeat_admitted") and event.get_extra("dafeiyu_world_share_final"):
+            receipts = event.get_extra("dafeiyu_confirmed_delivery", []) or []
+            if any(r.get("kind") == "reply" and (r.get("text") or r.get("media_types")) for r in receipts):
+                async with self.lock:
+                    state = self.store.data if self.store else {}
+                    record = state.get("heartbeat") or {}
+                    binding = state.get("binding") or {}
+                    scope = (binding.get("umo"), state.get("key_hash"))
+                    if (scope == snapshot["scope"] == tuple(record.get("scope", ()))
+                            and snapshot["wake_id"] == event.get_extra(MARKER)
+                            and getattr(event, "unified_msg_origin", None) == scope[0]
+                            and not event.get_extra("fishworld_share_counted")):
+                        if heartbeat_scheduler.count_event(record, time.time(), "shares", snapshot["wake_id"]):
+                            self._save()
+                        event.set_extra("fishworld_share_counted", True)
         if not event.get_extra("fishworld_wake_id") and event.get_extra("dafeiyu_generation_valid"):
             await self.remember_next(event)
 
@@ -967,6 +986,9 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             schedule = "每 5 分钟观察鱼世界，清醒且有额度时可自主行动"
             if record.get("scope") == [state["binding"]["umo"], state["key_hash"]] and record.get("at"):
                 schedule += f"\n最近心跳：{stamp(record['at'])}，{outcomes.get(record.get('status'), '已观察')}"
+                counts = heartbeat_scheduler.daily_counts(record, time.time())
+                schedule += (f"\n今日心跳观察 {counts['observations']} 次，进入模型 {counts['admissions']} 轮，"
+                             f"确认发到 QQ 的分享 {counts['shares']} 轮")
         elif cfg["activity_interval_seconds"]:
             schedule = f"每 {duration_label(cfg['activity_interval_seconds'])}自主活动一轮"
         elif self._uses_plans(cfg):

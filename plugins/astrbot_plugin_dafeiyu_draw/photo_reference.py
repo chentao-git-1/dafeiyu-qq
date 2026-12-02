@@ -193,7 +193,9 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
             if reference is None and use_character_reference and framing.STORY_REFERENCE and framing.STORY_REFERENCE.is_file():
                 reference = framing.STORY_REFERENCE
             if reference:
-                identity = ("借参考图辨认陈听澜，沿用她的脸型、眉眼、鼻唇和头发。合影中只有听澜使用这组五官。"
+                identity = ("借参考图辨认陈听澜，沿用她的脸型、眉眼、鼻唇和头发。"
+                            "如果参考图有正、侧、背三视图，那是同一个人。全身入镜时按设定保留双腿和腰后的鲸尾。"
+                            "合影中只有听澜使用这组五官。"
                             "只在听澜露脸的画面使用这些特征。其他人物保留各自的外貌，空镜与背影按场景要求。"
                             "让本次画面决定姿势、视线、表情、服装、光照、背景与构图。")
                 return style + identity + "\n本次画面要求：" + description, reference

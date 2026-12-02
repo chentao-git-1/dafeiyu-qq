@@ -117,6 +117,17 @@ class UniversalDialogue(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r['id'] for r in result['records']],[own])
         self.assertFalse(json.loads(await self.plugin.cognition(e,'review',FRIEND))['confirmed'])
 
+    def test_group_history_projects_only_attributed_pairs_from_this_group(self):
+        def row(who,origin,n,human,answer):
+            return MemoryItem(str(n),who,origin,'group','exchange',json.dumps({'human':human,'reply':answer}),n,'exchange')
+        first=row(OWNER,GORIGIN,1,'那本书好看吗？','我看到第二章了。')
+        second=row(FRIEND,GORIGIN,2,'那本书好看吗？','刚才你也翻到了那页。')
+        data=history([first,second,row(FRIEND,GORIGIN.replace(GROUP,OTHER),3,'另一群的书','群外回答'),
+                      replace(first,recorded_at=4,text='broken'),replace(first,recorded_at=5,visibility='session')],
+                     origin=GORIGIN,limit=2)
+        self.assertEqual([json.loads(m['content'])['speaker_qq'] for m in data[::2]],[OWNER,FRIEND])
+        self.assertEqual([m['content'] for m in data[1::2]],['我看到第二章了。','刚才你也翻到了那页。'])
+
     async def test_group_transport_history_and_reply_quote(self):
         await self.setup_scope();e=group_event('你好');await self.plugin.prepare_transport(e)
         self.assertFalse(e.get_extra('enable_streaming',True))
