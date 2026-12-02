@@ -1,4 +1,5 @@
 """Run native decoration and QQ sending with captured OneBot calls; no external services."""
+import asyncio
 import copy
 import importlib
 import inspect
@@ -10,13 +11,16 @@ from unittest.mock import AsyncMock,Mock,patch
 import test_cognition as base
 f=base.fixture
 from astrbot.core.config.default import DEFAULT_CONFIG
+from astrbot.core.agent.message import Message
 from astrbot.core.message.components import Plain,Record
 from astrbot.core.message.message_event_result import ResultContentType
 from astrbot.core.platform.message_type import MessageType
 from astrbot.core.platform.platform_metadata import PlatformMetadata
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
 from data.plugins.dafeiyu_runtime.reliability import ReplyReliability
-from dafeiyu.dialogue.bubbles import OWNER_BUBBLES, reply_text
+from data.plugins.dafeiyu_runtime.main import DafeiyuRuntime
+from dafeiyu.dialogue.bubbles import INTERRUPTIBLE_TAIL, OWNER_BUBBLES, reply_text
+from dafeiyu.runtime.flow import ChatFlow
 from data.plugins.dafeiyu_companion.main import Companion
 voice=importlib.import_module('data.plugins.astrbot_plugin_dafeiyu_voice_request.main')
 decorate=importlib.import_module('astrbot.core.pipeline.result_decorate.stage')
@@ -61,6 +65,9 @@ class NativeTextDelivery(unittest.IsolatedAsyncioTestCase):
         self.after_patch.start();self.addCleanup(self.after_patch.stop)
         self.metric_patch=patch('astrbot.core.platform.astr_message_event.Metric.upload',new=AsyncMock())
         self.metric_patch.start();self.addCleanup(self.metric_patch.stop)
+        self.reliability = ReplyReliability(AiocqhttpMessageEvent.send)
+        self.enterContext(patch.object(respond.RespondStage, 'process',
+            self.reliability.pacing.wrap_responder(respond.RespondStage.process)))
 
     async def deliver(self,mode='text',failure=False,group=False,body='我刚写了两句小诗。\n\n想留一点没说满的余味。',reviewed=None,
                       *,event=None,send_effect=None):
@@ -80,8 +87,7 @@ class NativeTextDelivery(unittest.IsolatedAsyncioTestCase):
         if reviewed is not None:event.set_extra('dafeiyu_generation_final_text',reviewed)
         chunks=body if isinstance(body,list) else [body]
         event.set_result(event.chain_result([Plain(part) for part in chunks]).set_result_content_type(ResultContentType.LLM_RESULT))
-        reliability=ReplyReliability(AiocqhttpMessageEvent.send)
-        async def send(chain):return await reliability.send(event,chain)
+        async def send(chain):return await self.reliability.send(event,chain)
         event.send=send
         self.decorator=decorate.ResultDecorateStage();await self.decorator.initialize(self.ctx)
         self.responder=respond.RespondStage();await self.responder.initialize(self.ctx)
@@ -293,6 +299,163 @@ class OwnerBubbleDelivery(unittest.IsolatedAsyncioTestCase):
         await companion.initiative_outgoing(event)
         companion.initiative.arm_reply_wait.assert_called_once_with(
             'chat:' + event.message_obj.message_id, receipts[-1]['at'], 4, after_minutes=17)
+
+    async def send_with_arrivals(self, event, body, arrivals, *, delay=0, send_effect=None):
+        runtime = NS(allowed=lambda _: True, replies=self.reliability, flow=ChatFlow(quiet=0))
+        await DafeiyuRuntime.incoming(runtime, event)
+        tasks = []
+        intervals = []
+
+        async def interval(stage, part):
+            intervals.append(part.text)
+            if not tasks:
+                for incoming in arrivals:
+                    tasks.append(asyncio.create_task(DafeiyuRuntime.incoming(runtime, incoming)))
+            return delay
+
+        with patch.object(respond.RespondStage, '_calc_comp_interval', interval):
+            _, bot = await asyncio.wait_for(self.deliver(event=event, body=body, send_effect=send_effect), 3)
+            await asyncio.gather(*tasks)
+        self.assertFalse(self.reliability.pacing.active)
+        return self.texts(bot), intervals
+
+    async def test_first_reviewed_owner_text_skips_only_its_own_interval(self):
+        for parts in (['在。你说。'], ['等等。', '这么大？', '给我看看！']):
+            event, _, body = await self.generate('跟你说件事。', '\n\n'.join(parts), split_bubbles=len(parts)>1)
+            texts, intervals = await self.send_with_arrivals(event, body, [])
+            self.assertEqual(texts, parts)
+            self.assertEqual(intervals, parts[1:])
+        self.natural.actor_owner = lambda: f.FRIEND
+        event, _, body = await self.generate('在吗？', '在。你说。')
+        texts, intervals = await self.send_with_arrivals(event, body, [])
+        self.assertEqual(intervals, texts)
+
+    async def test_owner_answer_wakes_a_long_pause_and_only_visible_words_enter_next_turn(self):
+        parts = ['周五还是周六？', '你挑一天呗。', '想好了告诉我。']
+        event, req, body = await self.generate('钓鱼哪天去？', '\n\n'.join(parts),
+                                               focus=['social'], split_bubbles=True)
+        run = NS(messages=[Message(role='user', content=event.message_str), Message(role='assistant', content=body)])
+        response = NS(role='assistant', completion_text=body)
+        await self.plugin.save_native_context(event, run, response)
+        async def after_send(sent_event, _):
+            await self.plugin.sync_confirmed_history(sent_event)
+            await self.natural.remember_delivered_reply(sent_event)
+        self.after.side_effect = after_send
+        answer = f.event('周六')
+        texts, _ = await self.send_with_arrivals(event, body, [answer], delay=60)
+        self.assertEqual(texts, parts[:1])
+        self.assertFalse(answer.is_stopped())
+        self.after.assert_awaited_once()
+        self.assertEqual(self.natural.interaction_store().recent(f.OWNER, f.ORIGIN), parts[:1])
+        from astrbot.core.pipeline.process_stage.method.agent_sub_stages.internal import InternalAgentSubStage
+        manager = NS(update_conversation=AsyncMock())
+        req.conversation = NS(cid='turn-taking')
+        await InternalAgentSubStage._save_to_history(NS(conv_manager=manager), event, req, response, run.messages, None)
+        history = manager.update_conversation.await_args.kwargs['history']
+        next_req = f.ProviderRequest(prompt=answer.message_str, contexts=history)
+        await self.run_hooks(answer, next_req)
+        self.assertEqual(next_req.prompt, '周六')
+        self.assertIn(parts[0], str(next_req.contexts))
+        self.assertNotIn(parts[1], str(next_req.contexts))
+        self.assertNotIn(parts[2], str(next_req.contexts))
+        self.context.get_using_provider_async.return_value.text_chat.assert_not_awaited()
+
+    async def test_continue_finishes_existing_text_without_stopping_a_new_question(self):
+        for words, first, keep in [('嗯，你接着讲。', '我还想起一件事。', True),
+                                   ('嗯', '我还想起一件事。', True),
+                                   ('嗯', '你也想去吗？', False),
+                                   ('嗯', '你也想去吗', False),
+                                   ('继续，不过先听我说。', '我还想起一件事。', False),
+                                   ('你说呢', '我还想起一件事。', False)]:
+            with self.subTest(words=words, first=first):
+                parts = [first, '跟那只螃蟹有关。']
+                event, _, body = await self.generate('你说呀', '\n\n'.join(parts), split_bubbles=True)
+                incoming = f.event(words)
+                texts, _ = await self.send_with_arrivals(event, body, [incoming])
+                self.assertEqual(texts, parts if keep else parts[:1])
+                self.assertEqual(incoming.is_stopped(), keep)
+
+    async def test_continue_is_still_answered_if_the_requested_tail_fails(self):
+        parts = ['我想起来了。', '还有一件事。']
+        event, _, body = await self.generate('讲讲？', '\n\n'.join(parts), split_bubbles=True)
+        incoming = f.event('接着讲')
+        texts, _ = await self.send_with_arrivals(event, body, [incoming],
+                                                 send_effect=[None, RuntimeError('QQ unavailable')])
+        self.assertEqual(texts, parts)
+        self.assertEqual(reply_text(event.get_extra('dafeiyu_confirmed_delivery'), event), parts[0])
+        self.assertFalse(incoming.is_stopped())
+
+    async def test_owner_changes_topic_after_saying_continue(self):
+        parts = ['我想起来了。', '是只螃蟹。']
+        event, _, body = await self.generate('讲讲？', '\n\n'.join(parts), split_bubbles=True)
+        encouragement = f.event('接着讲')
+        correction = f.event('等下，我说的是周六。')
+        correction.message_obj.message_id = 'correction'
+        texts, _ = await self.send_with_arrivals(event, body, [encouragement, correction], delay=60)
+        self.assertEqual(texts, parts[:1])
+        self.assertTrue(encouragement.is_stopped())
+        self.assertFalse(correction.is_stopped())
+
+    async def test_in_flight_qq_receipt_cannot_claim_a_later_request_to_continue(self):
+        parts = ['说起那只螃蟹。', '它举着钳子呢。']
+        for in_flight in parts:
+            with self.subTest(in_flight=in_flight):
+                event, _, body = await self.generate('说说看。', '\n\n'.join(parts), split_bubbles=True)
+                incoming = f.event('你接着说')
+                runtime = NS(allowed=lambda _: True, replies=self.reliability, flow=ChatFlow(quiet=0))
+                arrivals = []
+
+                async def transport(**params):
+                    if params['message'][-1]['data']['text'] == in_flight:
+                        arrivals.append(asyncio.create_task(DafeiyuRuntime.incoming(runtime, incoming)))
+                        await asyncio.sleep(0)
+
+                _, bot = await self.deliver(event=event, body=body, send_effect=transport)
+                await asyncio.gather(*arrivals)
+                self.assertEqual(self.texts(bot), parts)
+                self.assertEqual(incoming.is_stopped(), in_flight == parts[0])
+
+    async def test_notices_wakes_duplicates_other_chats_and_old_events_cannot_interrupt(self):
+        parts = ['等等。', '我想起来了。']
+        for source in ('wake', 'cron', 'notice', 'duplicate', 'friend', 'stale'):
+            with self.subTest(source=source):
+                event, _, body = await self.generate('你说呢？', '\n\n'.join(parts), split_bubbles=True)
+                incoming = f.event('换个话题', uid=f.FRIEND if source == 'friend' else f.OWNER)
+                if source == 'wake': incoming.set_extra('fishworld_wake_id', 'internal')
+                if source == 'cron': incoming.set_extra('cron_job', True)
+                if source == 'notice': incoming.message_obj.raw_message['post_type'] = 'notice'
+                if source == 'duplicate': incoming.message_obj.message_id = event.message_obj.message_id
+                if source == 'stale': incoming.message_obj.raw_message['time'] -= 30
+                texts, _ = await self.send_with_arrivals(event, body, [incoming])
+                self.assertEqual(texts, parts)
+
+    async def test_checked_tool_results_keep_their_last_bubble(self):
+        parts = ['我看了一眼。', '我在家。']
+        body = '\n\n'.join(parts)
+        self.plugin.reviewed = AsyncMock(return_value=NS(segments=[body]))
+        for key in ('dafeiyu_flow_write', 'jingjing_any_tool', 'dafeiyu_action_facts', 'action_focus'):
+            with self.subTest(key=key):
+                self.turn += 1
+                event, _ = await self.ready('结果呢？', message_id=str(self.turn))
+                claims = []
+                if key == 'action_focus':
+                    event.set_extra('dafeiyu_dialogue_tool_evidence',
+                                    [dict(tool='world_now', result='现在 10:00 · 在家', complete=True)])
+                    claims = [dict(kind='external_action', span=parts[1], evidence_ids=['tool:world_now'])]
+                elif key == 'dafeiyu_action_facts':
+                    event.set_extra(key, [dict(id='local_action:0', action='text_mode', status='confirmed')])
+                else:
+                    event.set_extra(key, True)
+                obj = dict(json.loads(base.envelope(body, claims=claims)), split_bubbles=True,
+                           focus=['action' if key == 'action_focus' else 'social'])
+                response = NS(completion_text=json.dumps(obj, ensure_ascii=False), tools_call_name=[])
+                await self.plugin.review_response(event, response)
+                self.assertTrue(event.get_extra(OWNER_BUBBLES))
+                self.assertFalse(event.get_extra(INTERRUPTIBLE_TAIL))
+                incoming = f.event('等一下，换个话题')
+                texts, _ = await self.send_with_arrivals(event, response.completion_text, [incoming])
+                self.assertEqual(texts, parts)
+                self.assertFalse(incoming.is_stopped())
 
 
 if __name__=='__main__':unittest.main()

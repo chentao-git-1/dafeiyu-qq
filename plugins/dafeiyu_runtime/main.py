@@ -23,6 +23,7 @@ from astrbot.core.message.components import (
     Video,
 )
 from astrbot.core.pipeline.scheduler import PipelineScheduler
+from astrbot.core.pipeline.respond.stage import RespondStage
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
     AiocqhttpMessageEvent,
 )
@@ -32,6 +33,7 @@ from astrbot.core.utils.session_lock import session_lock_manager
 from dafeiyu.runtime.flow import ChatFlow
 from .ops import load_state, problem, result
 from .reliability import LoopWatchdog, ReplyReliability
+from .text_pacing import continuation_handled
 from dafeiyu.media.voice.transcription import VOICE_TONES
 from .qq_voice import finish_voice_text, merge_voice_tones, prepare_voice_event
 from dafeiyu.runtime.diagnostics import CURRENT, KEY, Journal, Turn, active, phase, request_metrics
@@ -146,6 +148,9 @@ class DafeiyuRuntime(Star):
 
         self.execute_wrapper = execute
         self.send_wrapper = send
+        self.original_respond = RespondStage.process
+        self.respond_wrapper = self.replies.pacing.wrap_responder(self.original_respond)
+        RespondStage.process = self.respond_wrapper
         PipelineScheduler.execute = execute
         AiocqhttpMessageEvent.send = send
         self.loop_watchdog.thread.start()
@@ -165,6 +170,8 @@ class DafeiyuRuntime(Star):
             PipelineScheduler.execute = self.original_execute
         if AiocqhttpMessageEvent.send is getattr(self, "send_wrapper", None):
             AiocqhttpMessageEvent.send = self.original_send
+        if RespondStage.process is getattr(self, "respond_wrapper", None):
+            RespondStage.process = self.original_respond
         if self.pulse_task:
             self.pulse_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -382,7 +389,6 @@ class DafeiyuRuntime(Star):
             ):
                 # Unsupported or empty input is a normal skip, not a failed reply.
                 return
-        self.replies.admit(event)
         key = event.unified_msg_origin + "|" + str(event.get_sender_id())
         # FishWorld deliberately reuses the owner's QQ session. Its event marker
         # comes from the dispatcher and cannot be set by quoting text in QQ.
@@ -394,6 +400,7 @@ class DafeiyuRuntime(Star):
         if epoch is None:
             event.stop_event()
             return
+        self.replies.admit(event)
         if world_wake:
             self.flow.stats["standalone_world_wakes"] = self.flow.stats.get("standalone_world_wakes", 0) + 1
         event.set_extra("dafeiyu_flow_key", key)
@@ -451,6 +458,9 @@ class DafeiyuRuntime(Star):
         burst_key = (key, message_id) if world_wake else key
         combined = await self.flow.collect(burst_key, event, text)
         if combined is None:
+            event.stop_event()
+            return
+        if combined == text and await continuation_handled(event):
             event.stop_event()
             return
         if combined != text:
@@ -568,8 +578,8 @@ class DafeiyuRuntime(Star):
             return
         if event.get_extra("dafeiyu_flow_write", False):
             return
-        # A later message is not proof that its replacement answer was delivered.
-        # Keep completed answers; only the short, pre-generation burst is merged.
+        # Preserve the first answer. The QQ sender may yield its remaining chat
+        # bubbles once a part has actually reached the owner.
         event.set_extra("dafeiyu_flow_ordinary", True)
 
     async def health_loop(self):
