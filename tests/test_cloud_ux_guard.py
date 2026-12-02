@@ -213,7 +213,51 @@ class UXGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((response.completion_text, part.text), (rewritten, rewritten))
         self.assertEqual(self.guard._recent(event.unified_msg_origin), [rewritten, original])
         provider.text_chat.assert_awaited_once()
+        args = provider.text_chat.await_args.kwargs
+        self.assertEqual(json.loads(args['prompt'])['待改写'], original)
+        self.assertEqual(args['contexts'], [])
+        self.assertIsNone(args['func_tool'])
+        for part in ('陈听澜', 'QQ', '15～40', '纯文本'):
+            self.assertIn(part, args['system_prompt'])
         event.send.assert_not_awaited()
+
+    async def test_exact_details_tools_and_finalized_text_bypass_rewrite(self):
+        casual = '这天气气得我尾巴都打结了。'
+        for reply, human, extras in (
+            ('我这条消息还没发，等确认再说。', '', {}),
+            ('可能三点吧，具体时间还要确认。', '', {}),
+            (casual, '请逐字复述我刚才的话', {}),
+            (casual, '', {'dafeiyu_confirmed_delivery': [{'kind': 'reply', 'text': casual}]}),
+            (casual, '', {'dafeiyu_dialogue_tool_evidence': [{'tool': 'world_now'}]}),
+            (casual, '', {'dafeiyu_generation_final_text': casual}),
+        ):
+            with self.subTest(reply=reply, human=human, extras=extras):
+                event = Event()
+                event.message_str = human
+                event.extras.update(extras)
+                self.guard._save(event.unified_msg_origin, reply)
+                response = SimpleNamespace(completion_text=reply)
+                await self.guard.finish(event, None, response)
+                self.assertEqual(response.completion_text, reply)
+                event.send.assert_not_awaited()
+        self.context.get_using_provider_async.assert_not_awaited()
+
+    async def test_failed_or_fact_changing_rewrite_keeps_original(self):
+        event = Event()
+        original = '光听你说我尾巴都快打结了。'
+        self.guard._save(event.unified_msg_origin, original)
+        async def arrived(**kwargs):
+            event.set_extra('dafeiyu_confirmed_delivery', [{'kind': 'reply', 'text': original}])
+            return SimpleNamespace(completion_text='我尾巴都快拧成麻花了。')
+        for outcome in (TimeoutError(), SimpleNamespace(completion_text='我已经发好了，你看一眼。'), arrived):
+            call = AsyncMock()
+            if isinstance(outcome, SimpleNamespace):
+                call.return_value = outcome
+            else:
+                call.side_effect = outcome
+            self.context.get_using_provider_async.return_value = SimpleNamespace(text_chat=call)
+            self.assertEqual(await self.guard.rewrite_if_repeated(event, original), original)
+            call.assert_awaited_once()
 
 
 if __name__ == "__main__":

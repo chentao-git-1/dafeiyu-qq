@@ -50,6 +50,17 @@ def assessment(evidence,index=0,kind='preference',status='active',**changes):
 
 
 class GenerationRecovery(unittest.TestCase):
+    def test_only_factual_part_of_mixed_figurative_reply_requires_current_evidence(self):
+        fact = '刚从书店回来'
+        reply = '气得我尾巴都打结了。' + fact + '。'
+        rows = [dict(tool='world_history', result='从书店回家', complete=True)]
+        claim = dict(kind='external_action', span=fact, evidence_ids=['tool:world_history'])
+        parsed = parse_generation(envelope(reply, claims=[claim]))
+        offered = claim_sources({}, rows)
+        validate_claim_sources(parsed, offered, offered)
+        with self.assertRaises(ValueError):
+            validate_claim_sources(parsed, offered, {})
+
     def test_only_unambiguous_framing_is_recovered_and_sources_still_apply(self):
         raw=envelope('我画完了。',claims=[dict(kind='self_activity',span='画完了',evidence_ids=['self:unknown'])])
         for damaged in (raw+'}}]',raw+'\n'+raw):
@@ -231,6 +242,43 @@ class SingleGeneration(unittest.IsolatedAsyncioTestCase):
         await self.plugin.review_response(e,response)
         self.assertEqual(response.completion_text,reply);self.context.get_using_provider_async.return_value.text_chat.assert_not_awaited()
         self.assertNotIn('BEGIN_JINGJING_SPOKEN',req.system_prompt);e.send.assert_not_awaited()
+
+    async def test_repeated_banter_is_checked_before_binding_voice_and_saving_final_text(self):
+        from data.plugins.dafeiyu_ux_guard import main as ux
+        original = '光听着都要气得我尾巴打结了。'
+        with patch.object(ux, 'get_astrbot_data_path', return_value=str(self.root)):
+            guard = ux.UXGuard(self.context)
+        lookup = self.context.get_registered_star
+        self.context.get_registered_star = lambda name: (NS(activated=True, star_cls=guard)
+            if name == 'dafeiyu_ux_guard' else lookup(name))
+        for reviewer_available, alternate in (
+            (True, '我这尾巴都快拧成麻花了，怪气人的。'),
+            (False, '哎呀，听完我都想替你瞪它一眼。'),
+        ):
+            with self.subTest(reviewer_available=reviewer_available):
+                event, _ = await self.ready('车刚洗完就下雨了，真气人。')
+                guard._save(event.unified_msg_origin, original)
+                async def model(**kwargs):
+                    if '给陈听澜润色' in kwargs['system_prompt']:
+                        return NS(completion_text=alternate)
+                    self.assertEqual(json.loads(kwargs['prompt'])['segments'][0]['text'], alternate)
+                    if not reviewer_available:
+                        raise TimeoutError()
+                    return NS(completion_text='{"decision":"accept","issues":[],"revisions":[]}')
+                call = self.context.get_using_provider_async.return_value.text_chat
+                call.side_effect = model
+                obj = json.loads(envelope(original, intent='chat'))
+                obj['focus'] = ['social']
+                response = NS(completion_text=json.dumps(obj), tools_call_name=[])
+                await self.plugin.review_response(event, response)
+                expected = alternate if reviewer_available else original
+                self.assertEqual(response.completion_text, expected)
+                self.assertEqual(event.get_extra('dafeiyu_generation_final_text'), expected)
+                self.assertEqual(event.get_extra('jingjing_expression_intent')['text_hash'], packet_key({'text': expected}))
+                await guard.finish(event, NS(messages=[]), response)
+                self.assertEqual(call.await_count, 2)
+                self.assertEqual(guard._recent(event.unified_msg_origin)[0], expected)
+                event.send.assert_not_awaited()
 
     async def test_learning_waits_for_confirmed_delivery_and_keeps_conditions(self):
         proposal=item();e,_=await self.ready(proposal['evidence'])

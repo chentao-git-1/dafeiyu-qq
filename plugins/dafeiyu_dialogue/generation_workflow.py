@@ -493,19 +493,32 @@ class GenerationWorkflow:
             self.prepare_relationship_update(event,generated,human,privacy)
             # Check factual claims and history-primed casual replies before delivery.
             stage='review'
+            draft = generated.reply
+            if (not recover and not generated.claims and not tool_rows and not latest
+                    and set(generated.focus) <= {'social', 'feedback'} and generated.await_reply is None
+                    and privacy['action'] == 'none' and not event.get_extra('dafeiyu_public_privacy')
+                    and not event.get_extra('dafeiyu_confirmed_delivery')):
+                meta = self.context.get_registered_star('dafeiyu_ux_guard')
+                guard = getattr(meta, 'star_cls', None) if meta and meta.activated else None
+                if callable(getattr(guard, 'rewrite_if_repeated', None)):
+                    draft = await guard.rewrite_if_repeated(event, draft)
             if self.model_verification_enabled() and recover and self.config.get('response_review','enforce')!='enforce':
                 raise ValueError('Metadata recovery requires enforced semantic review')
             historical_social=bool(materials.get('self_details_on_demand')
                 and set(generated.focus)&{'social','feedback'} and event.get_extra('dafeiyu_dialogue_history',[]))
-            if self.model_verification_enabled() and (recover or 'self' in generated.focus or 'action' in generated.focus
-                    or historical_social
-                    or generated.claims or tool_rows
-                    or materials.get('historical_tool_results')):
-                checked = await self.reviewed(event, [generated.reply], event.unified_msg_origin)
-                body = checked.segments[0]
-                if recover:self.review_stats['metadata_recovered']+=1
-            else:
-                body = generated.reply
+            needs_review = (recover or 'self' in generated.focus or 'action' in generated.focus or historical_social
+                            or generated.claims or tool_rows or materials.get('historical_tool_results'))
+            body = draft
+            if self.model_verification_enabled():
+                if draft != generated.reply:
+                    try:
+                        body = (await self.reviewed(event, [draft], event.unified_msg_origin)).segments[0]
+                    except Exception:
+                        # Optional polishing failed. The original still follows its normal review path.
+                        body = draft = generated.reply
+                if draft == generated.reply and needs_review:
+                    body = (await self.reviewed(event, [draft], event.unified_msg_origin)).segments[0]
+                    if recover:self.review_stats['metadata_recovered']+=1
             confirmed=event.get_extra('dafeiyu_confirmed_delivery',[])
             sent=list(dict.fromkeys(r['text'] for r in confirmed if r.get('kind')=='reply' and r.get('text')))
             if sent:body='\n'.join(sent)

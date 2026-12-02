@@ -222,6 +222,32 @@ class ReviewContracts(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('name', character_for_persona(character, custom)['stable_profile'])
         self.assertEqual(character['stable_profile']['name'], '陈听澜')
 
+    def test_distributed_prefaces_upgrade_with_mapped_account_and_local_rules(self):
+        seed = (STAGE.parent / 'persona/live.md').read_text(encoding='utf-8')
+        legacy = (Path(__file__).parent / 'fixtures/qq_persona_legacy_preface.md').read_text(encoding='utf-8')
+        current_name = legacy.replace('# 哦鲸鲸\n你叫哦鲸鲸，自称鲸鲸', '# 陈听澜\n你叫陈听澜，自称听澜')
+        emoji_rule = '可根据情绪顺手带 0～1 个贴切表情（如 👀、😒、🥺、🐟、😅），禁用礼貌客服微笑😊'
+        body = seed[seed.index('<!-- BEGIN_'):].replace(emoji_rule, '不主动加Unicode emoji')
+        for preface in (legacy, current_name):
+            tail = body
+            if preface == legacy:
+                tail = tail.replace('你在鱼的世界生活。当天的经历可以影响当下心情，过后也会淡下来。跨日反复出现的选择才可能慢慢变成习惯，你也可以改变主意。',
+                                    '鱼的世界就是你真实的生活，你在那里的一切以 world_now 看到的为准。')
+            card = (preface.rstrip() + '\n\n' + tail).replace('7000000001', '8000000001').replace('\n', '\r\n')
+            for compiler in (compact_persona, semantic_persona):
+                with self.subTest(identity=preface.splitlines()[0], compiler=compiler.__name__):
+                    compiled = compiler(card)
+                    for phrase in ('你叫陈听澜，自称听澜', '8000000001', '大肥鱼', '吐泡泡', emoji_rule,
+                                   legacy.splitlines()[6], 'world_now'):
+                        self.assertIn(phrase, compiled)
+                    self.assertEqual(compiled.count('分我一口小鱼干'), 1)
+                    self.assertNotIn('不主动加Unicode emoji', compiled)
+                    self.assertNotIn('7000000001', compiled)
+                    local = card.replace('不主动加Unicode emoji', '本群只用文字')
+                    self.assertIn('本群只用文字', compiler(local))
+                    custom = card.replace('像熟人发QQ消息', '按我写的口吻说话')
+                    self.assertEqual(compiler(custom), custom)
+
 
 class SemanticSelection(unittest.IsolatedAsyncioTestCase):
     async def test_model_selects_evidence_ids_not_generated_memories(self):

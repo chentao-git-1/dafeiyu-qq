@@ -41,6 +41,10 @@ VERIFY_POLICY+='\n历史工具结果只支持过去那次查得的事实；逐�
 DELIVERY_POLICY='\nmaterials.delivery_receipts来自本轮实际发送确认，media_types说明图片或音频已发出；不能在已有图片发送确认时笼统断言没有发出任何图片。它只证明相应媒介发送，不证明任意图片内容、搜索结果、生成任务或对方已读；具体作品仍对应实际工具结果，不把无关表情图片当作目标作品完成。'
 POLICY+=DELIVERY_POLICY
 VERIFY_POLICY+=DELIVERY_POLICY
+FIGURATIVE_SPEECH = ('\n按当句用意理解晃尾巴、打哈欠、吐泡泡等鲸鱼娘拟态。用来接梗或表达心情时可以保留，'
+                     '不追加身份或身体说明。同句提到实际去过哪里、做过什么或已经发送的事，仍逐项核对对应事实。')
+POLICY+=FIGURATIVE_SPEECH
+VERIFY_POLICY+=FIGURATIVE_SPEECH
 POLICY+='\nmaterials.rejected_revision若存在，包含上次改写未通过独立事实核对的逐字片段。只修正这些存疑事实及其必要上下文，保留有依据的回答、主观看法和当前构思；不要以核对流程说明或笼统拒绝替代回答。必须依据当前材料重新判断，不把上次草稿当事实来源。'
 POLICY+='\n自己的完整资料用于核对事实，不要求主动展示。根据human和history判断旧项目是否与当前讨论相关，只有明确错接话题或机械重复而没有回应本人时才按unhelpful_style修正；不能因为同一主题出现过就强行换题。偏好、看法和真实兴趣可以延续、改变和有分歧；历史assistant自述仍不能证明动作真实发生。'
 
