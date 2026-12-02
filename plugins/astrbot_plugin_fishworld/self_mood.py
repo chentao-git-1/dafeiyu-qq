@@ -110,6 +110,29 @@ def mood_view(row, now, viewer=None):
     return {"score": score, "tone": tone}
 
 
+def _revise_feeling(previous, change, scope, now):
+    target = change.get("settles") or change.get("eases")
+    if not (isinstance(target, tuple) and len(target) == 2 and marked(target[0]) and isinstance(target[1], str)):
+        return
+    item = previous.get(target)
+    if not item or item["scope"] != scope:
+        return
+    # QQ's integer timestamps only distinguish seconds. World receipts can be more precise.
+    started = int(item["at"]) if type(change["at"]) is int else item["at"]
+    if change["at"] < started:
+        return
+    if change.get("settles") is not None:
+        del previous[target]
+        return
+    remaining = change.get("remaining")
+    current = strength(item, now)
+    if type(remaining) is not int or not 1 <= remaining < int(current + 0.5):
+        return
+    # Strength on disk is anchored at the original event time. Scale it there
+    # so the displayed feeling eases now without restarting its decay or moving its cause.
+    previous[target] = dict(item, strength=int(item["strength"] * remaining / current + 0.5))
+
+
 def apply_feelings(row, turn, changes, now, scope, *, accepted=None):
     if (not marked(turn) or not marked(scope) or not isinstance(changes, list)
             or not 1 <= len(changes) <= MAX_TURN_FEELINGS):
@@ -119,7 +142,8 @@ def apply_feelings(row, turn, changes, now, scope, *, accepted=None):
     if any(m[1] == turn for m in seen):
         return None
     previous_sources = {m[2] for m in seen}
-    additions, stamps, resolved = {}, {}, set()
+    previous = {(f["source"], f["tone"]): f for f in (row or {}).get("feelings", [])}
+    additions, stamps = {}, {}
     total = 0
     for change in changes:
         if not isinstance(change, dict):
@@ -140,18 +164,13 @@ def apply_feelings(row, turn, changes, now, scope, *, accepted=None):
         additions[identity] = entry
         stamps[source] = stamp
         total += delta * 0.5 ** (max(0, now - stamp) / HALF_LIFE)
-        target = change.get("settles")
-        if (isinstance(target, tuple) and len(target) == 2 and marked(target[0])
-                and isinstance(target[1], str) and target[1] in TONES):
-            resolved.add(target)
+        _revise_feeling(previous, change, scope, now)
     if not additions:
         return None
     if accepted is not None:
         accepted.extend(additions.values())
     # Scalar-era records contribute their score without inventing a past intensity or cause.
-    old = row.get("feelings", []) if row else []
-    kept = [f for f in old if (f["source"], f["tone"]) not in additions
-            and not (f["scope"] == scope and (f["source"], f["tone"]) in resolved)]
+    kept = [f for key, f in previous.items() if key not in additions]
     active = ranked([*additions.values(), *kept], now)[:MAX_FEELINGS]
     seen.extend([stamp, turn, source] for source, stamp in stamps.items())
     if len(seen) > MAX_MARKS:

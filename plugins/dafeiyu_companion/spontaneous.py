@@ -60,6 +60,14 @@ class InitiativeEngine:
         meta=self.context.get_registered_star(name)
         return getattr(meta,'star_cls',None) if meta and meta.activated else None
 
+    def current_mood(self):
+        try:
+            read = getattr(self.active("astrbot_plugin_fishworld"), "reply_wait_mood_view", None)
+            return read(SESSION) if callable(read) else None
+        except Exception as error:
+            logger.warning("[initiative] Current mood unavailable (%s)", type(error).__name__)
+            return None
+
     def semantic_controller(self):
         controller=self.active('dafeiyu_dialogue')
         return controller if controller and controller.owner_policy_enabled('initiative_policy_v2') else None
@@ -236,7 +244,7 @@ class InitiativeEngine:
                 timing=await asyncio.to_thread(self.store.timing_context)
                 timing['sharing_again_without_reply'] = sharing_again
                 source,body,minutes,await_reply=await choose_initiative(provider,candidates,recent,previous,day,growth=growth,timing=timing,
-                    relationships=relationships,include_schedule=True,include_reply_intent=True)
+                    relationships=relationships,include_schedule=True,include_reply_intent=True,mood=self.current_mood())
                 await asyncio.to_thread(self.store.finish_evaluation,day,slot,'selected' if source else 'no_action',minutes)
                 if not source:return
                 looks_like_question = expects_reply(body)

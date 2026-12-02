@@ -93,6 +93,21 @@ class MoodScale(unittest.TestCase):
         self.assertIsNone(next_mood(row, turn, source, now, -2, "失落", now+MAX_MARKS+3))
         self.assertIsNone(next_mood(None, turn, source, now-REPLAY_WINDOW-1, 3, "惊喜", now))
 
+    def test_easing_requires_a_later_source_in_the_same_conversation_and_a_lower_intensity(self):
+        now, scope = 1_000_000, "a"*24
+        hurt = dict(source="b"*24, at=now+0.5, tone="委屈", strength=6, delta=-3)
+        row = apply_feelings(None, "c"*24, [hurt], now+0.5, scope)
+        relief = dict(source="d"*24, at=now+1, tone="安心", strength=2, delta=2,
+                      eases=(hurt["source"], "委屈"), remaining=2)
+        for update, audience_key in [({}, "f"*24), ({"at": now+0.2}, scope), ({"remaining": True}, scope),
+                                     ({"remaining": 0}, scope), ({"remaining": 7}, scope)]:
+            with self.subTest(update=update, scope=audience_key):
+                changed = apply_feelings(row, "e"*24, [dict(relief, **update)], now+1, audience_key)
+                self.assertEqual(next(f["strength"] for f in changed["feelings"] if f["tone"] == "委屈"), 6)
+        changed = apply_feelings(row, "e"*24, [relief], now+1, scope)
+        self.assertEqual(next(f["strength"] for f in changed["feelings"] if f["tone"] == "委屈"), 2)
+        self.assertIsNone(apply_feelings(changed, "f"*24, [dict(relief, remaining=1)], now+2, scope))
+
 
 class CharacterMood(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -239,6 +254,68 @@ class CharacterMood(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(valid_mood(reloaded.data["self_mood"]))
         self.assertIn("确认改期", json.dumps(mood_view(row,now,audience(first.unified_msg_origin)),ensure_ascii=False))
         self.assertNotIn("确认改期", json.dumps(mood_view(row,now,audience(outsider.unified_msg_origin)),ensure_ascii=False))
+
+    async def test_an_explanation_can_ease_one_feeling_before_it_is_settled(self):
+        self.plugin.root = self.fish.path.parent
+        chats = ExchangeStore(self.plugin.root / "plugin_data/dafeiyu_natural_chat/interaction.db")
+        stamp = int(time.time())
+        first_words = "我今晚来不了了，周末还想和你一起去。"
+        with patch("time.time", return_value=stamp):
+            first, _ = await self.begin(first_words, ident="change-of-plans")
+            await self.finish(first, {"feelings": [
+                dict(feeling("chat", "今晚来不了了", -6, "委屈"), strength=8, span="短"),
+                dict(feeling("chat", "周末还想和你一起去", 2, "期待"), strength=5, span="长"),
+            ]})
+            self.assertTrue(chats.record("11", first.unified_msg_origin, "change-of-plans", first_words, "嗯。"))
+        # Two hours later the eight-point hurt is already at four. Keep two now,
+        # and keep fading on the original clock alongside the separate expectation.
+        with patch("time.time", return_value=stamp + 7200):
+            reason = "刚才在开会，我也一直惦记着这件事。"
+            reply, _ = await self.begin(reason, ident="back-from-meeting")
+            offered = reply.get_extra(self_mood.TURN)["available"]
+            hurt = next(key for key, (_, tone) in offered.items() if tone == "委屈")
+            await self.finish(reply, {"feelings": [
+                dict(feeling("chat", "刚才在开会", 2, "安心"), strength=3, eases=hurt, remaining=2)
+            ]})
+            self.fish.store = StateStore(self.fish.path, time.time())
+            row = self.fish.store.data["self_mood"]
+            current = {f["tone"]: f["strength"] for f in mood_view(row, time.time())["feelings"]}
+            self.assertEqual(current, {"期待": 4, "安心": 3, "委屈": 2})
+            saved = next(f for f in row["feelings"] if f["tone"] == "委屈")
+            self.assertEqual((saved["at"], saved["span"], saved["cause"]["mid"]), (stamp, "短", "change-of-plans"))
+
+        with patch("time.time", return_value=stamp + 4*3600):
+            strengths = {f["tone"]: f["strength"] for f in mood_view(row, time.time())["feelings"]}
+            self.assertEqual(strengths["委屈"], 1)
+            settled, _ = await self.begin("我们周末的票也订好了", ident="new-plan")
+            offered = settled.get_extra(self_mood.TURN)["available"]
+            hurt = next(key for key, (_, tone) in offered.items() if tone == "委屈")
+            await self.finish(settled, {"feelings": [dict(feeling("chat", "票也订好了", 3, "开心"), settles=hurt)]})
+            tones = {f["tone"] for f in self.fish.store.data["self_mood"]["feelings"]}
+            self.assertNotIn("委屈", tones)
+            self.assertIn("期待", tones)
+
+    async def test_reassurance_can_ease_a_private_nudge_without_quoting_it(self):
+        owner, bot = "7000000001", "7000000002"
+        origin = "dafeiyu-qq:FriendMessage:" + owner
+        self.fish.store.data["binding"].update(umo=origin, sender_id=owner, session_id=owner, self_id=bot)
+        self.enterContext(patch.object(QQ, "get_self_id", return_value=bot))
+        binding = self.fish.reply_wait_mood_binding(origin)
+        self.assertTrue(await self.fish.record_reply_wait_mood(origin, "private-wait-key", time.time()-1800,
+                                                             "委屈", strength=8, binding=binding))
+        for kwargs in ({"session": "33"}, {"session": owner, "auto": True}):
+            other, _ = await self.begin("今天过得怎么样", **kwargs)
+            self.assertFalse(other.get_extra(self_mood.TURN)["available"])
+
+        reply, request = await self.begin("刚忙完，现在能聊了", session=owner)
+        turn = reply.get_extra(self_mood.TURN)
+        handle, = turn["available"]
+        self.assertFalse(turn["evidence"])
+        self.assertNotIn("private-wait-key", request.system_prompt)
+        await self.finish(reply, {"feelings": [dict(feeling("chat", "现在能聊了", 3, "安心"),
+                                                    eases=handle, remaining=3)]})
+        current = self.fish.reply_wait_mood_view(origin)
+        self.assertEqual({f["tone"]: f["strength"] for f in current["feelings"]}, {"委屈": 3, "安心": 3})
 
     async def test_chat_cause_requires_original_text_and_privacy_cutoff(self):
         self.plugin.root = self.fish.path.parent

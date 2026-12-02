@@ -639,6 +639,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             return
         cached = event.get_extra("dafeiyu_world_prefetch_cache")
         section = event.get_extra("dafeiyu_world_prefetch_section")
+        personal_context = growth
         attached = (cached and cached[0] == snapshot["scope"] and cached[1]
                     and section and section in (request.system_prompt or ""))
         if event.get_extra("fishworld_heartbeat_standalone") or (
@@ -647,17 +648,17 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             if not heartbeat_scheduler.attach_native_snapshot(request, snapshot, self.heartbeat_standalone_instruction):
                 self._stop_heartbeat(event, snapshot)
                 return
+            personal_context += self.standalone_mood_section(event)
         elif not attached:
             self._stop_heartbeat(event, snapshot)
             return
         from .heartbeat_travel import attach_travel_guard
         attach_travel_guard(self, event, request)
-        previous_growth = getattr(request, "_fishworld_growth_section", "")
-        if previous_growth:
-            request.system_prompt = request.system_prompt.replace(previous_growth, "", 1)
-        if growth:
-            request.system_prompt += growth
-        request._fishworld_growth_section = growth
+        previous = getattr(request, "_fishworld_personal_context", "")
+        if previous:
+            request.system_prompt = request.system_prompt.replace(previous, "", 1)
+        request.system_prompt += personal_context
+        request._fishworld_personal_context = personal_context
         self.store.data["heartbeat"]["unconfirmed_wake"] = snapshot["wake_id"]
         self._save()
         event.set_extra("fishworld_heartbeat_admitted", True)
