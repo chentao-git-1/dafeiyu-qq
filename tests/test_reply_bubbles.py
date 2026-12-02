@@ -2,9 +2,10 @@
 import copy
 import importlib
 import inspect
+import json
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import AsyncMock,patch
+from unittest.mock import AsyncMock,Mock,patch
 
 import test_cognition as base
 f=base.fixture
@@ -15,6 +16,8 @@ from astrbot.core.platform.message_type import MessageType
 from astrbot.core.platform.platform_metadata import PlatformMetadata
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
 from data.plugins.dafeiyu_runtime.reliability import ReplyReliability
+from dafeiyu.dialogue.bubbles import OWNER_BUBBLES, reply_text
+from data.plugins.dafeiyu_companion.main import Companion
 voice=importlib.import_module('data.plugins.astrbot_plugin_dafeiyu_voice_request.main')
 decorate=importlib.import_module('astrbot.core.pipeline.result_decorate.stage')
 respond=importlib.import_module('astrbot.core.pipeline.respond.stage')
@@ -44,8 +47,14 @@ class NativeTextDelivery(unittest.IsolatedAsyncioTestCase):
         self.original_check=AsyncMock(return_value=True)
         self.check_patch=patch.object(voice.SessionServiceManager,'should_process_tts_request',new=self.original_check)
         self.check_patch.start();self.addCleanup(self.check_patch.stop)
+        self.original_decorator = decorate.ResultDecorateStage.process
         self.v=voice.DafeiyuVoiceRequest(self.service);await self.v.initialize();self.addAsyncCleanup(self.v.terminate)
-        self.handlers=patch.object(decorate.star_handlers_registry,'get_handlers_by_event_type',return_value=[])
+        async def voice_hook(event):
+            await self.v.honor_delivery(event)
+            self.before_native_type = event.get_result().result_content_type
+        handler = NS(handler=voice_hook, handler_module_path='voice-fixture', handler_name='honor_delivery')
+        self.enterContext(patch.dict(decorate.star_map, {'voice-fixture':NS(name='voice-fixture')}))
+        self.handlers=patch.object(decorate.star_handlers_registry,'get_handlers_by_event_type',return_value=[handler])
         self.handlers.start();self.addCleanup(self.handlers.stop)
         self.after=AsyncMock(return_value=False)
         self.after_patch=patch.object(respond,'call_event_hook',new=self.after)
@@ -53,7 +62,8 @@ class NativeTextDelivery(unittest.IsolatedAsyncioTestCase):
         self.metric_patch=patch('astrbot.core.platform.astr_message_event.Metric.upload',new=AsyncMock())
         self.metric_patch.start();self.addCleanup(self.metric_patch.stop)
 
-    async def deliver(self,mode='text',failure=False,group=False,body='我刚写了两句小诗。\n\n想留一点没说满的余味。',reviewed=None):
+    async def deliver(self,mode='text',failure=False,group=False,body='我刚写了两句小诗。\n\n想留一点没说满的余味。',reviewed=None,
+                      *,event=None,send_effect=None):
         self.v._intent=lambda event:mode
         self.tts.get_audio.side_effect=RuntimeError('synthetic synthesis failure') if failure else None
         message=f.event('你最近在做什么').message_obj
@@ -61,17 +71,18 @@ class NativeTextDelivery(unittest.IsolatedAsyncioTestCase):
             message.type=MessageType.GROUP_MESSAGE;message.group_id='7000000101';message.session_id=message.group_id
             self.config['platform_settings']['reply_with_quote']=True
             self.config['platform_settings']['reply_with_mention']=True
-        bot=NS(send_private_msg=AsyncMock(),send_group_msg=AsyncMock())
-        event=AiocqhttpMessageEvent('你最近在做什么',message,PlatformMetadata('aiocqhttp','test','dafeiyu-qq'),
-            message.group_id if group else f.OWNER,bot)
+        bot=NS(send_private_msg=AsyncMock(side_effect=send_effect),send_group_msg=AsyncMock())
+        if event is None:
+            event=AiocqhttpMessageEvent('你最近在做什么',message,PlatformMetadata('aiocqhttp','test','dafeiyu-qq'),
+                message.group_id if group else f.OWNER,bot)
+        else:
+            event.bot=bot
         if reviewed is not None:event.set_extra('dafeiyu_generation_final_text',reviewed)
         chunks=body if isinstance(body,list) else [body]
         event.set_result(event.chain_result([Plain(part) for part in chunks]).set_result_content_type(ResultContentType.LLM_RESULT))
         reliability=ReplyReliability(AiocqhttpMessageEvent.send)
         async def send(chain):return await reliability.send(event,chain)
         event.send=send
-        await self.v.honor_delivery(event)
-        self.before_native_type=event.get_result().result_content_type
         self.decorator=decorate.ResultDecorateStage();await self.decorator.initialize(self.ctx)
         self.responder=respond.RespondStage();await self.responder.initialize(self.ctx)
         with patch.object(Record,'convert_to_base64',new=AsyncMock(return_value='YXVkaW8=')):
@@ -130,6 +141,7 @@ class NativeTextDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await voice.SessionServiceManager.should_process_tts_request(two))
         await self.v.terminate()
         self.assertIs(voice.SessionServiceManager.should_process_tts_request,self.original_check)
+        self.assertIs(decorate.ResultDecorateStage.process, self.original_decorator)
 
 
 class BriefReview(unittest.IsolatedAsyncioTestCase):
@@ -145,6 +157,142 @@ class BriefReview(unittest.IsolatedAsyncioTestCase):
         response=NS(completion_text=base.envelope(body),tools_call_name=[])
         await self.plugin.review_response(event,response)
         self.plugin.reviewed.assert_not_awaited();self.assertEqual(response.completion_text,body)
+
+
+class OwnerBubbleDelivery(unittest.IsolatedAsyncioTestCase):
+    deliver = NativeTextDelivery.deliver
+    ready = base.SingleGeneration.ready
+    run_hooks = f.NativeHooks.run_hooks
+
+    async def asyncSetUp(self):
+        await NativeTextDelivery.asyncSetUp(self)
+        await f.NativeHooks.asyncSetUp(self)
+        self.addAsyncCleanup(f.NativeHooks.asyncTearDown, self)
+        self.turn = 0
+
+    async def generate(self, human, body, **fields):
+        self.turn += 1
+        event, req = await self.ready(human, message_id=str(self.turn))
+        draft = dict(json.loads(base.envelope(body)), **fields)
+        response = NS(completion_text=json.dumps(draft, ensure_ascii=False), tools_call_name=[])
+        await self.plugin.review_response(event, response)
+        return event, req, response.completion_text
+
+    @staticmethod
+    def texts(bot):
+        return [''.join(p['data']['text'] for p in call.kwargs['message'] if p['type']=='text')
+                for call in bot.send_private_msg.await_args_list]
+
+    async def test_writer_controls_real_qq_calls_with_one_after_send_per_turn(self):
+        for human, expected, fields in [
+            ('先听我说。', ['嗯。你说。'], {}),
+            ('鱼比桶还大。', ['等下', '鱼比桶还大？真的假的。', '给我看看！'], {'split_bubbles':True}),
+            ('还气着呢？', ['嗯。还气着呢。'], {}),
+            ('这里怎么写？', ['先看题。再把条件圈出来。'], {'split_bubbles':'true'}),
+        ]:
+            with self.subTest(human=human):
+                body = '\n\n'.join(expected)
+                event, req, final = await self.generate(human, body, **fields)
+                self.assertIn('"split_bubbles":true', req.system_prompt)
+                self.assertEqual(final, body)
+                self.after.reset_mock()
+                _, bot = await self.deliver(body=final, event=event)
+                self.assertEqual(self.texts(bot), expected)
+                self.assertEqual([r['text'] for r in event.get_extra('dafeiyu_confirmed_delivery')], expected)
+                self.after.assert_awaited_once()
+                self.context.get_using_provider_async.return_value.text_chat.assert_not_awaited()
+                self.assertEqual(self.decorator.split_mode, 'regex')
+
+    async def test_changed_review_or_late_text_uses_current_words_in_one_message(self):
+        draft = '等等。\n\n得再看一下。'
+        changed = '先等下。\n\n这句得改。'
+        self.plugin.grounded_wording = AsyncMock(return_value=changed)
+        event, _, final = await self.generate('这说法对吗？', draft, split_bubbles=True)
+        self.assertIs(event.get_extra(OWNER_BUBBLES), False)
+        _, bot = await self.deliver(event=event, body=final)
+        self.assertEqual(self.texts(bot), [changed])
+        self.plugin.grounded_wording = AsyncMock(return_value=draft)
+        event, _, _ = await self.generate('那这句呢？', draft, split_bubbles=True)
+        _, bot = await self.deliver(event=event, body=changed)
+        self.assertEqual(self.texts(bot), [changed])
+
+    async def test_voice_failure_uses_the_chosen_text_breaks_and_voice_success_stays_single(self):
+        parts = ['嗯。听着呢。', '你接着说。']
+        body = '\n\n'.join(parts)
+        for failed in (True, False):
+            event, _, _ = await self.generate('给我发语音吧', body, split_bubbles=True)
+            self.tts.get_audio.reset_mock()
+            _, bot = await self.deliver(mode='voice', failure=failed, body=parts, event=event)
+            self.tts.get_audio.assert_awaited_once_with(body)
+            if failed:
+                self.assertEqual(self.texts(bot), parts)
+            else:
+                self.assertEqual(bot.send_private_msg.await_count, 1)
+                self.assertEqual(bot.send_private_msg.await_args.kwargs['message'][0]['type'], 'record')
+
+    async def test_formatting_and_fiction_keep_blank_lines_even_with_tts_disabled(self):
+        self.config['provider_tts_settings']['enable'] = False
+        for focus, body in [
+            ('help', '```python\nx = 1\n\nprint(x)\n```'),
+            ('help', '- 先看第一项。\n\n- 再看第二项。'),
+            ('fiction', '小鱼靠岸。\n\n月亮还在水里。'),
+        ]:
+            event, _, final = await self.generate('给我看看。', body, focus=[focus], split_bubbles=True)
+            _, bot = await self.deliver(body=final, event=event)
+            self.assertEqual(self.texts(bot), [body])
+
+    async def test_non_owner_still_uses_native_punctuation(self):
+        self.natural.actor_owner = lambda: f.FRIEND
+        event, req, final = await self.generate('在吗？','在。你说。', split_bubbles=True)
+        self.assertNotIn('"split_bubbles":true', req.system_prompt)
+        self.assertIsNone(event.get_extra(OWNER_BUBBLES))
+        _, bot = await self.deliver(body=final, event=event)
+        self.assertEqual(self.texts(bot), ['在。','你说。'])
+
+    async def test_native_prefix_length_threshold_and_segmentation_switch_are_respected(self):
+        self.config['platform_settings']['reply_prefix'] = '鱼：'
+        parts = ['好。你听我讲。', '还有个细节。']
+        body = '\n\n'.join(parts)
+        event, _, final = await self.generate('还有呢？', body, split_bubbles=True)
+        _, bot = await self.deliver(body=final, event=event)
+        self.assertEqual(self.texts(bot), ['鱼：'+parts[0], parts[1]])
+        long_body = body * 12
+        event, _, final = await self.generate('详细讲讲。', long_body, split_bubbles=True)
+        _, bot = await self.deliver(body=final, event=event)
+        self.assertEqual(self.texts(bot), ['鱼：'+long_body])
+        self.config['platform_settings']['segmented_reply']['enable'] = False
+        event, _, final = await self.generate('一次发给我。', body, split_bubbles=True)
+        _, bot = await self.deliver(body=final, event=event)
+        self.assertEqual(self.texts(bot), ['鱼：'+body])
+
+    async def test_failed_bubble_never_replays_confirmed_text(self):
+        parts = ['第一句。', '第二句。', '最后这句。']
+        event, _, final = await self.generate('接着说。', '\n\n'.join(parts), split_bubbles=True)
+        _, bot = await self.deliver(body=final, event=event, send_effect=[None, RuntimeError('QQ unavailable'), None])
+        attempts = self.texts(bot)
+        self.assertEqual(attempts[:2], parts[:2])
+        self.assertEqual(len(attempts), len(set(attempts)))
+        self.assertEqual([r['text'] for r in event.get_extra('dafeiyu_confirmed_delivery')],
+                         [text for text in attempts if text != parts[1]])
+        self.after.assert_awaited_once()
+
+    async def test_all_receipts_make_one_remembered_turn_and_preserve_her_chosen_wait(self):
+        parts = ['听我说。', '听我说。', '我真想听你的看法。']
+        body = '\n\n'.join(parts)
+        event, _, final = await self.generate('说吧。', body, split_bubbles=True, await_reply=True, reply_after_minutes=17)
+        _, bot = await self.deliver(body=final, event=event)
+        self.assertEqual(self.texts(bot), parts)
+        receipts = event.get_extra('dafeiyu_confirmed_delivery')
+        self.assertEqual(reply_text(receipts, event), body)
+        self.assertEqual(reply_text(receipts[:2], event), '\n'.join(parts[:2]))
+        await self.natural.remember_delivered_reply(event)
+        self.assertEqual(self.natural.interaction_store().recent(f.OWNER, event.unified_msg_origin), [body])
+        companion = Companion.__new__(Companion)
+        companion.social_engine, companion.state, companion.initiative = None, {}, Mock()
+        event.set_extra('dafeiyu_reply_wait_epoch', 4)
+        await companion.initiative_outgoing(event)
+        companion.initiative.arm_reply_wait.assert_called_once_with(
+            'chat:' + event.message_obj.message_id, receipts[-1]['at'], 4, after_minutes=17)
 
 
 if __name__=='__main__':unittest.main()

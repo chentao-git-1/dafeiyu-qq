@@ -8,6 +8,13 @@ END = '<!-- END_DAFEIYU_GENERATION -->'
 INTENTS = {'chat', 'comfort', 'explain', 'happy', 'neutral'}
 FOCUS = {'social','help','self','fiction','feedback','action'}
 CLAIM_KINDS = {'self_activity', 'memory', 'external_action'}
+OWNER_BUBBLE_POLICY = (
+    '和爸爸这轮QQ私聊，reply就是你要发的完整正文。一口气说的话放一条，有几个句号也行。'
+    '真想另发一句，就在reply里用空行（JSON字符串写作 \\n\\n）标出停顿，并附 "split_bubbles":true。'
+    '比如「嗯。还气着呢。」可以一条发完。听见稀奇事，也可能先发「等下」，又问「比桶还大？」，最后补句「给我看看！」。'
+    '要不要连发由当下想说的话决定，连续几轮一句也行。平常省略这个字段。'
+    '认真求助要讲清楚，代码、清单和作品中的空行照原格式保留。'
+)
 
 POLICY = '''本轮由你一次完成理解和表达。根据对方当下说的话、最近的交流和已知关系组织回答，表达自己的具体看法；可以赞同、不同意、犹豫或改变判断。语气、篇幅、分段和是否提问由你按语境决定，尊重本人当前要求与有来源的偏好。问题可以来自真实好奇或共同探索，也可以接住一句话就停。不必每轮邀请对方继续，不替对方认定情绪、动机或经历；被纠正时承认并修正具体内容。
 你有角色偏好和想法，可以喜欢、不确定、改变判断。构思和明确故事可以创作；真实过去、未完成项目、作品进度和共同往事须有材料来源。缺记录表示未知，不断言从未发生，也不编出正在忙什么。旧assistant自述不能证明自己的行动。外部结果按实际工具回执区分创建、执行、生成、发送、收到、已读；不承诺未安排的后续交付。给人写的台词、代码和故事不是你执行了动作。
@@ -68,6 +75,7 @@ class Generation:
     await_reply: bool | None=None
     reply_after_minutes: int | None=None
     keep_wording: bool=False
+    split_bubbles: bool=False
 
 
 def empty_learning():
@@ -106,7 +114,7 @@ def _generation_object(raw,recover=False):
 def parse_generation(raw,recover_claims=False,recover_metadata=False):
     obj,framing_recovered = _generation_object(raw,recover_metadata)
     fields={'focus','reply','claims','learning','expression'}
-    if (set(obj)-(fields|{'sharing','relationship','delivery','fishworld_plan','await_reply','reply_after_minutes','keep_wording'}) or not {'reply','learning'}.issubset(obj)
+    if (set(obj)-(fields|{'sharing','relationship','delivery','fishworld_plan','await_reply','reply_after_minutes','keep_wording','split_bubbles'}) or not {'reply','learning'}.issubset(obj)
             or not recover_metadata and not fields.issubset(obj)):
         raise ValueError('Unexpected generation fields')
     reply, claims, learning = obj['reply'], obj.get('claims'), obj['learning']
@@ -151,7 +159,7 @@ def parse_generation(raw,recover_claims=False,recover_metadata=False):
         claims_valid,metadata_valid,framing_recovered,obj.get('sharing'),obj.get('relationship'),delivery,
         obj.get('fishworld_plan') if isinstance(obj.get('fishworld_plan'),dict) else None,
         await_reply, minutes if await_reply is True and valid_reply_review_minutes(minutes) else None,
-        keep_wording=obj.get('keep_wording') is True)
+        keep_wording=obj.get('keep_wording') is True, split_bubbles=obj.get('split_bubbles') is True)
 
 
 def claim_sources(materials, tool_results=()):
@@ -189,13 +197,14 @@ def validate_claim_sources(generation, offered, current):
                 raise ValueError('Unsupported, misclassified or changed claim evidence')
 
 
-def request_contract(prompt, sources, learning_enabled,nonce=''):
+def request_contract(prompt, sources, learning_enabled,nonce='', *, owner_bubbles=False):
     # The composer removes this exact owned section before each native request.
     data = {'claim_evidence': {key:{'kind':row['kind']} for key,row in sources.items()},
             'persistent_learning_enabled': bool(learning_enabled)}
     from .context_builder import BEGIN as DATA_BEGIN
     position=prompt.find(DATA_BEGIN)
     before,after=(prompt[:position],prompt[position:]) if position>=0 else (prompt,'')
-    return (before+'\n'+BEGIN+'\n'+POLICY+'\n'+END+'\n'+after+
+    policy = POLICY + '\n' + OWNER_BUBBLE_POLICY if owner_bubbles else POLICY
+    return (before+'\n'+BEGIN+'\n'+policy+'\n'+END+'\n'+after+
         '\n<!-- BEGIN_DAFEIYU_REQUEST_DATA -->\n协议材料：'+json.dumps(data,ensure_ascii=False)+
         '\n<!-- DAFEIYU_CAP:'+str(nonce)+' -->\n按前述JSON协议回复。\n<!-- END_DAFEIYU_REQUEST_DATA -->')

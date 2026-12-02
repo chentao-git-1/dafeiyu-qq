@@ -2,6 +2,7 @@
 import asyncio
 import json
 from astrbot.api import logger
+from dafeiyu.dialogue.bubbles import reply_text
 from dafeiyu.dialogue.relationships import RelationshipMemory,POLICY,proposals
 
 
@@ -43,7 +44,7 @@ class RelationshipContext:
     def commit_relationship_update(self,event,source):
         if not self.relationship_enabled() or not event.get_extra('dafeiyu_generation_valid',False):return 0
         receipts=event.get_extra('dafeiyu_confirmed_delivery',[])
-        actual='\n'.join(dict.fromkeys(r['text'] for r in receipts if r.get('kind')=='reply' and r.get('text')))
+        actual=reply_text(receipts, event)
         final=event.get_extra('dafeiyu_generation_final_text','') or ''
         if not actual or ''.join(actual.split())!=''.join(final.split()):return 0
         saved=self.relationship_store().commit(source,self.natural().input_snapshot(event)['text'],

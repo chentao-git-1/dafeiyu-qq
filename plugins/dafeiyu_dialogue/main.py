@@ -20,6 +20,7 @@ from astrbot.api.web import json_response, request as web_request
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from dafeiyu.dialogue.catalog import MemoryCatalog
+from dafeiyu.dialogue.bubbles import reply_text
 from dafeiyu.dialogue.context_builder import compose,automatic_items
 from dafeiyu.dialogue.contracts import ACTIVE_KEY, TurnContext
 from dafeiyu.dialogue.retrieval import lexical_rank, recall_candidates, semantic_select
@@ -438,7 +439,8 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                     sources=claim_sources(built.evidence)
                     event.set_extra('dafeiyu_claim_sources',sources)
                     req.system_prompt = request_contract(req.system_prompt, sources, learning_enabled,
-                        nonce=event.get_extra('dafeiyu_generation_capability',''))
+                        nonce=event.get_extra('dafeiyu_generation_capability',''),
+                        owner_bubbles=private_diary.audience(self,event)=='owner')
                     self.provider_contracts.bind_request(req,event.get_extra('dafeiyu_generation_capability'),
                         outgoing=event.get_extra('dafeiyu_confirmed_outgoing',()),
                         private_chat=turn.platform=='dafeiyu-qq' and not turn.is_group and not event.get_extra('fishworld_wake_id'),
@@ -548,7 +550,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         if not event.get_extra('dafeiyu_generation_valid',False) or event.get_extra('dafeiyu_semantic_forgetting',False):return
         from dafeiyu.memory.content import content_text
         receipts=event.get_extra('dafeiyu_confirmed_delivery',[])
-        actual='\n'.join(dict.fromkeys(r['text'] for r in receipts if r.get('kind')=='reply' and r.get('text')))
+        actual=reply_text(receipts, event)
         expected=event.get_extra('dafeiyu_native_expected_text','')
         native=event.get_extra('dafeiyu_native_context',None)
         if not actual or not expected or actual==expected or not native or not native.messages:return

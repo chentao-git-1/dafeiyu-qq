@@ -12,6 +12,7 @@ from astrbot.api import logger
 from . import fact_check, private_diary, self_mood, turn_audit
 from dafeiyu.dialogue.review import review, verify_revision, packet_key, ReviewResult, UNAVAILABLE, SCHEMA_RETRY
 from dafeiyu.dialogue.self_state import self_state
+from dafeiyu.dialogue.bubbles import OWNER_BUBBLES
 from dafeiyu.dialogue.generation import parse_generation, claim_sources, validate_claim_sources, request_contract
 from dafeiyu.dialogue.learning import LearningStore, proposals
 
@@ -361,6 +362,7 @@ class GenerationWorkflow:
 
     async def finalize_generation(self, event, response):
         if event.get_extra('dafeiyu_generation_final_text',None)==response.completion_text:return
+        event.set_extra(OWNER_BUBBLES, None)
         event.set_extra('dafeiyu_reply_expectation', None)
         event.set_extra('dafeiyu_reply_after_minutes', None)
         original_object = isinstance(response.completion_text, str) and response.completion_text.lstrip().startswith('{')
@@ -567,17 +569,22 @@ class GenerationWorkflow:
             if sent:
                 await self.natural().remember_delivered_reply(event)
                 await self.enqueue_learning(event)
-            trusted_mood = (original_object and not recover and not generated.framing_recovered
+            trusted_generation = (original_object and not recover and not generated.framing_recovered
                             and not event.get_extra("dafeiyu_recovery_attempts") and privacy.get("action", "none") == "none"
                             and not event.get_extra("dafeiyu_semantic_forgetting") and not event.get_extra("dafeiyu_public_privacy"))
-            await self_mood.commit(self, event, withheld=not trusted_mood, spoken=body if body == generated.reply else "")
+            await self_mood.commit(self, event, withheld=not trusted_generation, spoken=body if body == generated.reply else "")
+            owner_chat = private_diary.audience(self, event) == 'owner'
             if (generated.await_reply is not None and original_object and not recover
                     and not generated.framing_recovered and not event.get_extra('dafeiyu_recovery_attempts')
                     and privacy['action'] == 'none' and not event.get_extra('dafeiyu_public_privacy')
-                    and body == generated.reply and private_diary.audience(self, event) == 'owner'):
+                    and body == generated.reply and owner_chat):
                 event.set_extra('dafeiyu_reply_expectation', generated.await_reply)
                 if generated.await_reply and generated.reply_after_minutes is not None:
                     event.set_extra('dafeiyu_reply_after_minutes', generated.reply_after_minutes)
+            if owner_chat and body and not confirmed:
+                # False keeps the reviewed text together. None leaves other QQ turns on native splitting.
+                event.set_extra(OWNER_BUBBLES, generated.split_bubbles and trusted_generation
+                                and body == generated.reply and 'fiction' not in generated.focus)
         except asyncio.CancelledError:
             event.set_extra('dafeiyu_public_ideas',[])
             response.completion_text = UNAVAILABLE
