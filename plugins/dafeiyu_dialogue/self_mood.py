@@ -16,6 +16,12 @@ TURN = "dafeiyu_self_mood_turn"
 PROPOSAL = "dafeiyu_self_mood_proposal"
 WORLD_KINDS = {"event": "鱼世界记录", "world_go": "出行回执", "world_do": "行动回执", "world_say": "发言回执"}
 BEIJING = timezone(timedelta(hours=8))
+POSITIVE = "开心 愉快 轻快 安心 放松 感动 惊喜 满足 得意".split()
+NEGATIVE = "紧张 低落 失落 委屈 烦躁 生气 扫兴".split()
+SELF_REPORT = re.compile(r"(?:^|[，,])\s*我(?:现在|这会儿|其实|心里)?(?:有一点|有点儿?|有些|挺|好|真(?:的)?|很|特别)?("
+                         + "|".join(POSITIVE + NEGATIVE + ["害羞", "别扭", "期待"]) + r")(?:了|的|呀|啊|呢)?\s*$")
+NON_CURRENT = re.compile(r"[？?]|如果|要是|假如|假设|比如|举例|刚才|先前|以前|本来|那时候|当时|昨天|"
+                         r"你(?:让我说|教我说)|(?:会|可以|试着|假装|跟着|重复)(?:这样|这么)?说|换句话说")
 
 
 def mark(kind, value):
@@ -76,8 +82,7 @@ async def describe(plugin, event, view):
                 label = "本会话当时的原话"
         elif kind in WORLD_KINDS:
             label, excerpt = WORLD_KINDS[kind], cause["text"]
-        # A confirmed private follow-up can leave a feeling without keeping
-        # the message text. Its own conversation may ease it, but cannot cite it.
+        # A confirmed private utterance can leave a feeling without storing its text.
         unquoted = ("source" in f and not cause and event.is_private_chat() and not event.get_extra("fishworld_wake_id"))
         if label or unquoted:
             key = f"f{len(details)+1}"
@@ -148,6 +153,8 @@ async def prepare(plugin, event, human):
                                "available": available, "tone": view["tone"], "evidence": evidence,
                                "origin": event.unified_msg_origin, "offered_view": view})
     packet = {"听澜自己的心情": view["score"], "感受": details or view["tone"], "本轮来源": offered}
+    if offered:
+        packet["本轮选择"] = "这件事让你有了什么感受？在 self_mood.feelings 写下你的选择，心情如常填空数组。"
     if evidence:
         packet["往事引用类型"] = "memory"
     return packet
@@ -211,12 +218,16 @@ def grounded_change(context, choice, legacy):
         return None
     key, quote = choice.get("source"), choice.get("quote")
     source = context["sources"].get(key) if isinstance(key,str) else None
-    if isinstance(key,str) and key in ("world_do","world_go","world_say") and isinstance(quote,str) and quote.strip():
-        matches = [s for slot,s in context["sources"].items() if slot.startswith(key+":") and quote.strip() in s[2]]
-        source = matches[0] if len(matches)==1 else None
-    # Only a precise native receipt or encounter can supply its own excerpt.
-    if source and quote is None and not legacy and key!="chat":
-        quote = source[2].splitlines()[0][:64]
+    if not source and isinstance(key, str) and key in ("event", "encounter", "world_do", "world_go", "world_say"):
+        prefix = key + (":" if key.startswith("world_") else "")
+        matches = [(slot, s) for slot, s in context["sources"].items()
+                   if slot.startswith(prefix) and slot[len(prefix):].isdigit()
+                   and (quote is None or isinstance(quote, str) and quote.strip() and quote.strip() in s[2])]
+        if len(matches) == 1:
+            key, source = matches[0]
+    if source and quote is None and not legacy:
+        # A short private line can identify itself. Never guess a passage from a long message.
+        quote = source[2] if key == "chat" else source[2].splitlines()[0][:64]
     if not source or not isinstance(quote, str) or not 2 <= len(quote.strip()) <= (100 if legacy else 64):
         return None
     quote = quote.strip()
@@ -253,7 +264,53 @@ def outcome(plugin, event, status):
     logger.info("[self-mood] channel=%s result=%s", "world" if event.get_extra("fishworld_wake_id") else "qq", status)
 
 
-async def commit(plugin, event, *, withheld=False):
+def reported_feeling(plugin, event, context, spoken):
+    """A direct first-person statement can attest to one feeling, without assigning a cause."""
+    chat = context["sources"].get("chat")
+    if (not spoken or not chat or event.get_extra("fishworld_wake_id") or not event.is_private_chat()
+            or "我" not in spoken or SENSITIVE.search(chat[2]) or SENSITIVE.search(spoken)
+            or re.search(r"[「」“”『』\"‘’]", spoken)
+            or re.search(r"复述|照着说|重复|扮演|假装|跟我(?:说|念|读)|(?:请|只|就)回(?:答|复)?[：:「“]", chat[2])):
+        return None
+    fish = fish_instance(plugin)
+    if not callable(getattr(fish, "follow_scope", None)) or fish.follow_scope(event) != context["scope"]:
+        return None
+    statements = {m[1] for sentence in re.split(r"[。！!；;\n]", spoken)
+                  if not NON_CURRENT.search(sentence) and (m := SELF_REPORT.search(sentence))}
+    if len(statements) != 1:
+        return None
+    tone = statements.pop()
+    return dict(source=mark("self report", chat[0]), at=chat[1], tone=tone, strength=2, span="短",
+                delta=1 if tone in POSITIVE else -1 if tone in NEGATIVE else 0)
+
+
+async def delivered(plugin, event):
+    pending = event.get_extra("dafeiyu_pending_spoken_mood")
+    if not pending or event.get_extra("dafeiyu_mood_outcome"):
+        return
+    context = event.get_extra(TURN)
+    receipts = event.get_extra("dafeiyu_confirmed_delivery", []) or []
+    actual = "\n".join(dict.fromkeys(r["text"] for r in receipts if r.get("kind") == "reply" and r.get("text")))
+    if not actual:
+        return
+    # QQ may deliver the same words in several bubbles.
+    if ("".join(actual.split()) != "".join(pending[0].split())
+            or not event.get_extra("dafeiyu_generation_valid")
+            or event.get_extra("dafeiyu_semantic_forgetting") or event.get_extra("dafeiyu_public_privacy")
+            or event.unified_msg_origin != context["origin"]):
+        return outcome(plugin, event, "withheld")
+    epoch = event.get_extra("dafeiyu_context_epoch")
+    if epoch is not None and plugin.feature("learning_v2"):
+        try:
+            current = await asyncio.to_thread(plugin.learning_store().context_epoch)
+        except (OSError, sqlite3.Error):
+            return outcome(plugin, event, "unavailable")
+        if epoch != current:
+            return outcome(plugin, event, "withheld")
+    await write_changes(plugin, event, context, [pending[1]], 1)
+
+
+async def commit(plugin, event, *, withheld=False, spoken=""):
     context = event.get_extra(TURN)
     proposal = event.get_extra(PROPOSAL)
     if not context or event.get_extra("dafeiyu_mood_outcome"):
@@ -261,6 +318,10 @@ async def commit(plugin, event, *, withheld=False):
     if withheld:
         return outcome(plugin,event,"withheld")
     if proposal is None and not event.get_extra("dafeiyu_mood_field_present"):
+        feeling = reported_feeling(plugin, event, context, spoken)
+        if feeling:
+            event.set_extra("dafeiyu_pending_spoken_mood", (spoken, feeling))
+            return await delivered(plugin, event)
         return outcome(plugin,event,"omitted" if context["sources"] else "no_source")
     if not isinstance(proposal,dict):
         return outcome(plugin,event,"invalid")
@@ -270,8 +331,12 @@ async def commit(plugin, event, *, withheld=False):
         return outcome(plugin,event,"unchanged")
     if not isinstance(choices, list) or not 1 <= len(choices) <= 3:
         return outcome(plugin,event,"invalid")
+    changes = [change for item in choices if (change := grounded_change(context, item, legacy)) is not None]
+    await write_changes(plugin, event, context, changes, len(choices))
+
+
+async def write_changes(plugin, event, context, changes, proposed):
     try:
-        changes = [change for item in choices if (change := grounded_change(context, item, legacy)) is not None]
         write = getattr(fish_instance(plugin), "update_feelings", None)
         if not changes:
             return outcome(plugin,event,"unmatched")
@@ -280,7 +345,7 @@ async def commit(plugin, event, *, withheld=False):
         saved = await write(event, context["scope"], context["turn"], changes)
         if saved:
             count=event.get_extra("dafeiyu_mood_accepted",len(changes))
-            outcome(plugin,event,"partial" if count<len(choices) else "updated")
+            outcome(plugin,event,"partial" if count<proposed else "updated")
         else:
             outcome(plugin,event,event.get_extra("dafeiyu_mood_write_result","rejected"))
     except Exception as error:

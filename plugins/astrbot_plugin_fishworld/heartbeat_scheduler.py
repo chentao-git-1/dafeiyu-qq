@@ -109,18 +109,24 @@ def attach_native_snapshot(request, snapshot, instruction):
 
 
 def native_receipt(tool, result):
+    return bool(native_receipt_text(tool, result))
+
+
+def native_receipt_text(tool, result):
     if getattr(tool, "mcp_server_name", None) != "fish-world" or result is None:
-        return False
+        return ""
     if isinstance(result, dict):
         parts, error, meta = result.get("content", []), result.get("isError"), result.get("_meta")
     else:
         parts, error, meta = getattr(result, "content", []), getattr(result, "isError", False), getattr(result, "meta", None)
     if error or (meta or {}).get("dafeiyu_local_action_notice"):
-        return False
+        return ""
     text = result if isinstance(result, str) else next((
         (p.get("text") if isinstance(p, dict) else getattr(p, "text", "")) for p in (parts or ())
         if (p.get("type") if isinstance(p, dict) else getattr(p, "type", "")) == "text"), "")
-    return bool(isinstance(text, str) and text.strip() and not text.lstrip().lower().startswith(("[e_", "error:", "错误：", "错误:")))
+    if not isinstance(text, str) or text.lstrip().lower().startswith(("[e_", "error:", "错误：", "错误:")):
+        return ""
+    return text.strip()
 
 
 async def tick(plugin, cfg, now):

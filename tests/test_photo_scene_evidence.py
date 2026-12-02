@@ -3,14 +3,92 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, main
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import test_fishworld_followthrough as native
+from data.plugins.dafeiyu_dialogue import fact_check
 from data.plugins.dafeiyu_dialogue.wardrobe import photo_intent, portrait_prompt
 from data.plugins.dafeiyu_dialogue.world_observation import SHANGHAI
+from data.plugins.dafeiyu_dialogue.world_receipts import ledger_for
 
 
 class PhotoSceneEvidence(IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def booked_trip(self):
+        app, _, world = native.app(self.root)
+        app.root = self.root
+        booked = datetime(2026, 10, 15, 14, 26, tzinfo=SHANGHAI).timestamp()
+        clock = self.enterContext(patch("time.time", return_value=booked))
+        tool = native.NS(name="world_go", mcp_server_name="fish-world")
+        ledger_for(app).observe(app.context, native.Event("准备出门"), tool, {"place":"bookshop","by":"taxi"},
+            "好的。14:32 出发：打车到小院书店（15 分钟），14:47 到小院书店。车费 8 贝，还剩 82 贝。\n"
+            "—— 现在 14:26 · 在去小院书店的路上（等出租车），14:47 到", False, booked)
+        # Reopen the actual receipt journal, like the next process handling a QQ request.
+        del app.world_receipts
+        clock.return_value += 180
+        snapshot = world.view()
+        where = {"kind":"trip", "text":"在去小院书店的路上（出租车），14:47 到", "to":{"id":"bookshop","name":"小院书店"}}
+        self.enterContext(patch.object(world, "view", side_effect=lambda: dict(snapshot, where=where,
+            time=datetime.fromtimestamp(clock.return_value, SHANGHAI).isoformat())))
+        return app, world, clock, where
+
+    async def test_departure_receipt_grounds_both_actual_camera_prompt_and_qq_wording(self):
+        app, world, _, _ = self.booked_trip()
+        event, req = await native.prepare(app, world, "看看你")
+        self.assertIn("14:32 出发", req.system_prompt)
+        await fact_check.prepare(app, event, req, {"text":"看看你"})
+        draft = "我在出租车后座上，窗外是山茶街。我把书也带上啦。"
+        checked = await fact_check.wording(app, event, draft)
+        self.assertIn("我还在等出租车", checked)
+        self.assertIn("我把书也带上啦", checked)
+        self.assertNotIn("后座", checked)
+        self.assertNotIn("山茶街", checked)
+        hypothetical = "等我坐在出租车后座上，再给你看看。"
+        self.assertEqual(await fact_check.wording(app, event, hypothetical), hypothetical)
+        drawer = native.draw_fixture(app, self.root)
+        drawer._draw = AsyncMock(return_value="已生成")
+        await native.drawing.DafeiyuDraw.draw_tool(drawer, event, draft, shows_face=True)
+        prompt = drawer._draw.await_args.args[1]
+        self.assertIn("等出租车", prompt)
+        self.assertIn(native.LOOKS[world.worn], prompt)
+        self.assertNotIn("后座", prompt)
+        self.assertNotIn("山茶街", prompt)
+        self.assertTrue(drawer._draw.await_args.kwargs["shows_face"])
+
+    async def test_boarding_requires_fresh_state_and_scene_photo_uses_outward_camera(self):
+        app, world, clock, where = self.booked_trip()
+        clock.return_value += 175  # 14:31:55
+        event, _ = await native.prepare(app, world, "看看你那边")
+        clock.return_value += 10  # Cross the scheduled departure before the shutter.
+        where["text"] = "在去小院书店的路上（等出租车），14:47 到"
+        drawer = native.draw_fixture(app, self.root)
+        drawer._draw = AsyncMock(return_value="已生成")
+        await native.drawing.DafeiyuDraw.draw_tool(drawer, event, "车窗外的山茶街，听澜正脸自拍", shows_face=True)
+        args = drawer._draw.await_args
+        self.assertIn("等出租车", args.args[1])
+        self.assertNotIn("山茶街", args.args[1])
+        self.assertNotIn("自拍", args.args[1])
+        self.assertFalse(args.kwargs["shows_face"])
+        where["text"] = "在去小院书店的路上（出租车），14:47 到"
+        event, _ = await native.prepare(app, world, "给我一张自拍")
+        worn, reason = await app.photo_before_draw(event)
+        self.assertFalse(reason)
+        self.assertIn("后座", portrait_prompt("我坐在出租车后座上", worn))
+        self.assertFalse(worn["waiting_for"])
+
+    async def test_paid_trip_to_another_destination_does_not_change_current_ride(self):
+        app, world, _, where = self.booked_trip()
+        where.update(text="在去花市的路上（公交），14:35 到", to={"id":"flowers", "name":"花市"})
+        event, _ = await native.prepare(app, world, "给我一张自拍")
+        worn, reason = await app.photo_before_draw(event)
+        self.assertFalse(reason)
+        self.assertTrue(worn["in_vehicle"])
+        self.assertFalse(worn["waiting_for"])
+
     async def test_work_photo_uses_same_state_read_for_action_and_outfit(self):
         with TemporaryDirectory() as folder:
             app, _, world = native.app(Path(folder))

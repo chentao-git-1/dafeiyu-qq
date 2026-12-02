@@ -393,11 +393,13 @@ class DafeiyuDraw(Star):
                     intent["previous_prompt"], event.message_str or "", prompt
                 )
             if wardrobe:
-                if not (prompt or "").strip():
+                if not (prompt or "").strip() and not wardrobe.get("scene_only"):
                     view=flow.get("view") or {}
                     place=(flow.get("facts") or {}).get("你在") or view.get("text")
                     prompt="陈听澜在"+str(place)[:100]+"的生活照" if place else "陈听澜此刻的生活照"
                 prompt=controller.verified_portrait_prompt(prompt,wardrobe)
+                if wardrobe.get("scene_only"):
+                    shows_face=False
                 presentation="story_photo"
             result = await self._draw(event, prompt,presentation or 'story_photo',
                                       shows_face=shows_face, requested_pose=requested_pose)

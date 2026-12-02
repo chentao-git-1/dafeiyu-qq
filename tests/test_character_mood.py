@@ -131,8 +131,8 @@ class CharacterMood(unittest.IsolatedAsyncioTestCase):
         await followthrough.begin(self.plugin, event, request, {"text": text}, [], self.plugin.identity(event))
         return event, request
 
-    async def finish(self, event, proposal=None, *, quiet=False, delivery=None):
-        reply = "" if quiet else "我听到了。"
+    async def finish(self, event, proposal=None, *, quiet=False, delivery=None, reply="我听到了。"):
+        reply = "" if quiet else reply
         obj = {"reply": reply, "claims": [], "learning": empty_learning(), "focus": ["social"], "expression": "chat"}
         if quiet:
             obj["fishworld"] = {"share": "quiet"}
@@ -461,6 +461,67 @@ class CharacterMood(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.fish.store.data["self_mood"])
         technical, _ = await self.begin("测试", auto=True, fishworld_manual_test=True)
         self.assertIsNone(technical.get_extra(self_mood.TURN))
+
+    async def test_own_spoken_feeling_requires_matching_private_delivery(self):
+        line = "本来约好来看花，刚刚才忙完"
+        spoken = "嗯，我有一点委屈。你现在有空吗？"
+        event, req = await self.begin(line, ident="late-to-the-garden")
+        self.assertIn("本轮选择", req.system_prompt)
+        await self.finish(event, reply=spoken)
+        self.assertIsNone(self.fish.store.data["self_mood"])
+        event.set_extra("dafeiyu_confirmed_delivery", [{"kind":"reply", "text":"嗯，我有一点委屈。"},
+                                                     {"kind":"reply", "text":"你现在有空吗？"}])
+        await Dialogue.sync_confirmed_history(self.plugin, event)
+        await Dialogue.sync_confirmed_history(self.plugin, event)
+        row = self.fish.store.data["self_mood"]
+        self.assertEqual(len(row["seen"]), 1)
+        item = row["feelings"][0]
+        self.assertEqual((item["tone"], item["span"], item["cause"]), ("委屈", "短", {}))
+        self.assertNotIn(line, self.fish.path.read_text(encoding="utf-8"))
+        self.assertNotIn(spoken, self.fish.path.read_text(encoding="utf-8"))
+        self.fish.store = StateStore(self.fish.path, time.time())
+        _, next_req = await self.begin("一起去走走吗")
+        self.assertIn("委屈", next_req.system_prompt)
+
+    async def test_empty_choice_privacy_and_other_peoples_words_stay_unchanged(self):
+        for i, (draft, choice, flags, actual) in enumerate([
+            ("我有点生气了。", {"feelings":[]}, {}, None),
+            ("我有点生气了。", [], {}, None),
+            ("我有点生气了。", None, {"dafeiyu_semantic_forgetting":True}, None),
+            ("我有点生气了。", None, {"group":True, "session":"33", "dafeiyu_group_contract":True}, None),
+            ("我有点生气了。", None, {}, "我听到了。"),
+            ("如果你忘了，我有点生气。", None, {}, None),
+            ("她说：“我有点生气。”", None, {}, None),
+            ("我不生气。", None, {}, None),
+        ]):
+            with self.subTest(i=i):
+                event, _ = await self.begin("下午的事想告诉你", **flags)
+                await self.finish(event, choice, reply=draft)
+                event.set_extra("dafeiyu_confirmed_delivery", [{"kind":"reply", "text":actual or draft}])
+                await Dialogue.sync_confirmed_history(self.plugin, event)
+                self.assertIsNone(self.fish.store.data["self_mood"])
+
+    async def test_source_shortcuts_use_a_unique_verified_event_or_an_entire_short_message(self):
+        text = "一会儿一起去逛书店吧"
+        event, _ = await self.begin(text)
+        await self.finish(event, {"feelings":[{"source":"chat","tone":"期待","strength":3,"delta":2}]})
+        self.assertEqual(self.score(event), 52)
+        note = {"id":"a"*64, "received":time.time(), "text":"小院的书市提前收摊"}
+        other = dict(note, id="b"*64, text="夜市今天照常开放")
+        choice = {"source":"event", "tone":"扫兴","strength":3,"delta":-2}
+        for events, feelings, status in [
+            ([note, other], [choice], "unmatched"),
+            ([note, other], [dict(choice, quote="凭空编的原文")], "unmatched"),
+            ([note], [choice], "updated"),
+            ([note, other], [dict(choice, quote="书市提前收摊")], "duplicate"),
+        ]:
+            event, _ = await self.begin("世界通知", auto=True, events=events)
+            await self.finish(event, {"feelings":feelings}, quiet=True)
+            self.assertEqual(event.get_extra("dafeiyu_mood_outcome"), status)
+        self.assertEqual(self.score(event), 50)
+        event, _ = await self.begin("本周的安排" * 20)
+        await self.finish(event, {"feelings":[dict(choice, source="chat")]})
+        self.assertEqual(event.get_extra("dafeiyu_mood_outcome"), "unmatched")
 
     async def test_scope_and_read_only_command(self):
         owner, _ = await self.begin("/心情")

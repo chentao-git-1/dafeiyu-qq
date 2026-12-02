@@ -1,4 +1,5 @@
 """Replay a bound heartbeat and its authorized request tools without any FishWorld transport."""
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime
 from types import SimpleNamespace
@@ -114,6 +115,52 @@ class HeartbeatTravel(unittest.IsolatedAsyncioTestCase):
         self.now += 61
         await self.execute(event, request, "world_go", place="library", by="walk")
         self.assertEqual(len(self.charges),1)
+
+    async def test_instant_action_completion_and_next_idle_do_not_repeat_after_reload(self):
+        self.config.update(event_kinds=["done"], wake_kinds=["done"])
+        self.location = "家"
+        await self.bind()
+        event, request = await self.wake(unified=True)
+        client = self.action_client.call_tool_with_reconnect
+        client.return_value = CallToolResult(content=[TextContent(type="text", text="好的，你倒杯热水喝：手心暖了。\n—— 现在 12:00 · 在家")])
+        results = await asyncio.gather(*(self.execute(event, request, "world_do", id="hot-water") for _ in range(4)))
+        self.assertEqual(sum(not actions.is_local(r) for r in results), 1)
+        await self.finish(event, {})
+        self.plugin = self.load()
+        self.now += 90
+        self.feed.items = [{"kind":"done", "text":"倒杯热水喝", "t":int(self.now * 1000)}]
+        completion, request = await self.wake(unified=True)
+        self.assertNotEqual(event.get_extra("fishworld_wake_id"), completion.get_extra("fishworld_wake_id"))
+        self.assertTrue(completion.get_extra("fishworld_completion_signals"))
+        self.assertTrue(actions.is_local(await self.execute(completion, request, "world_do", id="hot-water")))
+        await self.finish(completion, {})
+        self.now += 215
+        idle, request = await self.wake()
+        self.assertFalse(idle.get_extra("fishworld_completion_signals"))
+        self.assertTrue(actions.is_local(await self.execute(idle, request, "world_do", id="hot-water")))
+        self.assertEqual(client.await_count, 1)
+        self.assertFalse(actions.is_local(await self.execute(idle, request, "world_do", id="read")))
+        self.qq_send.assert_not_awaited()
+
+    async def test_instant_action_uses_real_receipt_and_allows_a_deliberate_repeat(self):
+        await self.bind()
+        event, request = await self.wake(unified=True)
+        client = self.action_client.call_tool_with_reconnect
+        client.return_value = CallToolResult(content=[TextContent(type="text", text="你现在不能倒水。")])
+        await self.execute(event, request, "world_do", id="hot-water")
+        client.return_value = CallToolResult(content=[TextContent(type="text", text="好的，你又倒杯热水喝。")])
+        await self.execute(event, request, "world_do", id="hot-water")
+        self.assertEqual(client.await_count, 2)
+        await self.finish(event, {})
+        _, owner = self.plugin._make_event("再倒一杯")
+        owner.set_extra("fishworld_wake_id", None)
+        request = ProviderRequest(prompt=owner.message_str, func_tool=self.tools)
+        await self.plugin.heartbeat_admit(owner, request)
+        self.assertFalse(actions.is_local(await self.execute(owner, request, "world_do", id="hot-water")))
+        self.now += 605
+        later, request = await self.wake()
+        self.assertFalse(actions.is_local(await self.execute(later, request, "world_do", id="hot-water")))
+        self.assertEqual(client.await_count, 4)
 
     async def test_expired_snapshot_and_attributed_speech_do_not_block_a_journey(self):
         await self.bind()

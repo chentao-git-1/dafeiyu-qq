@@ -10,7 +10,7 @@ from astrbot.api import logger
 from astrbot.core.agent.run_context import ContextWrapper
 
 from . import live_progress as progress, peer_history as peers
-from . import action_continuity
+from . import action_continuity, transit_scene
 from .route_receipts import ROUTE, current_route, fish_tool
 from .world_activity import FLOW, add_packet, raw_text
 from .world_observation import SHANGHAI, binding_scope
@@ -187,13 +187,15 @@ async def view_for(plugin, event, check):
     for carrier in (() if check.get("dirty") else (event.get_extra(FLOW) or {}, event.get_extra(ROUTE) or {})):
         view = carrier.get("view")
         if carrier.get("scope") == check["scope"] and view and "activities" in view and progress.fresh(view, now):
+            view = transit_scene.with_departure(plugin, event, view, now)
             check.update(view=view, view_read=True)
             return view
     check["view_read"] = True
     check["view_reads"] += 1
     plugin.review_stats["live_state_reads"] += 1
     view = await current_route(plugin.context, event, check["scope"], details=True)
-    check["view"] = view if bound(plugin,event,check) and progress.fresh(view, time.time()) else None
+    check["view"] = (transit_scene.with_departure(plugin, event, view, time.time())
+                     if bound(plugin,event,check) and progress.fresh(view, time.time()) else None)
     return check["view"]
 
 
@@ -248,6 +250,8 @@ async def prepare(plugin, event, req, source):
 
 def compact(view, focus):
     result = {k:view[k] for k in ("time", "kind", "text") if view.get(k)}
+    if view.get("waiting_for"):
+        result["当前行程"] = transit_scene.waiting_text(view)
     if focus in ("trip_time","home_time") and progress.arrival_time(view,focus) is not None:
         result["arrive"] = view["arrive"]
     if focus not in ("place", "trip_time", "home_time"):
