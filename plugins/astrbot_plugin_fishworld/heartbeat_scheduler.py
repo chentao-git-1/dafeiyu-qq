@@ -9,12 +9,11 @@ import time
 
 from astrbot.core.agent.mcp_client import MCPTool
 
+from . import heartbeat_pace
 from .core import BEIJING, COMPLETION_KINDS, MAX_SEEN, has_wake_quota, in_quiet_hours
+from .heartbeat_pace import INTERVAL
 from .heartbeat_world import EXCERPT_LIMIT, overview_minute, overview_text, read_overview, sleeping, unread, unread_rows
 from .plans import missed_plans, select_plans
-
-
-INTERVAL = 300
 
 
 def active(cfg, state):
@@ -160,8 +159,10 @@ async def tick(plugin, cfg, now):
 
     agent, notify = store.choose(cfg, now)
     due, signals = [], []
+    waiting = heartbeat_pace.waiting(record.get("pace"), now)
     if plugin._uses_plans(cfg) and plugin._plan_can_wake(cfg, now):
-        idle_opportunity = new_slot and has_wake_quota(state["idle_count"], cfg["max_idle_wakes_per_day"])
+        idle_opportunity = (new_slot and not waiting
+                            and has_wake_quota(state["idle_count"], cfg["max_idle_wakes_per_day"]))
         due, signals = select_plans(
             state["world_plans"], state["pending"], now, joining=bool(agent) or idle_opportunity,
             wake_kinds=cfg["wake_kinds"] & cfg["event_kinds"], wake_rows=agent,
@@ -198,24 +199,45 @@ async def tick(plugin, cfg, now):
     live_message = (record.get("pending_count", False)
                     or has_count_only and not record.get("count_seen", False))
     missed = missed_plans(state["world_plans"], now) if plugin._uses_plans(cfg) else []
-    idle = not (agent or notify or due or inbox or live_message)
+    signals.extend(row for row in state["pending"] if row["item"]["kind"] in COMPLETION_KINDS
+                   and row["item"]["kind"] not in cfg["event_kinds"])
+    idle = not (agent or notify or due or missed or inbox or live_message or (waiting and signals))
     reason = ""
     if result is None or observed < plugin.next_delivery:
         reason = "failed"
     elif sleeping(result):
         reason = "sleeping"
+        record.pop("pace", None)
     elif plan_in_progress:
         reason = "busy"
     elif in_quiet_hours(cfg["quiet_start"], cfg["quiet_end"], observed):
         reason = "quiet"
-    elif (not has_wake_quota(state["wake_count"], cfg["max_wakes_per_day"]) or
-          (idle and not has_wake_quota(state["idle_count"], cfg["max_idle_wakes_per_day"]))):
+    elif not has_wake_quota(state["wake_count"], cfg["max_wakes_per_day"]):
         reason = "quota"
-    record = dict(scope=scope, at=observed, slot=slot, status=reason or "observed", inbox=inbox,
-                  offered=offered, pending_count=live_message and not inbox,
-                  unconfirmed_wake=record.get("unconfirmed_wake"),
-                  seen=record.get("seen", []), count_only=has_count_only, count_seen=has_count_only and record.get("count_seen", False))
+    previous_inbox = record["inbox"]
+    record.update(at=observed, slot=slot, status=reason or "observed", inbox=inbox,
+                  offered=offered, pending_count=live_message and not inbox, count_only=has_count_only,
+                  count_seen=has_count_only and record.get("count_seen", False))
     state["heartbeat"] = record
+    if not reason:
+        # A native read may have consumed new speech even if the notebook fails to open next.
+        if len(inbox) != len(previous_inbox) or has_count_only:
+            plugin._save()
+        heartbeat_pace.observe(record, result, observed)
+        task_prompt, tasks = plugin.heartbeat_prompt_for(binding, observed, cfg)
+        p0 = {task["p0_key"]: task["due"] for task in tasks if "p0_key" in task}
+        # Anchor dates at observation, but keep new/due tasks pending until a turn accepts them.
+        presented = set(record.get("p0_seen", ())).intersection(p0)
+        record.update(p0=p0, p0_seen=sorted(presented))
+        last_seen = record.get("p0_seen_at", 0)
+        urgent = bool(p0.keys() - presented) or any(
+            due_at is not None and last_seen < due_at <= observed for due_at in p0.values())
+        idle = idle and not urgent
+        if idle and record.get("pace") and not record.get("unconfirmed_wake"):
+            reason = "continuing"
+        elif idle and not has_wake_quota(state["idle_count"], cfg["max_idle_wakes_per_day"]):
+            reason = "quota"
+    record["status"] = reason or "observed"
     plugin._save()
     if reason:
         if reason != "busy":
@@ -224,8 +246,7 @@ async def tick(plugin, cfg, now):
 
     # The wake list controls urgency. Ordinary subscribed events join the
     # private world turn without implicitly forwarding them to the owner's QQ.
-    signals.extend(row for row in state["pending"] if row["item"]["kind"] in COMPLETION_KINDS
-                   and row["item"]["kind"] not in cfg["event_kinds"])
     batch = list({row["id"]: row for row in (*agent, *notify, *signals)}.values())
-    plugin._dispatch(cfg, observed, batch, idle=idle, due=due, missed=missed, heartbeat=(result, record))
+    plugin._dispatch(cfg, observed, batch, idle=idle, due=due, missed=missed,
+                     heartbeat=(result, record, task_prompt, tasks))
     plugin.delivery_failures = 0

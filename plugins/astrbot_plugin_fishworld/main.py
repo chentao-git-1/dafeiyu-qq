@@ -373,10 +373,11 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
         prompt = wake_prompt(rows, idle=idle, test=test, scheduled=bool(due),
                              free_time=idle and (self._uses_plans(cfg) or bool(cfg["activity_interval_seconds"])),
                              manual=manual, now=now)
-        binding = self.store.data["binding"]
         if heartbeat is not None:
-            result, record = heartbeat
-            task_prompt, tasks = self.heartbeat_prompt_for(binding, now, cfg)
+            result, record, task_prompt, tasks = heartbeat
+            if record.get("pace"):
+                until = datetime.fromtimestamp(record["pace"]["until"], BEIJING)
+                prompt += f"\n按上次的打算和世界进度，原本预计到北京时间 {until:%m-%d %H:%M} 再拿主意。看看这次的消息或变化，再决定是否接着做自己的事。"
             if record.get("pending_count") and not record.get("inbox"):
                 prompt += "\n本次或先前的世界概况显示有未读，但没有附带完整原话。需要回应时，先核对鱼友和原文。"
             if record.get("unconfirmed_wake"):
@@ -742,7 +743,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             if valid:
                 self._acknowledge_heartbeat(event, snapshot)
             try:
-                self.heartbeat_finish(event)
+                self.heartbeat_finish(event, accepted=valid)
             finally:
                 state = self.store.data
                 state["busy"] = None
@@ -961,7 +962,8 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
         elif heartbeat_scheduler.active(cfg, state):
             record = state.get("heartbeat") or {}
             outcomes = {"sleeping": "睡眠", "quota": "额度用尽", "quiet": "免打扰", "failed": "无法交付或读取",
-                        "observed": "已观察", "unavailable": "请求已过期或工具不可用", "busy": "上一轮仍在处理", "dispatched": "已唤醒"}
+                        "observed": "已观察", "continuing": "已观察，沿用上次打算", "unavailable": "请求已过期或工具不可用",
+                        "busy": "上一轮仍在处理", "dispatched": "已唤醒"}
             schedule = "每 5 分钟观察鱼世界，清醒且有额度时可自主行动"
             if record.get("scope") == [state["binding"]["umo"], state["key_hash"]] and record.get("at"):
                 schedule += f"\n最近心跳：{stamp(record['at'])}，{outcomes.get(record.get('status'), '已观察')}"
