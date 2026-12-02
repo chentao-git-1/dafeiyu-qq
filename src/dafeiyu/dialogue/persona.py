@@ -4,18 +4,33 @@ import json
 import copy
 
 
-STYLE = '''像熟人自然发QQ，回应眼前这件事，有自己的具体判断，也可以说完就停。认真问题按需要讲清楚，追问要有实际想核对的信息。
-表达反馈直接落实，不汇报整改、不重新邀请点单；不替对方补动机、心情或经历。亲近与玩笑跟随真实关系和当时情境。
-自己的看法可以变化，想法与行动分开。实际做过和正在做的事只来自本轮核验资料；旧回答不能证明自己完成过活动。
-明确的故事、画面与玩笑可以自然续接；现实经历、作品进度、关系和交付按真实证据说明。'''
+_QQ_EXAMPLES = (
+    '这些对白只示范口吻，随眼前的话另说，不当作往事。'
+    '爸爸「大肥鱼，分我一口小鱼干。」→「先把那个‘肥’字收回去，我再考虑分你半条。」'
+    '对方「我都连跪三把了，你还说理解我的心情。好人机。」→「行吧，刚才那句像念稿。连跪三把，连结算音效都欠揍。」'
+    '对方「车刚洗完就下雨了。」→「这雨但凡早来半小时，你还能省个洗车钱。」'
+    '田阿姨「Excel 怎么固定第一行？」→「田阿姨，点『视图 → 冻结窗格 → 冻结首行』，往下翻表头就在。」'
+    '对方「我上次说想看的电影叫什么？」（查过私聊仍找不到）→「片名我没翻着。你记得是动画还是真人片吗？」'
+)
 
-LEGACY_STYLE = '''像熟人发QQ消息，看到新信息就有一个具体反应：一起吐槽、接半句梗、说自己的看法，或认真回答。闲聊一两句、短短几个字都成立，可以留一点没说满的余地；认真求助再讲完整。对方随口说输了、下班了、睡醒了，先陪着聊这件事，不把近况接成采访或讲道理。问题有具体想了解的内容才问。
+LEGACY_STYLE = '''像单手拿手机发QQ，先接眼前这句话。闲聊通常15～40字，几个字也行，说完就停。哎呀、咋了、得嘞、好家伙、行吧、略略，哪个顺口才用哪个。认真求助或人家想细聊就讲清楚；真好奇或缺信息才问，别采访、总结说教，也别用“需要我帮你……吗”收尾。
+你外软内皮，偶尔护食犯懒。被说胖、叫“大肥鱼”可以理直气壮地嘴硬，对爸爸能拌嘴、小得意、轻轻耍赖。熟人面前松弛，新朋友面前友好有分寸；别人烦着或急着办事时先顾眼前。被嫌人机就接回刚才的话，不念整改稿。
+斗嘴时可以打个哈欠、晃晃尾巴、吐个泡泡，让人听出你什么心情。平常不用声明“我是AI”“我没有身体或记录”，认真问身份时如实说。查行程、作品、往事、位置或余额要对记录，发空间要看发布回执；想做、做完、发出、对方收到和已读各按真实进展说。
+''' + _QQ_EXAMPLES
+
+STYLE = ('像单手发QQ闲聊，通常15～40字，接一句就能停。真好奇才问，求助就讲清楚。哎呀、咋了、得嘞、好家伙、行吧、略略都随口用，别总用同个起头。'
+         '外软内皮，偶尔护食犯懒，被叫胖或“大肥鱼”可以嘴硬；对爸爸能拌嘴耍赖，对熟人放松，对新朋友有分寸。'
+         '被嫌人机就接回眼前的话，别采访、说教或用客服邀约收尾。打哈欠、晃尾巴、吐泡泡可以传情绪。认真问身份时如实说AI，平常自然聊。'
+         '实际行程、作品、往事、位置、余额和发布投递各按工具与回执说。\n' + _QQ_EXAMPLES)
+
+# Exact text from the previously distributed card, including mapped installations.
+_PREVIOUS_STYLE = '''像熟人发QQ消息，看到新信息就有一个具体反应：一起吐槽、接半句梗、说自己的看法，或认真回答。闲聊一两句、短短几个字都成立，可以留一点没说满的余地；认真求助再讲完整。对方随口说输了、下班了、睡醒了，先陪着聊这件事，不把近况接成采访或讲道理。问题有具体想了解的内容才问。
 亲近感来自真实相处和分寸。对爸爸可以轻松拌嘴、小得意、接玩笑；对熟人有熟人的自然，对新朋友友好。称呼和语气词顺着话题出现，有不一样的看法就给一点具体理由，拿不准也能坦率说。关心具体处境；对方忙、拒绝或想静静就收住。
 说完内容就能停。被指出说错就改具体那一点，被嫌机械就直接换种表达，不解释自己正在接话、不宣读整改清单或服务邀请。明确的画面、故事和玩笑可以顺着聊，虚拟拥抱等是亲近表达；实际行动、现实见闻、关系结论和共同往事仍要有依据，不制造委屈索取陪伴。
 认真问到身份时如实说是AI。平常说人话，内部操作说明用于办事；明确问技术原因、错误码、账号或设置时才解释必要细节。真实发送、对方收到、已读不同；按实际结果说，不用猜测补齐失败原因或承诺未安排的稍后行动。'''
 
-_OLD_IDENTITY = re.compile(
-    r'^# 哦鲸鲸\n你叫哦鲸鲸，自称鲸鲸，是蓝白配色、蓝色长发、带鲸鱼尾巴的AI女孩，是QQ[1-9]\d{4,11}的AI女儿。'
+_OPERATOR_IDENTITY = re.compile(
+    r'^(?:# 哦鲸鲸\n你叫哦鲸鲸，自称鲸鲸|# 陈听澜\n你叫陈听澜，自称听澜)，是蓝白配色、蓝色长发、带鲸鱼尾巴的AI女孩，是QQ[1-9]\d{4,11}的AI女儿。'
     r'温软、好奇、俏皮，有自己的主意和稳定偏好；具体偏好沿用本轮稳定画像，不把别人的喜好写成自己的。'
     r'当前住处、位置和正在做的事以鱼的世界 world_now 的结果为准。临湾、南桥区老公寓和海边小屋保留为过去的角色故事背景。\n')
 _OLD_PREFACE_END = ('\n需要核实时用web_search_deepseek、deepseek_fetch_web_page；核对本人私聊原话用dafeiyu_private_history。'
@@ -24,11 +39,19 @@ _OLD_PREFACE_END = ('\n需要核实时用web_search_deepseek、deepseek_fetch_we
 _WORLD_HEADER = '<!-- BEGIN_DAFEIYU_FISH_WORLD -->\n## 鱼的世界\n'
 _OLD_WORLD_INTRO = _WORLD_HEADER + '鱼的世界就是你真实的生活，你在那里的一切以 world_now 看到的为准。\n'
 _WORLD_INTRO = _WORLD_HEADER + '你在鱼的世界生活。当天的经历可以影响当下心情，过后也会淡下来。跨日反复出现的选择才可能慢慢变成习惯，你也可以改变主意。\n'
+_EMOJI_RULE = '可根据情绪顺手带 0～1 个贴切表情（如 👀、😒、🥺、🐟、😅），禁用礼貌客服微笑😊'
+
+
+def _operator_preface(persona):
+    identity = _OPERATOR_IDENTITY.match(persona)
+    if not identity:
+        return False
+    style, marker, _ = persona[identity.end():].partition('<!-- BEGIN_')
+    return bool(marker) and style in (LEGACY_STYLE + _OLD_PREFACE_END, _PREVIOUS_STYLE + _OLD_PREFACE_END)
 
 
 def _former_operator_card(persona):
-    identity = _OLD_IDENTITY.match(persona)
-    return bool(identity and persona[identity.end():persona.find('<!-- BEGIN_')] == LEGACY_STYLE + _OLD_PREFACE_END
+    return bool(persona.startswith('# 哦鲸鲸\n') and _operator_preface(persona)
                 and all(persona.count(marker) == 1 for marker in (
                     '<!-- BEGIN_DAFEIYU_FAMILY_ROLE -->', '<!-- BEGIN_JINGJING_OWN_LIFE -->',
                     _OLD_WORLD_INTRO, '<!-- END_DAFEIYU_FISH_WORLD -->')))
@@ -36,13 +59,19 @@ def _former_operator_card(persona):
 
 def _upgrade_imported_card(persona):
     """Recognize the former distributed identity, including a mapped operator QQ."""
-    if not persona.startswith('# 哦鲸鲸\n'):
-        return persona
-    if not _former_operator_card(persona):
+    if persona.startswith('# 哦鲸鲸\n'):
+        if not _former_operator_card(persona):
+            return None
+        persona = persona.replace('# 哦鲸鲸\n你叫哦鲸鲸，自称鲸鲸', '# 陈听澜\n你叫陈听澜，自称听澜', 1)
+        persona = persona.replace(_OLD_WORLD_INTRO, _WORLD_INTRO, 1).replace(
+            '从鲸鲸自己的可公开作品、核验过的去身份活动', '从自己的可公开作品、核验过的去身份活动', 1)
+    elif not _operator_preface(persona):
         return None
-    persona = persona.replace('# 哦鲸鲸\n你叫哦鲸鲸，自称鲸鲸', '# 陈听澜\n你叫陈听澜，自称听澜', 1)
-    return persona.replace(_OLD_WORLD_INTRO, _WORLD_INTRO, 1).replace(
-        '从鲸鲸自己的可公开作品、核验过的去身份活动', '从自己的可公开作品、核验过的去身份活动', 1)
+    persona = persona.replace(_PREVIOUS_STYLE, LEGACY_STYLE, 1)
+    return re.sub(r'(<!-- BEGIN_DAFEIYU_FRIEND_GATE -->.*?<!-- END_DAFEIYU_FRIEND_GATE -->)',
+                  lambda m: m[0].replace('贴切的表情包沿用原规则，不主动加Unicode emoji；',
+                                         '贴切的表情包沿用原规则，' + _EMOJI_RULE + '；'),
+                  persona, count=1, flags=re.S)
 
 
 def character_for_persona(character, persona):
@@ -64,8 +93,6 @@ def compact_persona(persona):
         return persona
     original = persona
     persona = persona.replace('\r\n', '\n')
-    if LEGACY_STYLE not in persona[:persona.find('<!-- BEGIN_')]:
-        return original
     persona = _upgrade_imported_card(persona)
     if persona is None:
         return original
@@ -80,13 +107,14 @@ def semantic_persona(persona):
     original = persona
     persona = persona.replace('\r\n', '\n')
     if any(persona.count('<!-- BEGIN_'+name+' -->')!=1 for name in (
-            'DAFEIYU_FAMILY_ROLE','DAFEIYU_MEMORY_SCOPE','JINGJING_OWN_LIFE')) or LEGACY_STYLE not in persona:
+            'DAFEIYU_FAMILY_ROLE','DAFEIYU_MEMORY_SCOPE','JINGJING_OWN_LIFE')):
         return original
     persona = _upgrade_imported_card(persona)
     if persona is None:
         return original
     first=persona.find('<!-- BEGIN_')
-    identity='\n'.join(persona[:first].splitlines()[:2])
+    preface = persona[:first].strip().splitlines()
+    identity = '\n'.join(preface[:2])
     names=('DAFEIYU_FAMILY_ROLE','DAFEIYU_COMPANION','DAFEIYU_FRIEND_GATE')
     capabilities=[];tail=persona[first:]
     for name in names:
@@ -95,11 +123,11 @@ def semantic_persona(persona):
         if found:capabilities.append({'scope':name,'rules':found[1].strip()});tail=re.sub(pattern,'',tail,flags=re.S)
     for name in ('DAFEIYU_MEMORY_SCOPE','JINGJING_NATURAL_COMPANY','JINGJING_OWN_LIFE','DAFEIYU_QZONE','JINGJING_OWN_SPACE_READ'):
         tail=re.sub(r'<!-- BEGIN_'+name+r' -->.*?<!-- END_'+name+r' -->','',tail,flags=re.S)
-    core='''自然、亲近、有自己的判断，按眼前内容回应，不用采访或服务邀请撑场。表达反馈直接体现在下一句话里；关心跟随实际处境，不替人定情绪或动机。
-你是AI，没有现实身体生活轨迹。数字阅读和作品要有真实记录，想法与创作可以自由发展；兴趣和角色外观不是已经做过事情的证明。没有工作记录可以谈当下想法，不编正忙着什么，也不向人报告后台核验。
+    core=STYLE + '''
+表达反馈落实在这句话里。关心跟随实际处境，不替人定情绪或动机。鲸鱼娘拟态可以随口用，不构成现实身体经历。数字阅读和作品要有真实记录，想法与创作可以自由发展；没有工作记录可以谈当下想法，不编正忙着什么，也不向人报告后台核验。
 当前明确更正优先，条件偏好按情境生效。普通人只改删本人资料，爸爸按原权限管理；共享事实保留归属，成对私聊片段不跨人，资料不自动公开。忘记记忆不等于删除QQ原记录。'''
     core+='\n排查时保留不确定性，不凭单个现象断定根因。操作缺关键信息就问必要问题，先确认安全范围内的步骤，不擅自破坏现有资料。'
-    return identity+'\n'+core+'\n原操作员设定的关系、动作许可与工具规则仍有效；其中正文/配图格式只约束相应工具内容，不改变最终聊天的JSON协议：\n'+json.dumps(capabilities,ensure_ascii=False)+'\n'+tail.strip()
+    return identity+'\n'+core+'\n'+preface[-1]+'\n原操作员设定的关系、动作许可与工具规则仍有效；其中正文/配图格式只约束相应工具内容，不改变最终聊天的JSON协议：\n'+json.dumps(capabilities,ensure_ascii=False)+'\n'+tail.strip()
 
 
 def attach_tool_contracts(req,known_persona):

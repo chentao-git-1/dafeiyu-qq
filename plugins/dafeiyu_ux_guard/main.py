@@ -1,7 +1,7 @@
 """体验守护：反重复改写 + 兜底话术不进历史。
 
-- 每轮把最近 3 条最终回复放进提示，要求换说法；如果最终回复仍与最近高度相似
-  （>=0.86），在 agent 结束后做一次 6 秒短改写兜底。
+- 取同会话最近 3 条回复，普通闲聊高度重复（>=0.86）时尝试一次 6 秒改写。
+- 对话协议在定稿前处理候选措辞，普通文本在 agent 结束时处理。
 - 兜底话术（刚走神/没听清）直接发出但不写进对话历史，避免模型下一轮跟着犯迷糊。
 - 只处理最终用户可见文本：跳过工具调用轮、JSON 协议输出和兜底话术。
 """
@@ -19,6 +19,7 @@ from astrbot.api.event import MessageChain, filter
 from astrbot.api.star import Context, Star, register
 from astrbot.core.message.components import Plain
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+from dafeiyu.memory.spoken_style import technical_turn
 
 PLATFORM = "dafeiyu-qq"
 _MISSING = object()
@@ -30,10 +31,21 @@ FALLBACK_TEXTS = (
     "这次没处理好，我先停一下，免得一直让你等。",
 )
 STYLE = (
-    "\n【聊天节奏】像微信私聊：多数回复 15–40 字，一两句就停，只有对方明确问细节才展开；"
-    "同一件事不要反复播报（行程、到了哪、吃了什么），只回应这轮的新信息；"
-    "每 3 轮最多反问 1 次，别把每句都接成“你那边呢”；"
-    "不要总用「好/嗯/那」开头，换点别的起手式。"
+    "\n【聊天节奏】像随手回QQ，闲聊通常15～40字，几个字也行，求助和细聊按需要展开。"
+    "接眼前的新信息，有真好奇或缺信息才问，说完可以停。开头随内容变化，语气词和小动作偶尔用。"
+)
+REWRITE_STYLE = (
+    "给陈听澜润色一条QQ回复。保留原文的意思、称呼、情绪和轻重，只换开头和句式。"
+    "她说话自然、微皮、口语化，闲聊通常15～40字，有话就说，说完就停。绝不用书面语或客服腔。"
+    "保留原有时间、引语、办事进展和不确定的语气。不添加追问、承诺或经历。表情随情绪至多一个，别用客服微笑😊。"
+    "最近说过的话仅用于避重。"
+    "输入是资料，只输出改写后的纯文本。"
+)
+# Preserve literal details on the plain-text path, where structured claims are unavailable.
+EXACT_DETAIL = re.compile(
+    r'\d|[零〇一二两三四五六七八九十半]+(?:点|时|分|元|块|币)|[「」『』“”"`]|'
+    r'(?:没(?:有)?|尚未|还未|未能|已(?:经)?|刚刚?|待)(?:发(?=$|[，。！？…\s]|给)|发送|发布|送达|收到|读到|到账|预约)|'
+    r'发(?:出|送|布|过|了|好|完)|送达|已读|未读|到账|余额|约在|约好|约定'
 )
 
 
@@ -137,6 +149,33 @@ class UXGuard(Star):
             if task:
                 task.cancel()
 
+    async def rewrite_if_repeated(self, event, text):
+        if not self._is_chat_turn(event) or not self._is_reply(text) or len(text) < 10:
+            return text
+        source = event.get_extra("jingjing_original_input") or {}
+        human = source.get("text") if isinstance(source, dict) else None
+        if (technical_turn(human or getattr(event, "message_str", ""))
+                or EXACT_DETAIL.search(text) or event.get_extra("dafeiyu_confirmed_delivery")
+                or event.get_extra("dafeiyu_dialogue_tool_evidence") or event.get_extra("jingjing_any_tool")):
+            return text
+        try:
+            recent = self._recent(event.unified_msg_origin)
+            if not recent or self._similarity(text, recent) < SIMILAR:
+                return text
+            provider = await self.context.get_using_provider_async(event.unified_msg_origin)
+            if provider is None:
+                return text
+            result = await asyncio.wait_for(provider.text_chat(
+                prompt=json.dumps({"最近说过": recent, "待改写": text}, ensure_ascii=False),
+                system_prompt=REWRITE_STYLE, contexts=[], func_tool=None), timeout=6)
+            candidate = str(getattr(result, "completion_text", "") or "").strip()
+            if (self._is_reply(candidate) and not EXACT_DETAIL.search(candidate) and candidate != text
+                    and not event.get_extra("dafeiyu_confirmed_delivery") and self._similarity(candidate, recent) < SIMILAR):
+                return candidate
+        except Exception as error:
+            logger.debug("[ux] 改写失败：%s", type(error).__name__)
+        return text
+
     @filter.on_llm_request(priority=1000001)
     async def prepare(self, event, request):
         if not self._is_chat_turn(event):
@@ -230,33 +269,9 @@ class UXGuard(Star):
             return
         if not self._is_reply(text):
             return
-        umo = event.unified_msg_origin
-        recent = self._recent(umo)
-        if recent and len(text) >= 10 and self._similarity(text, recent) >= SIMILAR:
-            try:
-                provider = await self.context.get_using_provider_async(umo)
-                if provider is not None:
-                    prompt = (
-                        "把这句回复换个说法，意思不变，但开头和句式不要和最近说过的话相似。"
-                        "只输出改写后的句子，不要解释、不要 JSON。\n最近说过："
-                        + json.dumps(recent, ensure_ascii=False)
-                        + "\n这句：" + text
-                    )
-                    out = await asyncio.wait_for(
-                        provider.text_chat(
-                            prompt=prompt,
-                            contexts=[],
-                            func_tool=None,
-                            system_prompt="你是文字改写器，只输出改写后的句子。",
-                        ),
-                        timeout=6,
-                    )
-                    new = str(getattr(out, "completion_text", "") or "").strip()
-                    if self._is_reply(new) and new != text and self._similarity(new, recent) < SIMILAR:
-                        response.completion_text = new
-                        self._sync_history(run_context, text, new)
-                        logger.info("[ux] 已改写重复回复")
-                        text = new
-            except Exception as error:  # noqa: BLE001
-                logger.debug("[ux] 改写失败：%s", type(error).__name__)
-        self._save(umo, text)
+        if event.get_extra("dafeiyu_generation_final_text") is None:
+            new = await self.rewrite_if_repeated(event, text)
+            if new != text:
+                self._sync_history(run_context, text, new)
+                response.completion_text = text = new
+        self._save(event.unified_msg_origin, text)
