@@ -93,6 +93,33 @@ class SpontaneousShareFrequency(unittest.IsolatedAsyncioTestCase):
         self.store = self.plugin.initiative = self.engine.store = InitiativeStore(
             self.store.path, clock=self.engine.clock)
 
+    async def test_a_share_considers_current_feelings_only_when_it_is_time_to_decide(self):
+        from test_fishworld_followthrough import Fish
+        from data.plugins.astrbot_plugin_fishworld.self_mood import apply_feelings, audience
+
+        fish = Fish(self.root)
+        fish.store.data['binding'].update(umo=SESSION, sender_id=OWNER, session_id=OWNER, self_id='7000000002')
+        feeling = dict(tone='害羞', strength=7, delta=3, at=self.now, source='a'*24,
+                       cause={'kind': 'event', 'text': '只在原会话可见的小事'})
+        fish.store.data['self_mood'] = apply_feelings(None, 'b'*24, [feeling], self.now, audience(SESSION))
+        active = self.engine.active
+        self.engine.active = lambda name: fish if name == 'astrbot_plugin_fishworld' else active(name)
+        self.enterContext(patch('time.time', side_effect=lambda: self.now))
+        self.offer('first', 'life', '我把这朵花画在了纸角，刚好留出一片空白。')
+        await self.tick()
+        self.assertEqual(self.decisions[0]['self_mood'], {
+            'score': 53, 'tone': '害羞', 'feelings': [{'tone': '害羞', 'strength': 7}]})
+        self.assertNotIn(feeling['cause']['text'], json.dumps(self.decisions[0], ensure_ascii=False))
+        self.offer('second', 'intention', '我想给下一幅小画试试海蓝色。')
+        second = dict(feeling, tone='期待', strength=9, source='c'*24, at=self.now+1)
+        fish.store.data['self_mood'] = apply_feelings(fish.store.data['self_mood'], 'd'*24, [second],
+                                                    self.now+1, audience(SESSION))
+        await self.tick(60)
+        self.assertEqual(len(self.decisions), 1)
+        await self.tick(16 * 60)
+        self.assertEqual(self.decisions[1]['self_mood']['tone'], '期待')
+        self.assertEqual(self.send.await_count, 2)
+
     async def test_confirmed_share_waits_for_model_time_then_allows_one_independent_share(self):
         self.offer('painting', 'life', '这幅画的白边让我想起纸上的留白。')
         await self.tick()

@@ -76,12 +76,16 @@ async def describe(plugin, event, view):
                 label = "本会话当时的原话"
         elif kind in WORLD_KINDS:
             label, excerpt = WORLD_KINDS[kind], cause["text"]
-        if label:
+        # A confirmed private follow-up can leave a feeling without keeping
+        # the message text. Its own conversation may ease it, but cannot cite it.
+        unquoted = ("source" in f and not cause and event.is_private_chat() and not event.get_extra("fishworld_wake_id"))
+        if label or unquoted:
             key = f"f{len(details)+1}"
             available[key] = (f["source"], f["tone"])
             info["编号"] = key
-            info[label] = excerpt
             info["记录时间"] = datetime.fromtimestamp(f["at"], BEIJING).strftime("%m-%d %H:%M")
+        if label:
+            info[label] = excerpt
             evidence_id = "mood:" + key
             info["evidence_id"] = evidence_id
             evidence[evidence_id] = {"kind": "memory", "data": {
@@ -228,10 +232,14 @@ def grounded_change(context, choice, legacy):
                  "digest": excerpt_digest(source[0], source[2], quote)}
     else:
         cause = {"kind": "event" if key.startswith(("event","encounter")) else key.partition(":")[0], "text": quote}
-    resolves = choice.get("settles")
     change = {"source": source[0], "at": source[1], "tone": choice.get("tone"), "delta": delta,
-              "strength": choice.get("strength", max(1, abs(delta))), "cause": cause,
-              "settles": context["available"].get(resolves) if isinstance(resolves, str) else None}
+              "strength": choice.get("strength", max(1, abs(delta))), "cause": cause}
+    settles, eases = choice.get("settles"), choice.get("eases")
+    if isinstance(settles, str) and eases is None:
+        change["settles"] = context["available"].get(settles)
+    elif isinstance(eases, str) and settles is None:
+        change["eases"] = context["available"].get(eases)
+        change["remaining"] = choice.get("remaining")
     if "span" in choice:
         change["span"] = choice["span"]
     return change

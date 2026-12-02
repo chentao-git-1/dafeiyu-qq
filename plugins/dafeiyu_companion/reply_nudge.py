@@ -88,15 +88,6 @@ class ReplyNudgeEngine:
     def previous_question(self, key, sent_at=None):
         return waiting_message(self.plugin, key, sent_at)
 
-    def current_mood(self):
-        try:
-            fish = self.plugin.initiative_engine.active("astrbot_plugin_fishworld")
-            if fish is not None:
-                return fish.reply_wait_mood_view(SESSION)
-        except Exception as error:
-            logger.warning("Reply wait mood unavailable (%s)", type(error).__name__)
-        return None
-
     async def tick(self):
         if self.lock.locked():
             return
@@ -117,7 +108,7 @@ class ReplyNudgeEngine:
                 if callable(getattr(controller, "metered_provider", None)):
                     provider = controller.metered_provider(provider, "reply_nudge", structured=False)
                 decision = await asyncio.wait_for(
-                    decide_reply_wait(provider, wait, engine.clock(), question, self.current_mood()), timeout=25)
+                    decide_reply_wait(provider, wait, engine.clock(), question, engine.current_mood()), timeout=25)
             except Exception as error:
                 await asyncio.to_thread(store.defer_reply_nudge, key)
                 logger.warning("Reply nudge generation unavailable (%s)", type(error).__name__)

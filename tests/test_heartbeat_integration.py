@@ -26,6 +26,7 @@ from astrbot_plugin_fishworld.heartbeat_notes import HeartbeatNotes
 from astrbot_plugin_fishworld.main import FishWorldPlugin
 from dafeiyu.dialogue.generation import empty_learning
 from dafeiyu.dialogue.growth import GrowthStore
+from dafeiyu_dialogue import self_mood as dialogue_mood
 from dafeiyu_dialogue.main import Dialogue
 from dafeiyu_dialogue.world_activity import parse_scoped
 
@@ -346,6 +347,62 @@ class HeartbeatIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_standalone_without_dialogue_can_add_a_task_silently(self):
         del self.registry["dafeiyu_dialogue"]
         await self.check_standalone()
+
+    async def test_standalone_heartbeat_remembers_a_feeling_once_and_carries_it_into_an_idle_turn(self):
+        del self.registry["dafeiyu_dialogue"]
+        await self.bind()
+        self.activity = "睡觉"
+        await self.plugin.check()
+        self.assertFalse(self.events)
+        self.now += 300
+        self.activity = "休息"
+        notice = "图书馆给你留了一本想看的书"
+        self.feed.items = [{"kind": "message", "text": notice, "t": int(self.now * 1000)}]
+        await self.plugin.check()
+        event, = self.events
+        req = await self.start_request(event, unified=False)
+        await self.plugin.heartbeat_admit(event, req)
+        self.assertEqual(req.system_prompt.count("BEGIN_FISHWORLD_MOOD"), 1)
+        self.assertIn(notice, req.system_prompt)
+        self.assertIn("event1", req.system_prompt)
+        feeling = dict(source="event1", tone="惊喜", strength=6, delta=3, span="短")
+        choices = [dict(feeling, cause={"kind": "event", "text": "这不是通知原文"}), dict(feeling, source="event9", tone="生气")]
+
+        def response(choices):
+            return LLMResponse(role="assistant", completion_text=json.dumps(
+                {"heartbeat": {"feelings": choices}, "owner_reply": ""}, ensure_ascii=False))
+
+        first = response(choices)
+        await self.plugin.heartbeat_finished(event, None, first)
+        self.assertEqual(first.completion_text, "")
+        self.plugin = self.load()
+        state = self.plugin.store.data
+        saved = state["self_mood"]
+        self.assertEqual([(f["tone"], f["strength"]) for f in saved["feelings"]], [("惊喜", 6)])
+        stored = json.dumps([saved, state["mood_journal"]], ensure_ascii=False)
+        self.assertNotIn("这不是通知原文", stored)
+        self.assertNotIn(notice, stored)
+
+        await dialogue_mood.prepare(self.dialogue, event, "")
+        unified = event.get_extra(dialogue_mood.TURN)
+        replay = dialogue_mood.grounded_change(unified, feeling, legacy=False)
+        self.assertIsNotNone(replay)
+        self.assertFalse(await self.plugin.update_feelings(event, unified["scope"], unified["turn"], [replay]))
+        self.assertEqual(event.get_extra("dafeiyu_mood_write_result"), "duplicate")
+
+        self.now += 300
+        await self.plugin.check()
+        idle = self.events[-1]
+        self.assertIsNot(idle, event)
+        req = await self.start_request(idle, unified=False)
+        section = req.system_prompt.split("BEGIN_FISHWORLD_MOOD", 1)[1].split("END_FISHWORLD_MOOD", 1)[0]
+        self.assertIn("惊喜", section)
+        self.assertNotIn("event1", section)
+        self.assertNotIn(notice, section)
+        await self.plugin.heartbeat_finished(idle, None, response([dict(feeling, tone="失落")]))
+        self.assertEqual(state["self_mood"], saved)
+        self.assertEqual(self.calls, [("world_now", {})] * 3)
+        self.qq_send.assert_not_awaited()
 
     async def test_default_shadow_dialogue_can_add_a_task_silently(self):
         self.dialogue.config = {}
