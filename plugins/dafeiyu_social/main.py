@@ -141,7 +141,7 @@ class DafeiyuSocial(Star):
         if group not in {str(x) for x in cfg.get('id_whitelist',[])}:return
         parts=event.get_messages()
         addressed=any(isinstance(p,At) and str(p.qq)==SELF or isinstance(p,Reply) and str(p.sender_id)==SELF
-                      or isinstance(p,Plain) and any(n in p.text for n in ('鲸鲸','大肥鱼')) for p in parts)
+                      or isinstance(p,Plain) and any(n in p.text for n in ('听澜','鲸鲸','小鲸鱼','大肥鱼')) for p in parts)
         uid=str(event.get_sender_id())
         if uid not in self.db.bots():
             if addressed:self.db.human_turn(group)
@@ -233,7 +233,7 @@ class DafeiyuSocial(Star):
                 year=numbers[0] if len(numbers)==3 else None
                 row=self.db.set_date(uid,target,name,kind,numbers[-2],numbers[-1],year,' '.join(rest[1:]))
                 record_action(event, 'calendar', 'saved', record=row, calendar='公历', notice_days_before=[1,0], leap_day_in_common_year='02-28')
-            else:raise ValueError('用法：/生日 设置 03-21；/纪念日 设置 10-26 认识鲸鲸；/生日 列表；/生日 删除 编号。')
+            else:raise ValueError('用法：/生日 设置 03-21；/纪念日 设置 10-26 认识听澜；/生日 列表；/生日 删除 编号。')
         except (ValueError,IndexError) as error:
             record_action(event, 'social_settings', 'rejected', reason=str(error) or '参数不完整')
 

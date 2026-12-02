@@ -2,6 +2,7 @@
 import hashlib
 import re
 import time
+from .continuity import SELF_ADDRESS, current_history_row
 from .exchanges import terms
 from .retrieval import FILLER, concepts, time_window
 
@@ -32,7 +33,7 @@ def history_evidence(query, history, now=None):
     matched = [r for r in rows if related(query, r['text'])]
     if not matched and re.search(r'(?:刚才|上一句|前一句|昨天|前天).{0,12}(?:说|聊).{0,6}(?:什么|啥)', query):
         matched = rows[-3:]
-    return [{k: r[k] for k in ('speaker','text','timestamp') if k in r} for r in matched[-3:]]
+    return [current_history_row({k: r[k] for k in ('speaker','text','timestamp') if k in r}) for r in matched[-3:]]
 
 
 def known_current_fact(query, names, uid):
@@ -55,7 +56,7 @@ def own_life_question(query, context, now=None):
         window=time_window('还记得'+query,current)
         in_range=window is None or window[0]<=record['completed_at']<window[1]
         recent=not re.search(r'刚才|刚刚',query) or 0<=current-record['completed_at']<=300
-        own=bool(re.search(r'你|鲸鲸|小屋|小芽',query))
+        own=bool(re.search(rf'你|{SELF_ADDRESS}|小屋|小芽',query))
         activity={'reading':r'读|看.*(?:书|文章|科普)','writing':r'写|手[帐账]','drawing':r'画|插画'}.get(record.get('kind'),r'(?!)')
         if own and in_range and recent and record.get('note') and re.search(activity,query):return True
     if re.search(r'那次|上次|昨天|以前|当时|前天|今天|刚才|刚刚',query):return False

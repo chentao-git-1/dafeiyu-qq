@@ -175,7 +175,7 @@ class FriendGate(Star):
             row['status'] = 'sending'
             self.save()
             try:
-                message = ([{'type':'text','data':{'text':'你好呀，我是鲸鲸，很高兴认识你～'}}]
+                message = ([{'type':'text','data':{'text':'你好呀，我是听澜，很高兴认识你～'}}]
                            if preference['voice'] == 'text' else
                            [{'type':'record','data':{'file':'file://' + str(audio)}}])
                 result = await asyncio.wait_for(self.bot.send_private_msg(user_id=int(uid), message=message), timeout=25)

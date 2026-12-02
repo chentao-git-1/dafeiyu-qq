@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
+from .continuity import SELF_ADDRESS
 
 DEFAULT = {
     'address': '', 'avoid_addresses': [], 'affection': 'auto',
@@ -18,7 +19,7 @@ QUOTED = re.compile(r'```.*?```|`[^`]*`|“[^”]*”|「[^」]*」|『[^』]*�
 def naturalness_feedback(text, *, recent_reply=False):
     raw=str(text or '').strip().rstrip('。！!，,～~ ')
     if not raw or len(raw)>100 or INDIRECT.search(raw) or SENSITIVE.search(raw) or QUOTED.search(raw):return False
-    target=r'(?:感觉|觉得)?(?:你|鲸鲸)(?:的)?(?:说话|讲话|回复)?'
+    target=rf'(?:感觉|觉得)?(?:你|{SELF_ADDRESS})(?:的)?(?:说话|讲话|回复)?'
     complaint=r'(?:(?:人机味|机器味)(?:还是|真的|实在|有点|好|太|很)?(?:重|浓)|(?:好|太|很|有点)?机械|(?:好|太|很)?像客服)'
     if re.fullmatch(target+complaint+r'[了啊呀哦呢]*',raw):return True
     if re.fullmatch(r'(?:以后)?(?:别|不要)(?:再)?(?:这么|那么|太)?(?:像客服|机械|人机)[了啊呀]*',raw):return True

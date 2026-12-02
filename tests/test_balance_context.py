@@ -75,6 +75,16 @@ class Evidence(unittest.TestCase):
         self.assertEqual(Message.model_validate(new[-1]).role,'assistant')
         twice,added=c.bridge_history(new,notice,history());self.assertFalse(added);self.assertEqual(twice,new)
 
+    def test_renamed_speaker_backfills_and_preserves_an_existing_legacy_anchor(self):
+        rows=[dict(history()[0],speaker='听澜')]
+        notice=c.latest_notice(state(None),FRIEND,AT+120,rows)
+        self.assertEqual(notice['anchor'],'【听澜已于2026-10-29 18:30:09主动发出】\n'+TEXT)
+        for name in ('听澜','陈听澜','鲸鲸','哦鲸鲸'):
+            with self.subTest(name=name):
+                self.assertIn('本人这句是在应下',c.context_note(notice,'收到，'+name,rows))
+        legacy=[{'role':'assistant','content':'【鲸鲸已于2026-10-29 18:30:09主动发出】\n'+TEXT}]
+        self.assertEqual(c.bridge_history(legacy,notice,rows),(legacy,False))
+
     def test_existing_acknowledgement_is_repaired_in_time_order_without_erasing_turns(self):
         notice=c.latest_notice(state(),FRIEND,AT+180)
         rows=history()+[{'id':'322','speaker':'本人','text':'好的鲸鲸','timestamp':AT+108},

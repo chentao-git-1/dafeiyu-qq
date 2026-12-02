@@ -130,7 +130,7 @@ class BailianSpeech(TTSProvider):
             raise RuntimeError('Bailian speech failed: ' + safe_error) from None
 
     async def test(self):
-        await self.get_audio('爸爸，鲸鲸的温柔可爱语音已经准备好啦。你想聊天的时候，叫我一声就好。')
+        await self.get_audio('爸爸，听澜的温柔可爱语音已经准备好啦。你想聊天的时候，叫我一声就好。')
 
 
 register_asr()
@@ -146,7 +146,7 @@ else:
             'instruction': '', 'timeout': 40,
             'expressive_style': False,
         },
-        provider_display_name='鲸鲸百炼聊天语音',
+        provider_display_name='听澜百炼聊天语音',
     )(BailianSpeech)
 
 

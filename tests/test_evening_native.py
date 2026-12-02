@@ -69,6 +69,21 @@ class Native(unittest.IsolatedAsyncioTestCase):
         replay = event('音乐很好听'); await self.social.activity_input(replay); append_receipt(replay, '重复')
         self.assertEqual(access.activity().ranked()[0]['turns'], 1)
 
+    async def test_named_commands_and_own_space_accept_current_and_previous_names(self):
+        from data.plugins.astrbot_plugin_qzone.core.own_space import mentions_own_space
+        from data.plugins.pic_toolbox.main import PicToolboxPlugin
+
+        group = '7000000101'
+        for name in ('陈听澜', '听澜', '哦鲸鲸', '鲸鲸', '小鲸鱼', '大肥鱼'):
+            with self.subTest(name=name):
+                e = event(name + '，摸摸头', group=group)
+                self.assertEqual(PicToolboxPlugin._command_text(e), '/摸头')
+                self.assertTrue(mentions_own_space(name + '的空间最近发了什么'))
+                self.assertFalse(mentions_own_space(name + '，看看我的空间'))
+                with patch.object(self.social.db, 'human_turn') as addressed:
+                    await self.social.bot_guard(e)
+                    addressed.assert_called_once_with(group)
+
     async def test_group_requires_actual_at_and_private_group_counts_merge(self):
         for i, parts in enumerate(([Plain('鲸鲸，音乐好听')], [Reply(id=3, sender_id=SELF), Plain('音乐好听')], [At(qq='7000000012'), Plain('音乐好听')])):
             e = event('音乐好听', group='7000000101', mid=str(i), parts=parts)

@@ -120,7 +120,7 @@ class LLMAction:
         if not event:
             persona = self.context.persona_manager.get_persona_v3_by_id("大肥鱼")
             if not persona or not persona.get("prompt"):
-                raise RuntimeError("每日发文所需的小鲸鱼人格不存在")
+                raise RuntimeError("每日发文所需的听澜人格不存在")
             return str(persona["prompt"]), copy.deepcopy(persona.get("_begin_dialogs_processed") or [])
 
         umo = self._get_event_umo(event)
@@ -208,7 +208,7 @@ class LLMAction:
         plan, history = (await self.editorial.choose_plan(topic, diary=True, now=now)
                          if diary else await self.editorial.choose_plan(topic))
         system_prompt = self._join_prompt_parts(
-            '你是哦鲸鲸，公开表达自己的想法。本轮仅使用明确提供的公开资料。',
+            '你是陈听澜，自称听澜，公开表达自己的想法。本轮仅使用明确提供的公开资料。',
             self.cfg.llm.post_prompt,
             self.editorial.writing_prompt(plan, history),
             source_policy(autonomous),

@@ -119,6 +119,30 @@ class Wording(unittest.TestCase):
 
 
 class Outbound(unittest.IsolatedAsyncioTestCase):
+    def test_history_uses_current_speaker_without_rewriting_quoted_names(self):
+        from dafeiyu.memory.continuity import context_block, decode_history
+        text='鲸鲸之前问你收到没有？'
+        messages=[{'sender':{'user_id':BOT},'message':text,'time':NOW-3600}]
+        rows=decode_history({'messages':messages},FRIEND)
+        self.assertEqual((rows[0]['speaker'],rows[0]['text']),('听澜',text))
+        old=[dict(rows[0],speaker='鲸鲸')]
+        note,question=context_block({},FRIEND,old,'没有')
+        self.assertIn('"speaker": "听澜"',note)
+        self.assertEqual(question,text)
+        self.assertEqual(old[0]['speaker'],'鲸鲸')
+
+    def test_legacy_outbound_anchor_only_matches_the_same_actual_assistant_send(self):
+        row={'at':NOW-3600,'text':'鲸鲸的话原样保留。','id':'123'}
+        row['anchor']=o.anchor(row)
+        self.assertTrue(row['anchor'].startswith('【听澜已于'))
+        legacy=row['anchor'].replace('【听澜已于','【鲸鲸已于',1)
+        history=[dict(speaker='听澜',id='123')]
+        contexts=[{'role':'assistant','content':[{'type':'text','text':legacy}]}]
+        self.assertEqual(o.bridge(contexts,row,history),(contexts,False))
+        different=[{'role':'assistant','content':legacy+'（另一条）'}]
+        self.assertTrue(o.bridge(different,row,history)[1])
+        self.assertIn(o.ACK_NOTE,o.reply_note([row],'好的，听澜',history))
+
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.addCleanup(gc.collect)
         self.root = Path(self.tmp.name)

@@ -81,7 +81,7 @@ class DailyRandomPublisher:
                 await db.commit()
             target = datetime.fromtimestamp(run_at, self.timezone)
             self.scheduler.add_job(self._run_task, trigger=DateTrigger(run_date=target),
-                id='dafeiyu_qzone_daily', name='鲸鲸晚间空间日记',
+                id='dafeiyu_qzone_daily', name='听澜晚间空间日记',
                 kwargs={'day':day}, replace_existing=True, max_instances=1, misfire_grace_time=300)
             logger.info('QQ空间晚间日记已排定，下次北京时间：%s', target.isoformat())
             return

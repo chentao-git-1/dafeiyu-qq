@@ -1,8 +1,11 @@
 """Keep identity available without advertising detailed interests on every turn."""
+from dafeiyu.memory.self_profile import IDENTITY_FIELDS
+
+
 def default_character(character):
     value=dict(character or {})
     profile=value.get('stable_profile') or {}
-    value['stable_profile']={key:profile[key] for key in ('version','name','tone','judgement') if key in profile}
+    value['stable_profile']={key:profile[key] for key in IDENTITY_FIELDS if key in profile}
     value['fictional_world']=None
     value.pop('previous_story',None)
     growth=dict(value.get('growth') or {})
