@@ -87,9 +87,11 @@ from dafeiyu.memory.self_profile import self_profile
 from dafeiyu.life.topic_context import world_profile
 from dafeiyu.dialogue.contracts import TurnContext
 from data.plugins.dafeiyu_dialogue.contracts import TurnContext as legacy
+from data.plugins.dafeiyu_natural_chat.self_profile import self_profile as legacy_profile
 assert OWNER == '7000000002', OWNER
 assert legacy is TurnContext
-assert self_profile() and world_profile()
+assert legacy_profile is self_profile
+assert self_profile()['name'] == '陈听澜' and world_profile()
 ''', runtime)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse((target / 'dafeiyu').exists())

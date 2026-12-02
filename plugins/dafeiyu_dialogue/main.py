@@ -23,7 +23,7 @@ from dafeiyu.dialogue.catalog import MemoryCatalog
 from dafeiyu.dialogue.context_builder import compose,automatic_items
 from dafeiyu.dialogue.contracts import ACTIVE_KEY, TurnContext
 from dafeiyu.dialogue.retrieval import lexical_rank, recall_candidates, semantic_select
-from dafeiyu.dialogue.persona import replace_persona,attach_tool_contracts
+from dafeiyu.dialogue.persona import replace_persona,attach_tool_contracts,character_for_persona
 from dafeiyu.dialogue.review import review, verify_revision, packet_key, ReviewResult, UNAVAILABLE, SCHEMA_RETRY
 from dafeiyu.dialogue.self_state import self_state
 from dafeiyu.dialogue.generation import parse_generation, claim_sources, validate_claim_sources, request_contract
@@ -130,7 +130,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         enabled=self.growth_enabled()
         current=await self.sync_growth() if enabled else dict(revision=0,version=0,tendencies=[])
         return json_response(dict(enabled=enabled,global_personality=current,
-            history=await asyncio.to_thread(self.growth_store().history,GLOBAL) if enabled else [],
+            history=await asyncio.to_thread(self.growth_store().history,GLOBAL) if enabled and not current.get('world_unavailable') else [],
             statistics=await asyncio.to_thread(self.growth_store().status) if enabled else {},
             background_running=bool(self.growth_task and not self.growth_task.done()),
             max_reviews_per_day=2,max_model_calls_per_review=2,min_distinct_experiences=3,min_span_hours=24,
@@ -141,7 +141,9 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         body=await web_request.json(default={})
         if (not isinstance(body,dict) or set(body)!={'expected_revision','target_version'}
                 or any(type(body[k]) is not int or body[k]<0 for k in body)):raise ValueError('Explicit personality revisions required')
-        await self.sync_growth()
+        current=await self.sync_growth()
+        if current.get('world_unavailable') and body['target_version']:
+            raise ValueError('Cannot verify the requested personality version right now')
         version=await asyncio.to_thread(self.growth_store().rollback,GLOBAL,body['expected_revision'],body['target_version'])
         return json_response(dict(rolled_back=True,version=version))
 
@@ -315,10 +317,13 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
             # Only a verified artifact may supply the bot's own recent activity.
             record, progress = await self.own_activity()
             if event.get_extra('dafeiyu_generation_contract',False):attach_tool_contracts(req,event.get_extra('dafeiyu_dialogue_persona',''))
-            prompt, compacted = replace_persona(req.system_prompt, event.get_extra('dafeiyu_dialogue_persona', ''),
+            persona = event.get_extra('dafeiyu_dialogue_persona', '')
+            prompt, compacted = replace_persona(req.system_prompt, persona,
                 contract=event.get_extra('dafeiyu_generation_contract',False))
             character=natural.dialogue_character() if hasattr(natural, 'dialogue_character') else None
-            if self.growth_enabled():
+            character=character_for_persona(character, persona)
+            # The bound FishWorld heartbeat attaches its global tendencies at admission.
+            if self.growth_enabled() and event.get_extra('fishworld_heartbeat_snapshot') is None:
                 character=dict(character or {},growth=await self.growth_profile(turn))
             if on_demand:
                 profile=(character or {}).get('stable_profile') or {}
@@ -980,7 +985,8 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                 scopes=[GLOBAL]+([] if turn.is_group else [relation(turn.actor,turn.origin)])
                 result['history']={}
                 for scope in scopes:
-                    rows=await asyncio.to_thread(self.growth_store().history,scope)
+                    state=await self.sync_growth() if scope==GLOBAL else {}
+                    rows=[] if state.get('world_unavailable') else await asyncio.to_thread(self.growth_store().history,scope)
                     result['history']['global' if scope==GLOBAL else 'with_current_person']=[
                         dict(version=r['version'],at=r['at'],action=r['action'],reason=r['reason'],
                             tendencies=[{k:t[k] for k in ('tendency','when','counterweight')} for t in r['tendencies']]) for r in rows[:3]]

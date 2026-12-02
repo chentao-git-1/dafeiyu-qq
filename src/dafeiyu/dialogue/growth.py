@@ -4,16 +4,67 @@ import datetime as dt
 import hashlib
 import json
 from pathlib import Path
+import re
 import sqlite3
 import time
 
 TZ=dt.timezone(dt.timedelta(hours=8))
 GLOBAL='global'
+WORLD_ACTIONS = {
+    'reading': '在鱼世界结束了一次阅读', 'study': '在鱼世界结束了一次自习',
+    'housework': '在鱼世界完成了一次洗碗', 'exercise': '在鱼世界结束了一次运动', 'visit_library': '在鱼世界抵达图书馆',
+    'visit_bookstore': '在鱼世界抵达书店',
+}
+WORLD_ID = re.compile(r'[0-9a-f]{64}')
 
 
 def digest(value):return hashlib.sha256(json.dumps(value,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
 def day(at):return dt.datetime.fromtimestamp(at,TZ).date().isoformat()
 def relation(owner,origin):return 'relationship:'+digest([str(owner),origin])[:32]
+
+def experience_id(row):
+    return 'experience:'+digest([row['scope'], row['episode'], row['reference'], row['payload']])[:32]
+
+
+def supported_state(state, rows):
+    available = {experience_id(row) for row in rows}
+    return dict(state, tendencies=[trait for trait in state['tendencies']
+                                   if available.issuperset(trait['evidence_ids'])])
+
+
+def world_experiences(snapshot, now=None):
+    """Only locally verified action codes cross from FishWorld into global growth."""
+    now = time.time() if now is None else now
+    if snapshot is None:
+        return []
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get('actions'), list):
+        raise ValueError('Invalid FishWorld activity snapshot')
+    scope = snapshot.get('scope')
+    if not isinstance(scope, str) or not WORLD_ID.fullmatch(scope):
+        raise ValueError('Invalid FishWorld activity scope')
+    by_id = {}
+    for row in snapshot['actions']:
+        if not isinstance(row, dict):
+            continue
+        key, activity, at = row.get('id'), row.get('activity'), row.get('at')
+        if (not isinstance(key, str) or not WORLD_ID.fullmatch(key)
+                or type(row.get('version')) is not int or row['version'] != 1
+                or not isinstance(activity, str) or activity not in WORLD_ACTIONS
+                or type(at) not in (int, float) or not 0 < at <= now + 5):
+            continue
+        if by_id.setdefault(key, (at, activity)) != (at, activity):
+            by_id[key] = None
+
+    # Repeated actions of one kind on the same local day count as one experience.
+    days = {}
+    for at, activity, key in sorted((*pair, key) for key, pair in by_id.items() if pair is not None):
+        date = day(at)
+        days.setdefault((date, activity), dict(
+            scope=GLOBAL, owner='', origin='', episode='fishworld:'+digest([scope, date, activity])[:32],
+            at=at, day=date, reference=dict(world_scope=scope, action_id=key, version=1, completed_at=at),
+            payload=dict(activity=activity, outcome='completed', nature='verified_fishworld_action',
+                         activity_context=WORLD_ACTIONS[activity])))
+    return list(days.values())
 
 
 def own_experiences(store,now=None,retained=()):
@@ -143,13 +194,21 @@ class GrowthStore:
                 return dict(revision=meta['revision'],version=row['version'],tendencies=json.loads(row['traits']))
         return dict(revision=meta['revision'] if meta else 0,version=0,tendencies=[])
 
-    @staticmethod
-    def _remove(db,scope,ids):
+    def _remove(self,db,scope,ids):
         if not ids:return
+        previous = self._current(db, scope)['tendencies']
         for row in list(db.execute('SELECT version,sources FROM growth_versions WHERE scope=?',(scope,))):
             if set(json.loads(row['sources'])) & ids:db.execute('DELETE FROM growth_versions WHERE scope=? AND version=?',(scope,row['version']))
         db.executemany('DELETE FROM growth_experiences WHERE id=?',[(i,) for i in ids])
         db.execute('UPDATE growth_scopes SET epoch=epoch+1,revision=revision+1 WHERE scope=?',(scope,))
+        # A later, independently grounded tendency can share a version with the withdrawn one.
+        restored = self._current(db, scope)
+        surviving = [trait for trait in previous if ids.isdisjoint(trait['evidence_ids'])]
+        if surviving != restored['tendencies']:
+            sources = sorted({key for trait in surviving for key in trait['evidence_ids']})
+            db.execute('INSERT INTO growth_versions VALUES(?,?,?,?,?,?,?)', (
+                scope, restored['revision'], json.dumps(surviving, ensure_ascii=False), json.dumps(sources),
+                '部分经历已失效，其余倾向仍有独立依据。', self.clock(), 'source_removed'))
 
     def epoch(self,scope,owner='',origin=''):
         with self.db() as db:return self._scope(db,scope,owner,origin)['epoch']
@@ -158,7 +217,7 @@ class GrowthStore:
         assert all(r['scope']==scope and r['owner']==owner and r['origin']==origin for r in rows)
         prepared={}
         for row in rows:
-            value=dict(row);value['id']='experience:'+digest([scope,row['episode'],row['reference'],row['payload']])[:32]
+            value=dict(row);value['id']=experience_id(row)
             prepared[value['id']]=value
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -185,6 +244,11 @@ class GrowthStore:
 
     def current(self,scope):
         with self.db() as db:return self._current(db,scope)
+
+    def has_world_experiences(self):
+        with self.db() as db:
+            return bool(db.execute("SELECT 1 FROM growth_experiences WHERE scope=? AND episode GLOB 'fishworld:*' LIMIT 1",
+                                   (GLOBAL,)).fetchone())
 
     def claim(self,scope):
         now=self.clock()

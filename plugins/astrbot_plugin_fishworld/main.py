@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import sys
 from functools import wraps
@@ -36,7 +37,7 @@ from .core import (
     in_quiet_hours,
     wake_prompt,
 )
-from . import heartbeat_scheduler
+from . import growth_actions, heartbeat_scheduler
 from .followthrough import Followthrough
 from .heartbeat_tasks import HeartbeatTasks
 from .mcp_recovery import FishWorldMCPRecovery
@@ -254,6 +255,16 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             self.storage_error = True
             raise
         return ""
+
+    def growth_world_actions(self):
+        """Read only dated, public activities of the currently configured fish."""
+        if self.storage_error or not self.store or not self.config.get("enabled", True):
+            raise RuntimeError("FishWorld activity source is temporarily unavailable")
+        state = self.store.data
+        key = str(self.config.get("watch_key") or "").strip()
+        if not key.startswith("fwr_") or hashlib.sha256(key.encode()).hexdigest() != state.get("key_hash"):
+            return None
+        return growth_actions.public_view(state, time.time())
 
     async def _fetch(self, cfg, now):
         self.last_check = now
@@ -604,9 +615,15 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
         snapshot = event.get_extra("fishworld_heartbeat_snapshot")
         if snapshot is None:
             return
+        growth = ""
+        try:
+            if self._heartbeat_current(event, snapshot) and heartbeat_scheduler.has_native_access(request):
+                growth = await heartbeat_scheduler.growth_section(self.context)
+        except Exception as exc:
+            logger.warning("[鱼世界] 本轮性格倾向不可用（%s）", type(exc).__name__)
         async with self.lock:
             try:
-                self._attach_heartbeat(event, request, snapshot)
+                self._attach_heartbeat(event, request, snapshot, growth)
             except Exception as exc:
                 # AstrBot logs hook failures and can continue to the provider.
                 # Close the request before reporting an unusable tool or snapshot.
@@ -616,7 +633,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                 self._stop_heartbeat(event, snapshot)
                 logger.warning("[鱼世界] 心跳请求准备失败（%s）", type(exc).__name__)
 
-    def _attach_heartbeat(self, event, request, snapshot):
+    def _attach_heartbeat(self, event, request, snapshot, growth=""):
         if not self._heartbeat_current(event, snapshot) or not heartbeat_scheduler.has_native_access(request):
             self._stop_heartbeat(event, snapshot)
             return
@@ -635,6 +652,12 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             return
         from .heartbeat_travel import attach_travel_guard
         attach_travel_guard(self, event, request)
+        previous_growth = getattr(request, "_fishworld_growth_section", "")
+        if previous_growth:
+            request.system_prompt = request.system_prompt.replace(previous_growth, "", 1)
+        if growth:
+            request.system_prompt += growth
+        request._fishworld_growth_section = growth
         self.store.data["heartbeat"]["unconfirmed_wake"] = snapshot["wake_id"]
         self._save()
         event.set_extra("fishworld_heartbeat_admitted", True)
@@ -1005,6 +1028,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                     "outfit_photo",
                     "self_mood",
                     "mood_journal",
+                    "growth_actions",
                     "world_shares",
                     "world_active_day",
                     "talk_at",
@@ -1039,6 +1063,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                             "self_id": event.get_self_id(),
                             "group_id": event.get_group_id() or "",
                         }
+                        self.store.data["growth_actions"] = growth_actions.bound_ledger(self.store.data, time.time())
                         self._save()
                         reply = "已绑定当前会话。配置 fwr_ 观看密钥后自动轮询；首次仅建立基准。"
             elif action == "解绑":
@@ -1048,7 +1073,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                     )
                 else:
                     self.store.data.pop("heartbeat", None)
-                    self.store.data.update(binding=None, world_plans=[], world_intention=None, world_active_day="", outfit_photo=None, world_shares=[], self_mood=None,mood_journal=None)
+                    self.store.data.update(binding=None, world_plans=[], world_intention=None, world_active_day="", outfit_photo=None, world_shares=[], self_mood=None,mood_journal=None,growth_actions=None)
                     self._save()
                     reply = "已解绑，停止轮询。已有待处理事件保留，重新绑定后可能投递到新会话。"
             elif action in ("暂停", "继续", "恢复"):

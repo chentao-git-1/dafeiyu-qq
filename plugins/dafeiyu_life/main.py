@@ -166,12 +166,12 @@ class JingjingLife(Star):
             return
         record = self.public_context()
         event.set_extra('jingjing_own_life_context', {'world': world_profile(), 'completed_record': record})
-        payload = {'鲸鲸自己的已完成数字活动': record, '小屋长期设定': world_profile()}
+        payload = {'自己已完成的数字活动': record, '临湾小屋的旧故事': world_profile()}
         if not record:
             payload['活动记录状态'] = '本轮没有可核验的近期已完成活动，不宣称新作品已完成；旧作品可用jingjing_life查询。'
         req.system_prompt = base + "\n<!-- BEGIN_JINGJING_LIFE -->\n"
         req.system_prompt += (
-            "鲸鲸有自己的持续日常：真实阅读、原创文字、数字插画和每七次活动完成一册的好奇手帐。"
+            "你可以聊自己读过的东西、写过的文字或画过的作品。鱼世界现在的地点和活动看 world_now，以前的经历查 world_history。"
             "下面是实际完成并有文件的作品与明确属于故事的小屋片段。日期按记录来，不把旧记录说成今天。"
             "note是已完成的数字活动或原创作品，thought是自己的想法，story是角色故事；小芽只存在于故事里。"
             "这些记录是可用的背景，不是每轮的汇报任务。问近况时挑一个贴题的小发现，说说为什么在意，不按日期、页数、下一步逐项报进度。"
@@ -189,10 +189,10 @@ class JingjingLife(Star):
 
     @filter.llm_tool(name="jingjing_life")
     async def life_tool(self, event, action: str = "status", query: str = "") -> str:
-        """查询或自主推进鲸鲸自己的数字兴趣项目；不必等用户逐项指定要做什么。
+        """查询或自主推进自己的数字兴趣项目；不必等用户逐项指定要做什么。
 
         agenda只读今天和明天的行程，区分计划、已执行、失败和过期，不触发重新规划。
-        夜间行程启用时，23点规划次日09–21点的阅读、写作或允许的绘画，条数由鲸鲸自行安排。
+        夜间行程启用时，23点规划次日09–21点的阅读、写作或允许的绘画，条数由你自行安排。
         develop只检查当前到点的已保存安排，不额外增加活动、提醒或发送消息。旧模式仍按原有每日额度。
         当天阅读失败时可有一次基于失败信息的选择，只能改做原创文字或停下，不重复检索或生图。
         只在爸爸私聊可主动评估，适合确有想推进的兴趣时使用，不在问候和每轮聊天中反复调用。
