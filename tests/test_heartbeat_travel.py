@@ -144,6 +144,7 @@ class HeartbeatTravel(unittest.IsolatedAsyncioTestCase):
 
     async def test_instant_action_uses_real_receipt_and_allows_a_deliberate_repeat(self):
         await self.bind()
+        self.location = "家"
         event, request = await self.wake(unified=True)
         client = self.action_client.call_tool_with_reconnect
         client.return_value = CallToolResult(content=[TextContent(type="text", text="你现在不能倒水。")])

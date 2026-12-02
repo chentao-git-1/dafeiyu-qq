@@ -266,6 +266,180 @@ class HeartbeatIntegration(unittest.IsolatedAsyncioTestCase):
                             self.events[1].get_extra("fishworld_wake_id"))
         self.qq_send.assert_not_awaited()
 
+    async def test_reading_continues_across_restart_and_a_friends_interruption(self):
+        await self.bind()
+        await self.plugin.check()
+        first, = self.events
+        await self.start_request(first)
+        await self.finish(first, {"reconsider_after_minutes": 22})
+        self.notes().add("P1", "买面包")
+        self.plugin = self.load()
+        for _ in range(2):
+            self.now += 300
+            await self.plugin.check()
+        self.assertEqual(self.events, [first])
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.plugin.store.data["idle_count"], 1)
+        self.now += 60
+        self.feed.items = [{"kind": "message", "text": "你看到哪一章啦？", "from": "小满#123"}]
+        await self.plugin.check()
+        visit = self.events[-1]
+        self.assertIsNot(visit, first)
+        self.assertIn("12:22", visit.message_str)
+        self.assertIn("你看到哪一章啦", visit.message_str)
+        await self.start_request(visit)
+        await self.finish(visit, {})
+        self.now += 240
+        await self.plugin.check()
+        self.now += 300
+        await self.plugin.check()
+        self.assertEqual(self.events, [first, visit])
+        self.now += 300
+        await self.plugin.check()
+        self.assertEqual(len(self.events), 3)
+        self.assertEqual(self.calls, [("world_now", {})] * 7)
+        self.assertEqual(self.plugin.store.data["idle_count"], 2)
+        self.qq_send.assert_not_awaited()
+
+    async def test_native_activity_end_and_scene_change_interrupt_standalone_pace(self):
+        del self.registry["dafeiyu_dialogue"]
+        self.activity = "看书（12:10 结束）"
+        await self.bind()
+        await self.plugin.check()
+
+        async def decide(choice):
+            event = self.events[-1]
+            await self.start_request(event, unified=False)
+            response = LLMResponse(role="assistant", completion_text=json.dumps({"heartbeat": choice, "owner_reply": ""}))
+            await self.plugin.heartbeat_finished(event, None, response)
+
+        await decide({})
+        self.now += 300
+        await self.plugin.check()
+        self.assertEqual(len(self.events), 1)
+        self.now += 300
+        self.activity = "休息"
+        await self.plugin.check()
+        self.assertEqual(len(self.events), 2)
+        await decide({"reconsider_after_minutes": 60})
+        self.now += 300
+        await self.plugin.check()
+        self.assertEqual(len(self.events), 2)
+        self.activity = "散步"
+        self.now += 300
+        await self.plugin.check()
+        self.assertEqual(len(self.events), 3)
+        self.qq_send.assert_not_awaited()
+
+    async def test_due_and_edited_p0_interrupt_even_with_idle_budget_spent(self):
+        self.config["max_idle_wakes_per_day"] = 1
+        await self.bind()
+        self.now -= 300
+        await self.plugin.check()
+        await self.start_request(self.events[-1])
+        await self.finish(self.events[-1], {})
+        self.assertEqual(self.plugin.store.data["idle_count"], 1)
+        self.now += 300
+        notes = self.notes()
+        notes.add("P0", "12:10 去码头赴约")
+        await self.plugin.check()
+        first = self.events[-1]
+        await self.start_request(first)
+        await self.finish(first, {"reconsider_after_minutes": 45})
+        self.now += 300
+        await self.plugin.check()
+        self.assertEqual(len(self.events), 2)
+        self.now += 300
+        await self.plugin.check()
+        self.assertEqual(len(self.events), 3)
+        await self.start_request(self.events[-1])
+        await self.finish(self.events[-1], {})
+        self.now += 300
+        await self.plugin.check()
+        self.assertEqual(len(self.events), 3)
+        notes.path.write_text(notes.path.read_text().replace("12:10 去码头赴约", "现在去书店，朋友在等"), encoding="utf-8")
+        self.now += 300
+        await self.plugin.check()
+        self.assertEqual(len(self.events), 4)
+        self.assertIn("现在去书店", self.events[-1].message_str)
+        self.assertEqual(self.plugin.store.data["idle_count"], 1)
+
+    async def test_tomorrows_appointment_keeps_its_date_through_midnight(self):
+        self.now = datetime(2026, 11, 30, 23, 50, tzinfo=BEIJING).timestamp()
+        await self.bind()
+        await self.plugin.check()
+        await self.start_request(self.events[-1])
+        await self.finish(self.events[-1], {"reconsider_after_minutes": 60})
+        self.notes().add("P0", "明天 00:07 去码头和小满见面")
+        self.now += 300
+        await self.plugin.check()
+        self.assertEqual(len(self.events), 2)
+        await self.start_request(self.events[-1])
+        await self.finish(self.events[-1], {})
+        self.plugin = self.load()
+        for _ in range(2):
+            self.now += 300
+            await self.plugin.check()
+        self.assertEqual(len(self.events), 2)
+        self.now += 300
+        await self.plugin.check()
+        self.assertEqual(len(self.events), 3)
+        self.assertIn("去码头和小满见面", self.events[-1].message_str)
+        self.assertIn("2026-12-01 00:07，已到", self.events[-1].message_str)
+
+    async def test_a_plan_can_interrupt_at_its_chosen_minute_inside_an_observation_slot(self):
+        self.config["plan_wakes"] = True
+        await self.bind()
+        await self.plugin.check()
+        first, = self.events
+        await self.start_request(first)
+        await self.finish(first, {"reconsider_after_minutes": 50})
+        state = self.plugin.store.data
+        plan = dict(id="123456789abc", title="一起吃午饭", intent="等小满下班", created=self.now,
+                    opened=self.now + 300, due=self.now + 420, until=self.now + 1200, event=None)
+        state["world_plans"] = [plan]
+        self.now += 300
+        await self.plugin.check()
+        self.assertEqual(self.events, [first])
+        self.now += 120
+        await self.plugin.check()
+        self.assertEqual(len(self.events), 2)
+        self.assertEqual(self.events[-1].get_extra("fishworld_plan_reminders"), ([plan], []))
+        await self.start_request(self.events[-1])
+        await self.finish(self.events[-1], {"reconsider_after_minutes": 0})
+        self.assertFalse(state["world_plans"])
+        self.now += 180
+        await self.plugin.check()
+        self.assertEqual(len(self.events), 3)
+
+    async def test_newly_started_activity_waits_for_its_real_end_then_speech_is_delivered(self):
+        await self.bind()
+        await self.plugin.check()
+        first, = self.events
+        await self.start_request(first)
+        await self.action(first, "world_do", {"id": "read"}, "你开始看书。")
+        await self.finish(first, {})
+        self.activity = "读画册（12:30 结束）"
+        self.now += 300
+        await self.plugin.check()
+        self.assertEqual(self.events, [first])
+        self.now += 300
+        self.speech = "小满#123（消息，今天 12:10）：\n> 看完借我好不好？"
+        await self.plugin.check()
+        event = self.events[-1]
+        self.assertIsNot(event, first)
+        request = await self.start_request(event)
+        self.assertIn("看完借我", request.system_prompt)
+        await self.finish(event, {})
+        for _ in range(3):
+            self.now += 300
+            await self.plugin.check()
+        self.assertEqual(len(self.events), 2)
+        self.now += 300
+        await self.plugin.check()
+        self.assertEqual(len(self.events), 3)
+        self.qq_send.assert_not_awaited()
+
     async def test_delayed_queue_item_keeps_unhandled_messages_for_the_next_fresh_read(self):
         await self.bind()
         self.activity = "午睡"
@@ -411,6 +585,7 @@ class HeartbeatIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_standalone_unparseable_draft_stays_private_and_keeps_unread_speech(self):
         del self.registry["dafeiyu_dialogue"]
         await self.bind()
+        self.activity = "读书（12:30 结束）"
         self.speech = "小满#123（消息，今天 12:00）：\n> 我到了。"
         await self.plugin.check()
         event, = self.events
@@ -421,6 +596,7 @@ class HeartbeatIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.completion_text, "")
         self.assertFalse(self.notes().pending())
         self.assertTrue(self.plugin.store.data["heartbeat"]["inbox"])
+        self.assertNotIn("pace", self.plugin.store.data["heartbeat"])
         self.assertIsNone(self.plugin.store.data["busy"])
         self.qq_send.assert_not_awaited()
 

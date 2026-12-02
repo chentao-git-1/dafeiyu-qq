@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import test_fishworld_followthrough as native
+from data.plugins.astrbot_plugin_fishworld import heartbeat_pace as pace
 from data.plugins.astrbot_plugin_fishworld import heartbeat_world as heartbeat
 from data.plugins.dafeiyu_dialogue import provider_contract, turn_audit, world_prefetch
 
@@ -59,6 +60,32 @@ class NativeHeartbeat(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(heartbeat.sleeping(overview("在做：看书", "", "在这里能做（world_do）：",
                                                      "· 上床睡觉 sleep", "上次看过之后：", "05:00 睡觉结束了")))
         self.assertFalse(heartbeat.sleeping(overview("身体：有点困", "", "栖墨#91（消息，今天 18:30）：", "> 在做：睡觉")))
+
+    def test_native_deadlines_across_midnight_ignore_menus_and_speech(self):
+        at = datetime(2026, 11, 30, 23, 55, tzinfo=heartbeat.BEIJING).timestamp()
+        page = native.result("11-30 周一 23:55\n你在：步行去书店的路上，00:10 到\n"
+                             "同时：听歌（00:05 结束）\n\n小鱼#22（消息，今天 23:55）：\n> 在做：画画（23:57 结束）")
+        _, end = pace.current_activity(page, at)
+        self.assertEqual(end, at + 600)
+        short = native.result("11-30 周一 23:55\n你在：家\n在这里能做（world_do）：\n· 看书（00:10 结束）")
+        for invalid in (True, "30", -2, 1441):
+            with self.subTest(invalid=invalid):
+                record = {}
+                pace.choose(record, {"reconsider_after_minutes": invalid}, short, at)
+                self.assertNotIn("pace", record)
+
+    def test_countdown_does_not_change_scene_or_push_back_the_next_decision(self):
+        at = datetime(2026, 11, 30, 12, 0, tzinfo=heartbeat.BEIJING).timestamp()
+        page = native.result("11-30 周一 12:00\n你在：家\n在做：读书（还剩 25 分钟）")
+        record = {}
+        pace.choose(record, {}, page, at)
+        self.assertEqual(record["pace"]["until"], at + 1500)
+        page = native.result("11-30 周一 12:05\n你在：家\n在做：读书（还剩 22 分钟）")
+        pace.observe(record, page, at + 300)
+        self.assertEqual(record["pace"]["until"], at + 1500)
+        page = native.result("11-30 周一 12:10\n你在：家\n在做：读书（还剩 3 分钟）")
+        pace.observe(record, page, at + 600)
+        self.assertEqual(record["pace"]["until"], at + 780)
 
     def test_unread_keeps_the_dated_quote_and_excludes_previous_reads(self):
         heading = "小满#123（消息，今天 12:32）："

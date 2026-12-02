@@ -7,6 +7,7 @@ import time
 
 from astrbot.api import logger
 
+from . import heartbeat_pace
 from .core import BEIJING, heartbeat_prompt
 from .heartbeat_notes import HeartbeatNotes
 from .heartbeat_world import overview_text
@@ -27,6 +28,7 @@ DESTINATION_TASK = re.compile(r"^(?:去|到|抵达|前往|赶到|返回|回到|�
 ACTION_GROUPS = (r"买|购买|采购|打包|下单", r"吃|用餐", r"喝|饮用", r"卖|出售", r"钓|垂钓",
                  r"穿上|换上|换装", r"发布|发表", r"阅读|读书|读完|看书")
 REST = {"sleeping": "不动，继续睡。", "quiet": "已查看世界，处于免打扰时段。",
+        "continuing": "已查看世界，沿用上轮打算。",
         "quota": "已查看世界，今天的模型唤醒额度已用完。", "failed": "本轮未取得可用的世界现状。",
         "unavailable": "已查看世界，排队时快照过期或本轮工具不可用，待办保留。"}
 
@@ -44,6 +46,8 @@ class HeartbeatTurn:
     scope: tuple
     wake: str
     tasks: dict
+    p0_keys: list = field(default_factory=list)
+    last_action: str = ""
     receipts: list = field(default_factory=list)
     finished: bool = False
     mood_sources: dict = field(default_factory=dict)
@@ -145,7 +149,7 @@ def proves_task(task, evidence, receipt):
 class HeartbeatTasks:
     heartbeat_standalone_instruction = (
         '\n世界行动仍使用这轮原有工具。最终只返回一个 JSON 对象：'
-        '{"heartbeat":{},"owner_reply":""}。待办改动放在 heartbeat 内。'
+        '{"heartbeat":{},"owner_reply":""}。待办改动和下次考虑的时间放在 heartbeat 内。'
         '决定休息时可以写 heartbeat.summary 为“不动”。'
         'owner_reply 默认留空；只有确实想向主人分享或交付时才填写要发的短消息。'
         '内部记录由程序根据这一轮的动作回执生成。'
@@ -161,9 +165,16 @@ class HeartbeatTasks:
         # Rows stay in the file and appear in priority order on subsequent rounds.
         offered = []
         lines = ["文件：" + str(notes.path.relative_to(self.path.parent))]
+        seen = (self.store.data.get("heartbeat") or {}).get("p0", {})
         used = 0
         for task in tasks:
             line = f'{task["priority"]} [{task["id"]}] {task["text"]}'
+            if task["priority"] == "P0":
+                key, due = heartbeat_pace.appointment(task, seen, now)
+                task = dict(task, p0_key=key, due=due)
+                if due is not None:
+                    local = datetime.fromtimestamp(due, BEIJING)
+                    line += f"（北京时间 {local:%Y-%m-%d %H:%M}，{'已到' if due <= now else '尚未到'}）"
             if used + len(line) > 5000:
                 if not offered:
                     lines.append(line[:4750] + "…（长条目仅展示节选，核对全文后由主人勾选）")
@@ -181,7 +192,8 @@ class HeartbeatTasks:
     def heartbeat_prepare(self, event, result, now, cfg, *, tasks):
         binding = self.store.data["binding"]
         turn = HeartbeatTurn(self._heartbeat_notes(binding), (binding["umo"], self.store.data["key_hash"]),
-                             event.get_extra("fishworld_wake_id"), {r["id"]: r["text"] for r in tasks})
+                             event.get_extra("fishworld_wake_id"), {r["id"]: r["text"] for r in tasks},
+                             p0_keys=[r["p0_key"] for r in tasks if "p0_key" in r])
         for signal in event.get_extra("fishworld_completion_signals", []) or ():
             if signal.get("kind") in ("done", "arrive") and isinstance(signal.get("text"), str):
                 turn.receipts.append(Receipt(signal["text"], signal["kind"]))
@@ -256,6 +268,8 @@ class HeartbeatTasks:
         turn = self._heartbeat_turn(event)
         if turn:
             receipt = tool_receipt(tool, arguments, result)
+            if receipt and receipt.kind in ("progress", "arrive", "done"):
+                turn.last_action = receipt.kind
             if receipt and receipt not in turn.receipts:
                 turn.receipts.append(receipt)
 
@@ -283,13 +297,19 @@ class HeartbeatTasks:
             response.completion_text = reply.strip()
             event.set_extra("dafeiyu_world_share_final", True)
 
-    def heartbeat_finish(self, event):
+    def heartbeat_finish(self, event, *, accepted=False):
         turn = self._heartbeat_turn(event)
         if not turn:
             return
         turn.finished = True
         valid = event.get_extra("dafeiyu_generation_valid") or event.get_extra("fishworld_heartbeat_standalone_valid")
         choice = event.get_extra(CHOICE, {}) if valid else {}
+        if accepted and not event.get_extra("dafeiyu_generation_framing_recovered"):
+            snapshot = event.get_extra("fishworld_heartbeat_snapshot")
+            at = snapshot["at"]
+            record = self.store.data["heartbeat"]
+            record.update(p0_seen=turn.p0_keys, p0_seen_at=at)
+            heartbeat_pace.choose(record, choice or {}, snapshot["result"], at, turn.last_action)
         if event.get_extra("fishworld_heartbeat_standalone_valid"):
             self._remember_standalone_feelings(event, turn, choice.get("feelings"))
         completed = None
