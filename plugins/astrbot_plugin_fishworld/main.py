@@ -372,7 +372,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
     def _dispatch(self, cfg, now, rows, *, idle=False, test=False, manual=False, due=(), missed=(), heartbeat=None):
         prompt = wake_prompt(rows, idle=idle, test=test, scheduled=bool(due),
                              free_time=idle and (self._uses_plans(cfg) or bool(cfg["activity_interval_seconds"])),
-                             manual=manual)
+                             manual=manual, now=now)
         binding = self.store.data["binding"]
         if heartbeat is not None:
             result, record = heartbeat
@@ -382,7 +382,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             if record.get("unconfirmed_wake"):
                 prompt += "\n上轮已进入模型，但最终结果尚未确认。先核对鱼世界现状与历史回执，再处理保留的消息或待办，避免重复回复、消费或行动。"
             deferred = record["inbox"][:50]
-            prompt += "\n" + task_prompt + heartbeat_scheduler.pending_prompt(deferred, result)
+            prompt += "\n" + task_prompt + heartbeat_scheduler.pending_prompt(deferred, result, now)
         adapter, event = self._make_event(prompt)
         dialogue=self.context.get_registered_star("dafeiyu_dialogue")
         if (not manual and not test and not self.store.data["binding"].get("group_id")

@@ -230,6 +230,7 @@ class SpontaneousShareFrequency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.decisions), 2)
         timing = self.decisions[-1]['timing']
         self.assertEqual(timing['recent_request_for_space_at'], busy_at)
+        self.assertEqual(timing['last_owner_message']['minutes_ago'], 17)
         self.assertFalse(timing['sharing_again_without_reply'])
         self.send.assert_awaited_once()
         await self.tick(5 * 60)

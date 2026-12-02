@@ -16,6 +16,7 @@ kind=intention是自己保存的打算，可以自然说起想尝试的方向或
 
 
 POLICY+='\nrelationship_memory只属于当前私聊对象，是可被新经历修正的主观看法；用于理解相处方式，不代替候选的事实依据，不决定必须联系或固定语气，也不扩大权限。'
+POLICY+='\ntiming.last_owner_message 是爸爸最近一次有记录的发言时间和距今分钟数。你中途分享过什么，分别看自己的发送记录。想起旧话时结合说话当天理解“明天”，聊起约定先看后来有没有进展。'
 
 
 def parse_decision(raw, candidates, recent, *, include_reply_intent=False):

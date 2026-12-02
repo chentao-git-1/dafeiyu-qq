@@ -133,6 +133,19 @@ def _binding_key(plugin, binding):
     return state.get("key_hash") or None
 
 
+def overview_minute(raw, local):
+    """Resolve the native minute (including its day) around the time of the read."""
+    if not raw:
+        return None
+    source = CLOCK.fullmatch(raw.splitlines()[0].partition(" · ")[0].strip())
+    if source:
+        for offset in (0, -1, 1):
+            candidate = local + timedelta(minutes=offset)
+            if (candidate.strftime("%m-%d"), candidate.strftime("%H:%M")) == source.groups():
+                return candidate
+    return None
+
+
 async def read_overview(plugin, binding):
     """Return one freshly dated MCP result, with the same binding before and after I/O."""
     key = _binding_key(plugin, binding)
@@ -149,13 +162,5 @@ async def read_overview(plugin, binding):
     if key != _binding_key(plugin, binding):
         return None
     raw = overview_text(result)
-    if not raw:
-        return None
-    source = CLOCK.fullmatch(raw.splitlines()[0].partition(" · ")[0].strip())
-    now = datetime.now(BEIJING)
     # The native timestamp has minute precision. Allow for one minute of clock skew.
-    for offset in (-1, 0, 1):
-        candidate = now + timedelta(minutes=offset)
-        if (candidate.strftime("%m-%d"), candidate.strftime("%H:%M")) == source.groups():
-            return result
-    return None
+    return result if overview_minute(raw, datetime.now(BEIJING)) else None

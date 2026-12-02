@@ -10,7 +10,7 @@ import time
 from astrbot.core.agent.mcp_client import MCPTool
 
 from .core import BEIJING, COMPLETION_KINDS, MAX_SEEN, has_wake_quota, in_quiet_hours
-from .heartbeat_world import overview_text, read_overview, sleeping, unread, unread_rows
+from .heartbeat_world import EXCERPT_LIMIT, overview_minute, overview_text, read_overview, sleeping, unread, unread_rows
 from .plans import missed_plans, select_plans
 
 
@@ -23,14 +23,18 @@ def active(cfg, state):
                 and not binding.get("group_id") and state["cursor"] and not state["paused"])
 
 
-def speech_key(speech, observed):
+def dated_speech(speech, observed):
     header, sep, quote = speech.partition("\n")
     day = datetime.fromtimestamp(observed, BEIJING).date()
     relative = re.search(r"(?<=[，,])(\s*)(今天|昨天|前天)(?=\s)", header)
     if relative:
         days = ("今天", "昨天", "前天").index(relative[2])
         header = header[:relative.start(2)] + (day - timedelta(days=days)).isoformat() + header[relative.end(2):]
-    return hashlib.sha256((header + sep + quote).encode()).hexdigest()
+    return header + sep + quote
+
+
+def speech_key(speech, observed):
+    return hashlib.sha256(dated_speech(speech, observed).encode()).hexdigest()
 
 
 def mark_delivered(record, received):
@@ -38,18 +42,25 @@ def mark_delivered(record, received):
     record["seen"] = list(dict.fromkeys([*record.get("seen", []), *keys]))[-MAX_SEEN:]
 
 
-def pending_prompt(inbox, result):
+def pending_prompt(inbox, result, now):
     if not inbox:
         return ""
     snapshot = overview_text(result)
     # A short overview reaches the model intact. Older messages and messages
     # missing from a clipped overview need their own attributed copy.
-    rows = [{"首次观测时间": datetime.fromtimestamp(item["at"], BEIJING).strftime("%Y-%m-%d %H:%M"),
-             "鱼友原话": item["text"]} for item in inbox if len(snapshot) > 5000 or item["text"] not in snapshot]
+    local = datetime.fromtimestamp(now, BEIJING)
+    visible = ({dated_speech(speech, now) for speech in unread_rows(result)}
+               if len(snapshot) <= EXCERPT_LIMIT and snapshot.startswith(local.strftime("%m-%d")) else set())
+    rows = []
+    for item in inbox:
+        speech = dated_speech(item["text"], item["at"])
+        if speech not in visible:
+            rows.append({"首次观测时间": datetime.fromtimestamp(item["at"], BEIJING).strftime("%Y-%m-%d %H:%M"),
+                         "鱼友原话": speech})
     if not rows:
         return ""
-    return ("\n这些是之前读到、尚未交给你的鱼友消息。按首次观测时间理解原话中的日期；"
-            "它们与本轮现场中相同的发言是同一条。\n"
+    return ("\n这些鱼友消息之前读到，此刻才交给你。标题是鱼友发言时间，原话里的“明天”从发言当天算。"
+            "首次观测时间只表示你何时看到这条消息。\n"
             + json.dumps(rows, ensure_ascii=False).replace("<", "\\u003c"))
 
 
@@ -174,6 +185,10 @@ async def tick(plugin, cfg, now):
     known = set(record.get("seen", ()))
     known.update(speech_key(item["text"], item["at"]) for item in inbox)
     native_rows = unread_rows(result)
+    if native_rows:
+        local = datetime.fromtimestamp(observed, BEIJING)
+        clock = overview_minute(overview_text(result), local) or local
+        native_rows = [dated_speech(row, clock.timestamp()) for row in native_rows]
     for row in native_rows:
         key = speech_key(row, observed)
         if key not in known:

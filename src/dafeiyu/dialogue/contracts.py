@@ -60,6 +60,7 @@ class MemoryItem:
 class CatalogSnapshot:
     items: tuple[MemoryItem, ...]
     unavailable: tuple[str, ...] = ()
+    privacy_cutoff: float = 0
 
 
 @dataclass(frozen=True)

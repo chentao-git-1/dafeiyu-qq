@@ -48,6 +48,7 @@ from . import action_continuity, fact_check, handovers, photo_reply, private_dia
 from .spoken_price import QUOTE, prior_price
 from .recent_closing import recent_bedtime_closing
 from .prompt_cache import choice_invitation
+from .conversation_clock import private_clock
 from . import followthrough, mood_timeline, self_mood, turn_audit
 from .world_activity import FLOW, proposed_share, quiet_result, raw_text
 from . import speech_receipt
@@ -196,7 +197,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                 raise ValueError('Group input was not admitted')
         elif not event.is_private_chat():raise ValueError('Invalid private input')
         return TurnContext(actor, event.unified_msg_origin, event.get_platform_id(),
-            str(getattr(event.message_obj, 'message_id', '')), time.time())
+            str(getattr(event.message_obj, 'message_id', '') or ''), time.time())
 
     def selected(self,turn):
         if self.config.get('mode','shadow')!='active' or getattr(self.natural(),'dialogue_context_protocol',0)!=4:return False
@@ -245,6 +246,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
     async def choose_path(self, event, req):
         # Fail closed and avoid changing tools shared with the framework registry.
         req._dafeiyu_generation_binding=None
+        req._dafeiyu_recent_private_reply=None
         req._dafeiyu_diary_pages=()
         req._dafeiyu_route_decision=False
         req._dafeiyu_outfit_choice=None
@@ -341,6 +343,11 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                     and recent_bedtime_closing(turn, source['text'], snapshot.items)):
                 facts['recent_bedtime_closing'] = True
             if not turn.is_group and not event.get_extra('fishworld_wake_id'):
+                if event.get_extra(ACTIVE_KEY, False):
+                    clock, req._dafeiyu_recent_private_reply = await private_clock(
+                        natural, event, turn, source['text'], req.contexts, snapshot.privacy_cutoff)
+                    if clock:
+                        facts['conversation_time'] = clock
                 receipts = ledger_for(self).facts(self.context,event,time.time())
                 if receipts:
                     facts['recent_world_actions'] = receipts

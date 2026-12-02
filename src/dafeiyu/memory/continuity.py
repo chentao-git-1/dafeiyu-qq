@@ -57,7 +57,7 @@ def message_text(value):
     return ''.join(chunks)[:700]
 
 
-def decode_history(raw, target, *, before=None, exclude_id=''):
+def decode_history(raw, target, *, before=None, exclude_id='', limit=12, include_nontext=False):
     if not isinstance(raw,dict) or raw.get('retcode',0)!=0 or raw.get('status')=='failed':
         return []
     data=raw.get('data',raw)
@@ -65,22 +65,27 @@ def decode_history(raw, target, *, before=None, exclude_id=''):
     result=[]
     for row in messages if isinstance(messages,list) else []:
         if not isinstance(row,dict):continue
-        sender=str((row.get('sender') or {}).get('user_id',''))
+        sender_info=row.get('sender')
+        if not isinstance(sender_info,dict):continue
+        sender=str(sender_info.get('user_id',''))
         stamp=row.get('time')
         if (sender not in (str(target),BOT) or row.get('message_type','private')!='private'
-            or str(row.get('self_id',BOT))!=BOT or not isinstance(stamp,(int,float))
-            or stamp<=0 or stamp>time.time()+300 or before is not None and stamp>before
+            or row.get('post_type','message') not in ('message', 'message_sent')
+            or str(row.get('self_id',BOT))!=BOT or type(stamp) not in (int,float)
+            or not 0<stamp<=time.time()+300 or before is not None and stamp>before
+            or row.get('target_id') and str(row['target_id'])!=(str(target) if sender==BOT else BOT)
             or exclude_id and str(row.get('message_id',''))==str(exclude_id)):
             continue
         # NapCat's outgoing user_id is the BOT's ID, not the destination's ID.
         # The successful target-scoped history call establishes the peer.
-        text=message_text(row.get('message',row.get('raw_message','')))
-        if not text:continue
+        parts=row.get('message') or row.get('raw_message','')
+        text=message_text(parts)
+        if not text and not (include_nontext and parts):continue
         result.append({'id':str(row.get('message_id','')),'timestamp':stamp,
             'at':dt.datetime.fromtimestamp(stamp,TZ).strftime('%H:%M:%S'),
             'speaker':'鲸鲸' if sender==BOT else '本人','text':text})
     result.sort(key=lambda row:row['timestamp'])
-    return result[-12:]
+    return result[-limit:]
 
 
 def delivery_question(history):
