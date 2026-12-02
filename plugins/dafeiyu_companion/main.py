@@ -16,6 +16,7 @@ from astrbot.api.star import Context, Star, register
 from astrbot.api.web import json_response
 from astrbot.core.cron.manager import _normalize_crontab_day_of_week
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+from dafeiyu.dialogue.bubbles import reply_text
 from dafeiyu.initiative.spontaneous_store import InitiativeStore, valid_reply_review_minutes
 from .spontaneous import InitiativeEngine
 from .social import SocialEngine
@@ -140,7 +141,7 @@ class Companion(Star):
             replies = [row for row in rows if row.get('kind') == 'reply'
                        and isinstance(row.get('text'), str) and row['text'].strip()
                        and type(row.get('at')) in (int, float)]
-            delivered = '\n'.join(dict.fromkeys(row['text'] for row in replies)).strip()
+            delivered = reply_text(replies, event).strip()
             decision = event.get_extra('dafeiyu_reply_expectation')
             matching = type(decision) is bool and delivered == event.get_extra('dafeiyu_generation_final_text')
             if not matching:

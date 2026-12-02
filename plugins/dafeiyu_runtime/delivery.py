@@ -1,6 +1,7 @@
 """Shared, event-local record of QQ deliveries confirmed by the sender."""
 import time
 import logging
+from dafeiyu.dialogue.bubbles import reply_text as reply_text
 
 RECEIPTS_KEY = 'dafeiyu_confirmed_delivery'
 
@@ -25,9 +26,3 @@ def append_receipt(event, text, kind='reply',media_types=()):
         except Exception as error:
             # QQ delivery already succeeded. Metadata failure must not resend it.
             logging.getLogger(__name__).warning('Dialogue metadata not saved: %s', type(error).__name__)
-
-
-def reply_text(confirmed):
-    return '\n'.join(dict.fromkeys(
-        row['text'] for row in confirmed if row.get('kind') == 'reply' and row.get('text')
-    ))

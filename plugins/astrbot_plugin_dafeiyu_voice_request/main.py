@@ -11,9 +11,11 @@ from astrbot.api.star import Context, Star
 from astrbot.api.web import json_response
 from astrbot.core.message.components import Plain, Record
 from astrbot.core.message.message_event_result import ResultContentType
+from astrbot.core.pipeline.result_decorate.stage import ResultDecorateStage
 from astrbot.core.star.session_llm_manager import SessionServiceManager
 
 from dafeiyu.media.voice.intent import output_intent
+from .text_bubbles import owner_bubble_decorator, reviewed_text, structured_text
 
 
 
@@ -40,7 +42,7 @@ class DafeiyuVoiceRequest(Star):
             context.register_web_api('/dafeiyu_voice_request/status',self.status,['GET'],'文字分段与单段语音运行状态（无正文）')
 
     async def status(self):
-        return json_response(dict(version='0.2.3',
+        return json_response(dict(version='0.3.0',
             native_tts_override_installed=SessionServiceManager.should_process_tts_request is getattr(self,'tts_check',None),
             text_segmentation_preserved=True,text_deliveries=self.text_deliveries,voice_text_fallbacks=self.voice_text_fallbacks))
 
@@ -48,13 +50,14 @@ class DafeiyuVoiceRequest(Star):
         text='\n'.join(part.text for part in result.chain if isinstance(part,Plain))
         # Preserve structured code, tables and lists as a block. These are
         # formatting boundaries, not classifications of what the person said.
-        structured=('```' in text or '~~~' in text or bool(re.search(
-            r'(?m)^\s*(?:\|[^\n]*\||[-*+]\s+|\d+[.)、]\s+|#{1,6}\s+)',text)))
-        if structured:result.result_content_type=ResultContentType.GENERAL_RESULT
+        if structured_text(text):result.result_content_type=ResultContentType.GENERAL_RESULT
         event.set_extra('_dafeiyu_skip_native_tts',True)
         self.text_deliveries+=1
 
     async def initialize(self):
+        self.original_decorator = ResultDecorateStage.process
+        self.bubble_decorator = owner_bubble_decorator(self.original_decorator)
+        ResultDecorateStage.process = self.bubble_decorator
         self.original_tts_check=SessionServiceManager.should_process_tts_request
         async def should_process_tts(event):
             if event.get_extra('_dafeiyu_skip_native_tts',False):return False
@@ -63,6 +66,8 @@ class DafeiyuVoiceRequest(Star):
         SessionServiceManager.should_process_tts_request=staticmethod(should_process_tts)
 
     async def terminate(self):
+        if ResultDecorateStage.process is getattr(self, 'bubble_decorator', None):
+            ResultDecorateStage.process = self.original_decorator
         if SessionServiceManager.should_process_tts_request is getattr(self,'tts_check',None):
             SessionServiceManager.should_process_tts_request=staticmethod(self.original_tts_check)
 
@@ -134,8 +139,7 @@ class DafeiyuVoiceRequest(Star):
         if any(isinstance(part, Record) for part in result.chain):
             result.result_content_type=ResultContentType.GENERAL_RESULT;return
         parts = [part.text.strip() for part in result.chain if isinstance(part, Plain) and part.text.strip()]
-        text = ' '.join(parts)
-        if not text:
+        if not parts:
             return
         if intent=='text':
             # Preserve the model result and its text components, so native text
@@ -144,16 +148,7 @@ class DafeiyuVoiceRequest(Star):
             return
         # Restore the reviewed pauses only when every spoken fragment still matches in order.
         reviewed = event.get_extra('dafeiyu_generation_final_text')
-        if isinstance(reviewed, str) and reviewed:
-            rest = reviewed
-            for fragment in parts:
-                rest = rest.lstrip()
-                if not rest.startswith(fragment):
-                    break
-                rest = rest[len(fragment):]
-            else:
-                if not rest.strip():
-                    text = reviewed
+        text = reviewed_text(parts, reviewed)
         original_chain=list(result.chain)
         original_content_type=result.result_content_type
         result.result_content_type=ResultContentType.GENERAL_RESULT

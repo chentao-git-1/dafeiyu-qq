@@ -28,12 +28,12 @@ from dafeiyu.memory.recall_guard import asks_for_recall, history_evidence, known
 from dafeiyu.memory.memory import MemoryCoordinator
 from dafeiyu.dialogue.action_facts import record_action
 from dafeiyu.memory.prompt_blocks import without_block
+from dafeiyu.dialogue.bubbles import reply_text
 try:
-    from data.plugins.dafeiyu_runtime.delivery import receipts as confirmed_receipts, reply_text
+    from data.plugins.dafeiyu_runtime.delivery import receipts as confirmed_receipts
 except ImportError:
     # Keep ordinary chat loadable if the optional runtime plugin is absent.
     def confirmed_receipts(event):return event.get_extra('dafeiyu_confirmed_delivery',[]) or []
-    def reply_text(rows):return '\n'.join(dict.fromkeys(r['text'] for r in rows if r.get('kind')=='reply' and r.get('text')))
 try:
     from dafeiyu.runtime.diagnostics import phase, metric
 except ImportError:
@@ -452,7 +452,7 @@ class NaturalChat(Star):
             return
         receipts=confirmed_receipts(event)
         if len(receipts)<=event.get_extra('jingjing_receipts_seen',0):return
-        text=reply_text(receipts)
+        text=reply_text(receipts, event)
         if not text:return
         mid = str(getattr(event.message_obj, 'message_id', '') or '')
         raw=getattr(event.message_obj,'raw_message',{}) or {};stamp=raw.get('time')

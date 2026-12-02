@@ -8,6 +8,7 @@ import sqlite3
 import time
 
 from astrbot.api import logger
+from dafeiyu.dialogue.bubbles import reply_text
 from dafeiyu.dialogue.catalog import MemoryCatalog
 from dafeiyu.dialogue.privacy_cache import privacy_cutoff
 from dafeiyu.memory.interaction import SENSITIVE
@@ -290,7 +291,7 @@ async def delivered(plugin, event):
         return
     context = event.get_extra(TURN)
     receipts = event.get_extra("dafeiyu_confirmed_delivery", []) or []
-    actual = "\n".join(dict.fromkeys(r["text"] for r in receipts if r.get("kind") == "reply" and r.get("text")))
+    actual = reply_text(receipts, event)
     if not actual:
         return
     # QQ may deliver the same words in several bubbles.
