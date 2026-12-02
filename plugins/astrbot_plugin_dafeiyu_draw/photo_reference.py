@@ -27,6 +27,9 @@ WINDOW_ACTION = re.compile(r"(?<!随)手(?!机)|手腕|手臂|肘|(?:扶|搭|撑
 SPECIAL_SEAT = re.compile(r"抱膝|盘腿|跷腿|翘腿|蜷腿|抬腿|抬脚")
 CLOSE_CROP = re.compile(r"特写|近景|近照|半身|只拍.{0,5}脸|衣着(?:细节)?留在[^。\n]{0,12}外")
 PHONE_IN_FRAME = re.compile(r"镜子|镜面|对镜|自拍的(?:样子|过程|人)|正在自拍|举着手机的样子")
+OWN_BACK = re.compile(r"(?:陈?听澜|我自己)(?:本人)?(?:的|全身)?(?:背影|背对(?:着)?(?:镜头|相机)|背向(?:镜头|相机))")
+OWN_REFLECTION = re.compile(r"(?:镜中|镜面上|镜子里)(?:清楚地?)?(?:映出|能看到|能看见|照出)"
+                            r"(?:陈?听澜|我自己)(?:本人)?的?(?:正脸|侧脸|脸|五官)")
 OFF_CAMERA = re.compile(r"不露脸|不露出脸|只(?:拍|有|见)背影|纯风景|空镜头|听澜(?:本人)?不(?:出|入)镜|"
                         r"画面(?:中|里)?(?:无人|没有人物)|(?:不拍|不要|不需要)(?:自拍|人像|人物)")
 ON_CAMERA = re.compile(r"^(?:一张|随手|日常|对镜)?(?:自拍|自画像)|"
@@ -136,15 +139,24 @@ def candid_scene(description: str, request: str, selfie: bool) -> str:
     return prior + marker + SHOT_CLAUSE.sub(keep_scene, current).rstrip("，, ")
 
 
-def face_in_frame(description: str, shows_face: bool | None, portrait: bool, request: str) -> bool:
-    if type(shows_face) is bool:
-        return shows_face
+def current_frame(description: str) -> str:
     brief = description.partition("以这些听澜自己的作品为灵感：")[0]
     for marker in ("\n爸爸指定的画面要求：", "\n本轮完整画面描述："):
         _, found, current = brief.rpartition(marker)
         if found and current.strip():
             brief = current
-    return not OFF_CAMERA.search(brief) and (portrait or specifically_requested(request, FACE_REQUEST) or bool(ON_CAMERA.search(brief)))
+    return brief
+
+
+def face_in_frame(description: str, shows_face: bool | None, portrait: bool, request: str) -> bool:
+    if type(shows_face) is bool:
+        return shows_face
+    brief = current_frame(description)
+    if OFF_CAMERA.search(brief):
+        return False
+    if specifically_requested(brief, OWN_BACK):
+        return specifically_requested(brief, OWN_REFLECTION)
+    return portrait or specifically_requested(request, FACE_REQUEST) or bool(ON_CAMERA.search(brief))
 
 
 def photo_input(description: str, presentation: str, face_sheet: Path, *,
@@ -205,5 +217,8 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
             return (style + CHARACTER + "由此刻的注意对象和相机位置决定头部转向、视线和面部透视。"
                     "\n本次画面要求：" + description), None
         return description, None
+    if specifically_requested(current_frame(description), OWN_BACK):
+        return (style + "听澜背向镜头，保留蓝紫色长卷发。只画取景内能看到的部分；拍到腰腿时，"
+                "她有普通双腿，腰后伸出一条蓝白鲸尾。衣着按此刻场景。\n本次画面要求：" + description), None
     return (style + "把镜头对准描述中的景物、物件或其他人物。拍摄者在镜头后，"
             "描述点明的手或背影可以自然入画。\n本次画面要求：" + description), None

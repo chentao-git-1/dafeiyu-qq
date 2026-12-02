@@ -502,6 +502,19 @@ class WorldDiaryCover(unittest.IsolatedAsyncioTestCase):
         self.assertIn('镜头后', harbor.args[1])
         self.assertIsNone(harbor.kwargs['reference'])
 
+    async def test_rear_view_with_a_standing_action_uses_only_her_visible_traits(self):
+        scene = '听澜背对镜头站在书架前，穿浅色开衫。'
+        await prepare_post_images(self.context,'雨天选画册。',image_prompt=scene)
+        call = self.generate.await_args
+        self.assertIsNone(call.kwargs['reference'])
+        self.assertIn('腰后伸出一条蓝白鲸尾',call.args[1])
+        self.assertIn(scene,call.args[1])
+        await prepare_post_images(self.context,'今天拍了听澜的背影。',image_prompt='只看思思的背影和门前那把伞。')
+        self.assertNotIn('腰后伸出一条蓝白鲸尾',self.generate.await_args.args[1])
+        self.assertIsNone(self.generate.await_args.kwargs['reference'])
+        await prepare_post_images(self.context,'试衣镜。',image_prompt='听澜背对镜头站在镜前，镜中映出听澜的正脸。')
+        self.assertEqual(self.generate.await_args.kwargs['reference'],self.sheet)
+
     async def test_manual_group_photo_preserves_both_people_and_their_requested_outfits(self):
         scene = '听澜和思思在窗边合影，听澜穿深绿外套，思思戴黄色围巾。'
         event = NS(message_str='发空间，画一张听澜和思思的合影', get_messages=lambda: [])
