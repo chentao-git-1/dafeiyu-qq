@@ -231,14 +231,18 @@ class DafeiyuDraw(Star):
                 except Exception as error:logger.warning('Drawing work scope unavailable: %s',type(error).__name__)
                 phase = 'generating'
                 human = event.message_str or ""
-                visible = face_in_frame(prompt, shows_face, event.get_extra("dafeiyu_verified_photo", False), human)
+                private_photo = presentation == "story_photo" and not event.get_group_id()
+                visible = face_in_frame(prompt, shows_face, event.get_extra("dafeiyu_verified_photo", False),
+                                        human, private_photo=private_photo)
                 owner_request = "" if event.get_extra("fishworld_wake_id") or event.get_extra("cron_job") else human
                 size = output_size(owner_request, prompt, shows_face=visible)
                 description, reference = photo_input(
                     prompt, presentation, self.image_dir.parent / "references" / FACE_SHEET,
                     shows_face=visible, chat_request=human, requested_pose=requested_pose,
+                    use_character_reference=private_photo,
                 )
-                if presentation == "story_photo" and visible and reference is None and free_view(prompt, human, requested_pose):
+                if (presentation == "story_photo" and visible and (private_photo or reference is None)
+                        and free_view(prompt, human, requested_pose)):
                     recent = []
                     read_recent = getattr(getattr(self, 'works', None), 'recent', None)
                     if callable(read_recent):

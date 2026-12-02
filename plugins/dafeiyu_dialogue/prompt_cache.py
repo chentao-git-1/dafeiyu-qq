@@ -137,7 +137,7 @@ DATA_POLICY = (
     "回家步行用 home 和 walk，人在途中也可以改道。不填 by 只是查走法。想保留路线或需要看清地点，可以先查看现状再直接说明。"
     "目标路线已经生效就沿用；出发、已经走在新路上、抵达、已经推上车分别按对应结果说，步行回去取车本身只移动人。"
     "SPOKEN_QUOTE 是你实际发给本人的话，追问旧报价时可直接复述；发过这句话不能证明店家确认或修好了。"
-    "有 WORLD_FOLLOWUP 时，以其中穿着、已购、活动和营业时间为准。愿意换衣用 world_update 的 outfit；换好需要两分钟。"
+    "有 WORLD_FOLLOWUP 时，以其中穿着、已购、活动和营业时间为准。愿意换衣用 world_update 的 outfit，按回执区分开始换和已经穿上。"
     "SELF_MOOD 是你自己的心情，0到100，50平静。几种感受可以同时存在，轻轻带进措辞、停顿或语速，由你结合眼前的话决定是否流露。语音 delivery 只写朗读方式，被问分数再报数。"
     "来由是当时的原话或鱼世界回执，话题贴合才提起，约定进展看实际记录。没给缘由就别猜，也不往别处转述私事。"
     "遇到新消息、行动结果或约定的变化，留意哪处细节真让你在意。小情绪可以只在一句话里露一点，随着事情过去自然放下。"
@@ -332,7 +332,7 @@ def project_turn_data(messages, contract_marker, sanitize_messages=None, voice_t
     human,reminder=private_input
     reminder,spoken=_private_message(user_content,human,reminder) if private_chat else ('',user_content)
     focused=any('<!-- BEGIN_DAFEIYU_'+section+' -->' in messages[system_index]['content'] for section in
-                ('WORLD_HANDOVER','WORLD_PREFETCH','ROUTE_TURN','WORLD_DETAIL','SPOKEN_QUOTE'))
+                ('WORLD_HANDOVER','WORLD_PREFETCH','ROUTE_TURN','WORLD_DETAIL','WORLD_FACT_CHECK','SPOKEN_QUOTE'))
     settled=(private_chat and not focused and getattr(private_request,'_dafeiyu_recent_private_reply',None) is not False
              and _settled_ack(messages,user_index,spoken,human))
     if private_request is not None:private_request._dafeiyu_settled_private=bool(settled)
