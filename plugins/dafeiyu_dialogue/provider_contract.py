@@ -262,12 +262,12 @@ class ProviderContracts:
             if self.closed:
                 return await chat(*args, **kwargs)
             own=contract_request(kwargs)
-            first_route=False
+            try_auto_choice=False
             if own:
                 scoped=route_tools(kwargs)
                 if scoped is kwargs:scoped=outfit_tools(kwargs)
                 if scoped is kwargs:scoped=personal_tools(kwargs)
-                first_route=scoped is not kwargs
+                try_auto_choice=scoped.get('tool_choice') == 'required' and kwargs.get('tool_choice') != 'required'
                 kwargs=scoped
                 kwargs['request_max_retries']=1
             structured=bool(STRUCTURED.get() and STRUCTURED_MARKER in str(kwargs.get('system_prompt') or ''))
@@ -286,7 +286,7 @@ class ProviderContracts:
                         result = await chat(*args, **kwargs)
                 except Exception as error:
                     message=str(error).lower()
-                    if (not first_route or getattr(error,'status_code',None) not in (400,422)
+                    if (not try_auto_choice or getattr(error,'status_code',None) not in (400,422)
                             or 'tool_choice' not in message or not any(s in message for s in ('not support','unsupported','invalid','not allowed'))):
                         raise
                     with turn_audit.provider_attempt(nonce):

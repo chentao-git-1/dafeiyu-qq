@@ -50,6 +50,14 @@ def assessment(evidence,index=0,kind='preference',status='active',**changes):
 
 
 class GenerationRecovery(unittest.TestCase):
+    def test_only_a_boolean_can_request_verbatim_wording(self):
+        proposal = json.loads(envelope('我想先自己待会儿。'))
+        self.assertFalse(parse_generation(json.dumps(proposal)).keep_wording)
+        for value in (False, 'true', 1, None, True):
+            with self.subTest(value=value):
+                result = parse_generation(json.dumps(dict(proposal, keep_wording=value)))
+                self.assertEqual(result.keep_wording, value is True)
+
     def test_only_factual_part_of_mixed_figurative_reply_requires_current_evidence(self):
         fact = '刚从书店回来'
         reply = '气得我尾巴都打结了。' + fact + '。'
@@ -223,9 +231,11 @@ class SingleGeneration(unittest.IsolatedAsyncioTestCase):
     asyncTearDown=fixture.NativeHooks.asyncTearDown
     run_hooks=fixture.NativeHooks.run_hooks
 
-    async def ready(self,text='我的电脑开不了机',learning=True):
+    async def ready(self,text='我的电脑开不了机',learning=True,*,message_id=None):
         self.plugin.config.update(generation_contract=True,learning_v2=learning,retrieval_index_v2=True)
         e=fixture.event(text);req=fixture.ProviderRequest(prompt=text,system_prompt='trusted persona')
+        if message_id is not None:
+            e.message_obj.message_id = message_id
         async def model(**kwargs):
             if '只核对本轮学习提案' in kwargs.get('system_prompt',''):
                 packet=json.loads(kwargs['prompt'])
@@ -242,6 +252,28 @@ class SingleGeneration(unittest.IsolatedAsyncioTestCase):
         await self.plugin.review_response(e,response)
         self.assertEqual(response.completion_text,reply);self.context.get_using_provider_async.return_value.text_chat.assert_not_awaited()
         self.assertNotIn('BEGIN_JINGJING_SPOKEN',req.system_prompt);e.send.assert_not_awaited()
+
+    async def test_deliberate_words_skip_polishing_and_still_go_through_factual_review(self):
+        guard = NS(rewrite_if_repeated=AsyncMock(return_value='好啦好啦，都听你的。'))
+        lookup = self.context.get_registered_star
+        self.context.get_registered_star = lambda name: (NS(activated=True, star_cls=guard)
+            if name == 'dafeiyu_ux_guard' else lookup(name))
+        for mid, human, reply in [('101', '爸爸说你该睡了', '我不想睡，先让我自己待会儿。'),
+                                  ('102', '我知道你不爱听，我就继续说', '别再拿这事逗我。你他妈有完没完？')]:
+            event, _ = await self.ready(human, message_id=mid)
+            self.assertTrue(event.get_extra('dafeiyu_generation_contract'))
+            obj = dict(json.loads(envelope(reply, intent='chat')), focus=['social'], keep_wording=True)
+            response = NS(completion_text=json.dumps(obj, ensure_ascii=False), tools_call_name=[])
+            await self.plugin.review_response(event, response)
+            self.assertEqual(response.completion_text, reply)
+            self.assertEqual(event.get_extra('dafeiyu_generation_final_text'), reply)
+        guard.rewrite_if_repeated.assert_not_awaited()
+        event, _ = await self.ready('你真的发了吗', message_id='103')
+        claim = dict(kind='external_action', span='已经发了', evidence_ids=['human:current'])
+        obj = dict(json.loads(envelope('我已经发了。', claims=[claim])), focus=['action'], keep_wording=True)
+        response = NS(completion_text=json.dumps(obj, ensure_ascii=False), tools_call_name=[])
+        await self.plugin.review_response(event, response)
+        self.assertEqual(response.completion_text, UNAVAILABLE)
 
     async def test_repeated_banter_is_checked_before_binding_voice_and_saving_final_text(self):
         from data.plugins.dafeiyu_ux_guard import main as ux

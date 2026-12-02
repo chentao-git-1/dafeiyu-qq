@@ -494,7 +494,7 @@ class GenerationWorkflow:
             # Check factual claims and history-primed casual replies before delivery.
             stage='review'
             draft = generated.reply
-            if (not recover and not generated.claims and not tool_rows and not latest
+            if (not recover and not generated.keep_wording and not generated.claims and not tool_rows and not latest
                     and set(generated.focus) <= {'social', 'feedback'} and generated.await_reply is None
                     and privacy['action'] == 'none' and not event.get_extra('dafeiyu_public_privacy')
                     and not event.get_extra('dafeiyu_confirmed_delivery')):
