@@ -172,8 +172,24 @@ class OwnerReplyNudge(unittest.IsolatedAsyncioTestCase):
         self.provider.text_chat.assert_not_awaited()
         self.context.send_message.assert_not_awaited()
 
+    async def test_review_keeps_the_exact_exchange_recorded_after_its_receipt(self):
+        event = await self.exchange("我过一会要上车。", reply=QUESTION)
+        stamp = self.now
+        self.now += 1
+        mid = event.message_obj.message_id
+        self.exchanges.record(OWNER, fixture.ORIGIN, mid, "我过一会要上车。", QUESTION)
+        self.now += 1
+        self.exchanges.record(OWNER, fixture.ORIGIN, "other", "后来才说的私事。", "哦。")
+        question, recent = self.engine.review_input("chat:"+mid, stamp)
+        self.assertEqual(question, QUESTION)
+        self.assertEqual([item["爸爸原话"] for item in recent], ["我过一会要上车。"])
+
     async def test_unstructured_question_plans_only_then_sends_once_across_restarts(self):
         question = "还有五分钟关检票口，要我订刚才那一班车吗？"
+        self.now -= 90
+        self.exchanges.record(OWNER, fixture.ORIGIN, "earlier", "下车后我要开会，手机会收起来。", "记得带车票。")
+        self.exchanges.record("90001234", "dafeiyu-qq:FriendMessage:90001234", "elsewhere", "旁人的计划", "好。")
+        self.now += 90
         await self.exchange("我现在就在站台。", reply=question, record_exchange=True)
         self.provider.text_chat.side_effect = [model_decision("wait", minutes=2), SEND]
         await self.engine.tick()
@@ -182,6 +198,8 @@ class OwnerReplyNudge(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(initial["首次规划"])
         self.assertEqual(initial["已等待分钟"], 0)
         self.assertEqual(initial["上次实际发出的问题"], question)
+        self.assertEqual([item["爸爸原话"] for item in initial["发问前爸爸在同一私聊的原话"]],
+                         ["下车后我要开会，手机会收起来。", "我现在就在站台。"])
         self.reopen()
         self.now += 119
         await self.engine.tick()

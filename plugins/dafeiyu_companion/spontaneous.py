@@ -145,15 +145,16 @@ class InitiativeEngine:
                                 'source': deepcopy(record.get('source', {}))})
         return sources
 
-    def conversation_candidates(self):
+    def conversation_candidates(self, *, before=None, include_message_id=None):
         natural=self.active('dafeiyu_natural_chat')
         if not natural or not callable(getattr(natural,'exchange_store',None)):return []
         from dafeiyu.dialogue.catalog import MemoryCatalog
         from dafeiyu.memory.interaction import privacy_time
         path=natural.exchange_store().path
         rows=MemoryCatalog._read(path,"SELECT id,human,reply,at FROM exchanges WHERE qq=? AND origin=? AND at>=? "
-            "AND message_id NOT GLOB 'fishworld_*' AND human NOT LIKE '【鱼的世界后台唤醒；%' ORDER BY at DESC,id DESC LIMIT 6",
-            (OWNER,SESSION,max(self.clock()-7*86400,privacy_time(path,SESSION))))
+            "AND message_id NOT GLOB 'fishworld_*' AND human NOT LIKE '【鱼的世界后台唤醒；%' "
+            "AND (? IS NULL OR at<=? OR message_id=?) ORDER BY at DESC,id DESC LIMIT 6",
+            (OWNER,SESSION,max(self.clock()-7*86400,privacy_time(path,SESSION)),before,before,include_message_id))
         result=[]
         for row in rows:
             if not row['human'] or not 0<=self.clock()-row['at']<=7*86400:continue

@@ -60,7 +60,8 @@ class ConversationClock(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(clock['对方上条消息'], {'发于':'2025-12-31 23:59', '距本条分钟':2, '相隔自然日':1})
         self.assertEqual(clock['听澜上条消息']['相隔自然日'], 0)
         self.assertEqual(clock['近期原话时间'][0], {'发于':'2025-12-31 23:59', '说话人':'对方',
-                                                '原话片段':quote, '说话当天的次日':'2026-01-01'})
+                                                '原话片段':quote, '日历词对应日期':{'明天':'2026-01-01'},
+                                                '说话当天的次日':'2026-01-01'})
         self.assertEqual(clock['近期原话时间'][1]['原话片段'], '我把书名记下来了。')
         wire = [{'role':'system','content':req.system_prompt}, *copy.deepcopy(req.contexts), {'role':'user','content':'好'}]
         project_turn_data(wire, 'trusted persona', private_chat=True, private_input=('好',None), private_request=req)
@@ -73,6 +74,18 @@ class ConversationClock(unittest.IsolatedAsyncioTestCase):
                                                    count=30, self_id=int(fixture.BOT))
         self.context.get_using_provider_async.return_value.text_chat.assert_not_awaited()
         e.send.assert_not_awaited()
+
+    async def test_original_plan_and_revision_survive_intervening_small_talk(self):
+        lines = [('明早去书店看那本画册。', 600), ('今晚先收拾一下。', 560),
+                 ('改到下午吧。', 120), ('我刚才喝完茶了。', 50),
+                 ('伞找到了。', 30), ('放门口就好。', 15)]
+        rows = [message(fixture.OWNER, str(n), NOW-offset, words) for n,(words,offset) in enumerate(lines)]
+        contexts = [{'role':'user','content':words} for words,_ in lines]
+        _, _, clock = await self.turn(rows, contexts, text='去书店是几点来着？')
+        anchors = clock['近期原话时间']
+        self.assertEqual([item['原话片段'] for item in anchors], [lines[i][0] for i in (0,2,4,5)])
+        self.assertEqual(anchors[0]['日历词对应日期'], {'明早':'2026-01-01'})
+        self.assertEqual(anchors[1]['发于'], '2025-12-31 23:59')
 
     async def test_hours_apart_proactive_message_and_delayed_processing_have_separate_clocks(self):
         sent = NOW-2*3600
