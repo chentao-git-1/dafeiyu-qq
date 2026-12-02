@@ -48,7 +48,7 @@ from . import action_continuity, fact_check, handovers, photo_reply, private_dia
 from .spoken_price import QUOTE, prior_price
 from .recent_closing import recent_bedtime_closing
 from .prompt_cache import choice_invitation
-from . import followthrough, mood_timeline, turn_audit
+from . import followthrough, mood_timeline, self_mood, turn_audit
 from .world_activity import FLOW, proposed_share, quiet_result, raw_text
 from . import speech_receipt
 from .wardrobe import guard_draw, finish_draw, portrait_prompt, reserve_change
@@ -537,6 +537,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
     @filter.after_message_sent(priority=-sys.maxsize)
     async def sync_confirmed_history(self,event):
         await followthrough.delivered(self,event)
+        await self_mood.delivered(self,event)
         if not event.get_extra('dafeiyu_generation_valid',False) or event.get_extra('dafeiyu_semantic_forgetting',False):return
         from dafeiyu.memory.content import content_text
         receipts=event.get_extra('dafeiyu_confirmed_delivery',[])

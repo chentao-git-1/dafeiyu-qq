@@ -1,10 +1,12 @@
 """Connect world observations, accepted photo requests, and optional owner updates."""
+from datetime import datetime
 import re
 import time
 
-from . import self_mood, turn_audit
+from . import self_mood, transit_scene, turn_audit
 from .live_progress import fresh
 from .route_receipts import current_route, fish_tool
+from .world_observation import SHANGHAI
 from .world_activity import FLOW, add_packet, fish_for, now_facts, proposed_share, raw_text
 from .wardrobe import (AFTER_MEAL, CANCEL, CHASE_PHOTO, CLOTHES, LATER, OTHER_IMAGE, PHOTO_DONE, REPAIRED, RETAKE, SPOKEN_WEAR,
                        current_look, outfit_wording, photo_followup, photo_intent, prepare_photo,
@@ -41,7 +43,7 @@ async def begin(plugin,event,req,source,items,turn):
     if (not intent and followup and (CHASE_PHOTO.search(human) or RETAKE.search(human)) and pending and not pending["change"]
             and pending["stage"] in ("held","cancelled")):
         intent="current"
-    direct=bool(intent=="current" and "明天" not in human and not (AFTER_MEAL.search(human) or LATER.search(human)))
+    direct=bool(intent in ("current","scene") and "明天" not in human and not (AFTER_MEAL.search(human) or LATER.search(human)))
     resume=bool(not intent and pending and ((automatic and pending["stage"] in ("waiting","changing")) or followup))
     f=dict(context=plugin.context, event=event, scope=scope, auto=automatic, human=human,
            intent=intent,direct_photo=direct,resume=resume,pending=pending,offer=None,shares=shares,tools=req.func_tool,
@@ -67,22 +69,29 @@ async def attach(plugin,event,req):
         return
     if not f["facts"] and event.get_extra("dafeiyu_prefetched_world_now"):
         f["facts"]=now_facts(event.get_extra("dafeiyu_prefetched_world_now"))
-    need_photo_view=(f["intent"] or f["resume"]) and not (f["direct_photo"] and current_look(f)["look"])
+    need_photo_view=(f["intent"] or f["resume"]) and not (f["direct_photo"] and current_look(f)["look"] and f["facts"].get("你在"))
     if f["outing"] or need_photo_view:
         f["view"]=await current_route(plugin.context,event,f["scope"],details=True)
     packet={}
     if f["direct_photo"]:
+        now = time.time()
+        view = f.get("view")
+        if not fresh(view, now):
+            where = f["facts"].get("你在", "")
+            stamp = (event.get_extra("fishworld_heartbeat_snapshot") or {}).get("at", now)
+            view = {"time": datetime.fromtimestamp(stamp, SHANGHAI).isoformat(), "text": where,
+                    "kind": "trip" if "的路上" in where else "place",
+                    "activities": [{"name": f["facts"]["在做"]}] if f["facts"].get("在做") else []} if where else None
+        f["view"] = transit_scene.with_departure(plugin, event, view, now)
         photo={"当前穿着":current_look(f)["look"] or None}
         view=f.get("view")
-        if fresh(view, time.time()) and view.get("text"):
+        if fresh(view, now) and view.get("text"):
             photo["当前地点或行程"]=view["text"]
             activities=[task["name"] for task in view.get("activities",[]) if task.get("name")]
             if activities:
                 photo["当前活动"]=activities
-        elif not view and f["facts"].get("你在"):
-            photo["当前地点或行程"]=f["facts"]["你在"]
-            if f["facts"].get("在做"):
-                photo["当前活动"]=[f["facts"]["在做"]]
+            if view.get("waiting_for"):
+                photo["拍摄时的行程"] = transit_scene.waiting_text(view)
         packet["本次生活照"]=photo
     elif f["intent"] or f["resume"]:
         packet["约定的穿搭照片"]=await prepare_photo(plugin,event,req,f)

@@ -554,8 +554,10 @@ class GenerationWorkflow:
             if sent:
                 await self.natural().remember_delivered_reply(event)
                 await self.enqueue_learning(event)
-            await self_mood.commit(self,event,withheld=bool(recover or privacy.get("action","none")!="none"
-                                   or event.get_extra("dafeiyu_semantic_forgetting",False)))
+            trusted_mood = (original_object and not recover and not generated.framing_recovered
+                            and not event.get_extra("dafeiyu_recovery_attempts") and privacy.get("action", "none") == "none"
+                            and not event.get_extra("dafeiyu_semantic_forgetting") and not event.get_extra("dafeiyu_public_privacy"))
+            await self_mood.commit(self, event, withheld=not trusted_mood, spoken=body if body == generated.reply else "")
             if (generated.await_reply is not None and original_object and not recover
                     and not generated.framing_recovered and not event.get_extra('dafeiyu_recovery_attempts')
                     and privacy['action'] == 'none' and not event.get_extra('dafeiyu_public_privacy')

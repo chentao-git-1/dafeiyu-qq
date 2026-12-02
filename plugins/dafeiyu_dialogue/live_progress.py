@@ -3,6 +3,7 @@ from datetime import datetime
 import re
 
 from .world_observation import SHANGHAI
+from . import transit_scene
 
 
 # Match a whole question to the addressee. A substring such as 到家了吗
@@ -80,7 +81,7 @@ def self_report(sentence, names):
 
 
 def claims_progress(text, names=()):
-    return any(factual(p,names) and not PAST.search(p) and (RIDE.search(p) or ARRIVED.search(p)
+    return any(factual(p,names) and not PAST.search(p) and (RIDE.search(p) or transit_scene.INTERIOR.search(p) or ARRIVED.search(p)
                or END.search(p) or NOT_STARTED.search(p)) for s in parts(text)
                if self_report(s,names) for p in re.split(r"[，,]",s))
 
@@ -97,6 +98,8 @@ def fresh(view, now):
     stamp = timestamp((view or {}).get('time'))
     if stamp is None or not -10 <= now - stamp <= 90:
         return False
+    if view.get("departure") and stamp < view["departure"] <= now:
+        return False
     deadlines = [a.get('until') for a in view.get('activities', [])]
     if view.get('kind') == 'trip':
         deadlines.append(view.get('arrive'))
@@ -106,6 +109,8 @@ def fresh(view, now):
 def state_summary(view, focus=""):
     if not view or not view.get("text"):
         return "我现在的状态还没核实清楚。"
+    if view.get("waiting_for") and focus in ("", "place", "activity"):
+        return transit_scene.waiting_text(view)
     place = view["text"].removeprefix("你现在").removeprefix("你")
     here = "我" + (place if place.startswith(("在", "正", "去")) else "在" + place)
     active = [a for a in view.get("activities", []) if a.get("name")]
@@ -159,12 +164,14 @@ def conflicts(text, view, names=()):
             if not factual(part,names) or PAST.search(part) or RETRACT.search(sentence):
                 continue
             negative = bool(re.search(r"没|尚未|还未|并未|不是|别|不在", part))
-            if RIDE.search(part) and not re.search(r"没(?:有)?(?:在|坐|上|骑)|不在|尚未上|还未上",part):
+            if view.get("waiting_for") and not negative and (transit_scene.INTERIOR.search(part) or transit_scene.RIDE_DETAIL.search(part)):
+                return True
+            if (RIDE.search(part) or transit_scene.INTERIOR.search(part)) and not re.search(r"没(?:有)?(?:在|坐|上|骑)|不在|不是(?:坐|在)|尚未上|还未上",part):
                 place = view.get("text", "")
                 if re.search(r"车上(?:没有|没|找不到)(?:座|位)|站着晃回来",part):
                     # A route receipt describes transport, not which seats are occupied.
                     return True
-                if view.get("kind") != "trip" or re.search(r"等(?:公交|车|出租|地铁)|步行|准备出发|步行去", place):
+                if view.get("waiting_for") or view.get("kind") != "trip" or re.search(r"等(?:公交|车|出租|地铁)|步行|准备出发|步行去", place):
                     return True
                 if "骑" in part:
                     if "骑" not in place: return True

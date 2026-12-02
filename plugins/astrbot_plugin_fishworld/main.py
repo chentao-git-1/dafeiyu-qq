@@ -38,6 +38,7 @@ from .core import (
     wake_prompt,
 )
 from . import growth_actions, heartbeat_scheduler
+from .instant_activity import InstantActivities
 from .followthrough import Followthrough
 from .heartbeat_tasks import HeartbeatTasks
 from .mcp_recovery import FishWorldMCPRecovery
@@ -132,6 +133,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
         self._history_guard = None
         self._active_plan_offer = None
         self.mcp_recovery = FishWorldMCPRecovery()
+        self.instant_activities = InstantActivities(self)
 
     async def public_outfit_at(self, day, at, *, scene_row=None):
         """Read the resident's confirmed clothing at a dated public event."""
@@ -614,6 +616,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
     async def heartbeat_admit(self, event, request):
         snapshot = event.get_extra("fishworld_heartbeat_snapshot")
         if snapshot is None:
+            self.instant_activities.attach(event, request)
             return
         growth = ""
         try:
@@ -654,6 +657,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             return
         from .heartbeat_travel import attach_travel_guard
         attach_travel_guard(self, event, request)
+        self.instant_activities.attach(event, request)
         previous = getattr(request, "_fishworld_personal_context", "")
         if previous:
             request.system_prompt = request.system_prompt.replace(previous, "", 1)
@@ -1074,6 +1078,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                     )
                 else:
                     self.store.data.pop("heartbeat", None)
+                    self.store.data.pop("recent_instant", None)
                     self.store.data.update(binding=None, world_plans=[], world_intention=None, world_active_day="", outfit_photo=None, world_shares=[], self_mood=None,mood_journal=None,growth_actions=None)
                     self._save()
                     reply = "已解绑，停止轮询。已有待处理事件保留，重新绑定后可能投递到新会话。"
