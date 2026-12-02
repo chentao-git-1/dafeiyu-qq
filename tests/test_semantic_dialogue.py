@@ -22,7 +22,7 @@ from data.plugins.dafeiyu_dialogue.context_builder import compose, BEGIN, END
 from data.plugins.dafeiyu_dialogue.retrieval import lexical_rank, recall_candidates, semantic_select
 from data.plugins.dafeiyu_dialogue.evidence_gate import validate_claims
 from data.plugins.dafeiyu_dialogue.main import Dialogue
-from data.plugins.dafeiyu_dialogue.persona import compact_persona, replace_persona
+from data.plugins.dafeiyu_dialogue.persona import character_for_persona, compact_persona, replace_persona, semantic_persona
 from data.plugins.dafeiyu_dialogue.review import review, parse_review, verify_revision, UNAVAILABLE
 from data.plugins.dafeiyu_dialogue.self_state import self_state
 natural = importlib.import_module('data.plugins.dafeiyu_natural_chat.main')
@@ -195,6 +195,32 @@ class ReviewContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replace_persona(seed+seed,seed),(seed+seed,False))
         custom='用户完全自定义的人设\n禁止修改这项规则'
         self.assertEqual(compact_persona(custom),custom)
+
+    async def test_operator_card_and_previous_import_keep_the_same_world_identity(self):
+        from dafeiyu.memory.self_profile import self_profile
+        seed = (STAGE.parent / 'persona/live.md').read_text(encoding='utf-8')
+        old = seed.replace('# 陈听澜\n你叫陈听澜，自称听澜', '# 哦鲸鲸\n你叫哦鲸鲸，自称鲸鲸')
+        old = old.replace('你在鱼的世界生活。当天的经历可以影响当下心情，过后也会淡下来。跨日反复出现的选择才可能慢慢变成习惯，你也可以改变主意。',
+                          '鱼的世界就是你真实的生活，你在那里的一切以 world_now 看到的为准。')
+        old = old.replace('从自己的可公开作品、核验过的去身份活动', '从鲸鲸自己的可公开作品、核验过的去身份活动')
+        old = old.replace('7000000001', '8000000001').replace('\n', '\r\n')
+        character = {'stable_profile': self_profile()}
+        for card in (old, seed):
+            self.assertEqual(character_for_persona(character, card)['stable_profile']['name'], '陈听澜')
+            for compiler in (compact_persona, semantic_persona):
+                compiled = compiler(card)
+                for phrase in ('你叫陈听澜，自称听澜', 'world_now', 'world_history', '当下心情', '跨日', '习惯',
+                               '临湾', '过去的角色故事', '旧故事不能替代世界记录'):
+                    self.assertIn(phrase, compiled)
+                self.assertNotIn('鲸鲸', compiled)
+                self.assertIn('8000000001' if card == old else '7000000001', compiled)
+        for custom in (old.replace('自称鲸鲸', '自称小鹿'), old.replace('温软、好奇', '冷静、严肃'),
+                       old.replace('需要核实时用', '我这张卡改叫小鹿。需要核实时用'),
+                       '# 另一张卡\r\n你叫哦鲸鲸，自称小鹿。'):
+            self.assertEqual(compact_persona(custom), custom)
+            self.assertEqual(semantic_persona(custom), custom)
+            self.assertNotIn('name', character_for_persona(character, custom)['stable_profile'])
+        self.assertEqual(character['stable_profile']['name'], '陈听澜')
 
 
 class SemanticSelection(unittest.IsolatedAsyncioTestCase):

@@ -1,6 +1,7 @@
 """Offline QQ binding, notification polling, native FishWorld observation and dispatch."""
 from collections import Counter
 from contextlib import asynccontextmanager
+import asyncio
 from datetime import datetime
 import json
 from pathlib import Path
@@ -24,6 +25,7 @@ from astrbot_plugin_fishworld.core import BEIJING, StateStore
 from astrbot_plugin_fishworld.heartbeat_notes import HeartbeatNotes
 from astrbot_plugin_fishworld.main import FishWorldPlugin
 from dafeiyu.dialogue.generation import empty_learning
+from dafeiyu.dialogue.growth import GrowthStore
 from dafeiyu_dialogue.main import Dialogue
 from dafeiyu_dialogue.world_activity import parse_scoped
 
@@ -46,6 +48,52 @@ class NotificationFeed:
 
 
 class HeartbeatIntegration(unittest.IsolatedAsyncioTestCase):
+    async def test_confirmed_visits_can_become_a_habit_on_a_later_heartbeat(self):
+        self.dialogue.config["personality_growth_v1"] = True
+        self.dialogue._growth = GrowthStore(self.directory / "growth.db", clock=lambda: self.now)
+        self.dialogue.growth_lock = asyncio.Lock()
+        self.registry["dafeiyu_natural_chat"].star_cls.actor_owner = lambda: "11"
+        self.config["event_kinds"] = ["arrive", "message"]
+        self.activity = "睡觉"
+        await self.bind()
+        await self.plugin.check()
+
+        for _ in range(3):
+            self.now += 86400
+            self.feed.items = [{"kind": "arrive", "text": "到达：图书馆", "t": int(self.now * 1000)}]
+            await self.plugin.check()
+        self.assertFalse(self.events)
+        self.plugin = self.load()
+
+        tendency = "空闲时会想到去图书馆走走"
+        async def assess(**request):
+            packet = json.loads(request["prompt"])
+            if "proposal" in packet:
+                value = {"accepted": True, "reason": "只概括了连续几天的到访。"}
+            else:
+                experiences = packet["experiences"]
+                self.assertEqual(len(experiences), 3)
+                self.assertTrue(all(e["details"]["nature"] == "verified_fishworld_action" for e in experiences))
+                self.assertTrue(all(e["details"]["activity"] == "visit_library" for e in experiences))
+                value = dict(decision="update", target_id="", tendency=tendency, when="手头事情办妥以后",
+                             counterweight="有约先赴约", evidence_ids=packet["new_evidence_ids"],
+                             reason="几次独立的到访。")
+            return SimpleNamespace(completion_text=json.dumps(value, ensure_ascii=False))
+
+        provider = SimpleNamespace(text_chat=AsyncMock(side_effect=assess))
+        self.context.get_using_provider_async = AsyncMock(return_value=provider)
+        self.dialogue.metered_provider = lambda model, purpose: model
+        self.assertEqual(await self.dialogue.review_growth(), 1)
+        self.activity = "休息"
+        self.now += 300
+        await self.plugin.check()
+        event, = self.events
+        request = await self.start_request(event, unified=False)
+        self.assertEqual(request.system_prompt.count(tendency), 1)
+        self.assertIn("有约先赴约", request.system_prompt)
+        self.assertEqual(provider.text_chat.await_count, 2)
+        self.qq_send.assert_not_awaited()
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -345,6 +393,47 @@ class HeartbeatIntegration(unittest.IsolatedAsyncioTestCase):
         entries = (notes.directory / "activity" / "2026-11-30.md").read_text(encoding="utf-8").splitlines()
         self.assertIn("你买了 1 份蜂蜜面包", entries[-1])
         self.assertFalse(notes.pending())
+        self.qq_send.assert_not_awaited()
+
+
+    async def test_authorized_global_tendencies_reach_both_heartbeat_modes_and_rollback_clears_them(self):
+        self.dialogue.config["personality_growth_v1"] = True
+        trait = {"tendency": "做选择时更愿意试一试新办法", "when": "有两种可行的做法时",
+                 "counterweight": "约定在先时按约定办", "evidence_ids": ["私密资料编号"]}
+        profile = {
+            "global": {"version": 3, "tendencies": [trait]},
+            "with_current_person": {"version": 2, "tendencies": [{"tendency": "仅对私聊对象的称呼"}]},
+        }
+        self.dialogue.growth_profile = AsyncMock()
+        await self.bind()
+        for unified in (True, False):
+            with self.subTest(unified=unified):
+                self.dialogue.growth_profile.return_value = profile
+                self.dialogue.config["personality_growth_v1"] = True
+                await self.plugin.check()
+                event = self.events[-1]
+                event.set_extra("fishworld_heartbeat_standalone", not unified)
+                req = await self.start_request(event, unified=unified)
+                self.dialogue.growth_profile.assert_awaited_with()
+                self.assertEqual(req.system_prompt.count(trait["tendency"]), 1)
+                self.assertIn(trait["when"], req.system_prompt)
+                self.assertIn(trait["counterweight"], req.system_prompt)
+                self.assertNotIn("私密资料编号", req.system_prompt)
+                self.assertNotIn("仅对私聊对象的称呼", req.system_prompt)
+                reads = len(self.calls)
+                await self.plugin.heartbeat_admit(event, req)
+                self.assertEqual(req.system_prompt.count(trait["tendency"]), 1)
+                self.dialogue.growth_profile.return_value = {"global": {"version": 4, "tendencies": []}}
+                await self.plugin.heartbeat_admit(event, req)
+                self.assertNotIn(trait["tendency"], req.system_prompt)
+                self.dialogue.config["personality_growth_v1"] = False
+                self.dialogue.growth_profile.reset_mock()
+                await self.plugin.heartbeat_admit(event, req)
+                self.dialogue.growth_profile.assert_not_awaited()
+                self.assertNotIn(trait["tendency"], req.system_prompt)
+                self.assertEqual(len(self.calls), reads)
+                await self.finish(event, {})
+                self.now += 300
         self.qq_send.assert_not_awaited()
 
 

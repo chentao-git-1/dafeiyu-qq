@@ -18,5 +18,5 @@ def identity_profile():
 
 def profile_context():
     value=self_profile()
-    return ('\n【鲸鲸自己的画像】\n'+value['tone']+'。'+value['judgement']+'。'
+    return ('\n【自己的稳定画像】\n'+value['tone']+'。'+value['judgement']+'。'
         '初始兴趣可按需要查询，过去喜欢什么不规定此刻要聊什么；这些不是人的资料或现实身体生活记录。')

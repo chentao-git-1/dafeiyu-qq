@@ -73,6 +73,7 @@ def fresh_state(now: float) -> dict:
         "outfit_photo": None,
         "self_mood": None,
         "mood_journal": None,
+        "growth_actions": None,
         "world_shares": [],
         "world_active_day": "",
         "talk_at": {},
@@ -90,6 +91,9 @@ class StateStore:
             raw = json.loads(path.read_text(encoding="utf-8"))
             self._validate(raw)
             self.data.update(raw)
+            if self.data.get("growth_actions") is None:
+                from .growth_actions import bound_ledger
+                self.data["growth_actions"] = bound_ledger(self.data, now)
             from .mood_history import valid as valid_journal
             if not valid_journal(self.data.get("mood_journal")):
                 self.data["mood_journal"]=None
@@ -200,6 +204,8 @@ class StateStore:
         binding, paused = self.data["binding"], self.data["paused"]
         self.data = fresh_state(now)
         self.data.update(key_hash=digest, binding=binding, paused=paused)
+        from .growth_actions import bound_ledger
+        self.data["growth_actions"] = bound_ledger(self.data, now)
         self.save()
         return True
 
@@ -227,13 +233,10 @@ class StateStore:
             for x in items
         ):
             raise ValueError("通知事件结构无效")
-        if not self.data["cursor"]:
-            self.data["cursor"] = payload["cursor"]
-            self.save()
-            return 0  # First request only establishes the baseline.
+        baseline = not self.data["cursor"]
         known = set(self.data["seen"]) | {x["id"] for x in self.data["pending"]}
         additions = []
-        for item in items:
+        for item in items if not baseline else ():
             identity = fingerprint(item)
             if item["kind"] not in enabled or item["kind"] not in KINDS or identity in known:
                 continue
@@ -241,9 +244,15 @@ class StateStore:
             additions.append({"id": identity, "item": item, "received": now})
         if len(self.data["pending"]) + len(additions) > MAX_PENDING:
             raise ValueError("待投递队列已满，保留旧游标")
-        self.data["pending"].extend(additions)
-        self.data["cursor"] = payload["cursor"]
-        self.save()
+        from .growth_actions import collect
+        ledger = collect(self.data, () if baseline else items, now)
+        previous = {key: self.data[key] for key in ("pending", "cursor", "growth_actions")}
+        self.data.update(pending=[*previous["pending"], *additions], cursor=payload["cursor"], growth_actions=ledger)
+        try:
+            self.save()
+        except Exception:
+            self.data.update(previous)
+            raise
         return len(additions)
 
     def consume(self, rows: list[dict]) -> None:

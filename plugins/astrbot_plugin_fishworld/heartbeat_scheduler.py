@@ -70,6 +70,32 @@ def has_native_access(request):
             and tool.mcp_tool.name == "world_now" and tool.active)
 
 
+async def growth_section(context):
+    """Read the dialogue plugin's global view without a QQ turn or a model call."""
+    meta = context.get_registered_star("dafeiyu_dialogue")
+    dialogue = getattr(meta, "star_cls", None) if getattr(meta, "activated", False) else None
+    enabled = getattr(dialogue, "growth_enabled", None)
+    if not callable(enabled) or not enabled():
+        return ""
+    profile = await dialogue.growth_profile()
+    current = context.get_registered_star("dafeiyu_dialogue")
+    if not getattr(current, "activated", False) or getattr(current, "star_cls", None) is not dialogue or not enabled():
+        return ""
+    state = profile.get("global") or {}
+    if not state.get("version") or not state.get("tendencies"):
+        return ""
+    fields = ("tendency", "when", "counterweight")
+    tendencies = [{key: row[key] for key in fields} for row in state["tendencies"]
+                  if all(isinstance(row.get(key), str) and row[key].strip() for key in fields)]
+    if not tendencies:
+        return ""
+    body = json.dumps(tendencies, ensure_ascii=False).replace("<", "\\u003c")
+    return ("\n<!-- BEGIN_FISHWORLD_GLOBAL_TENDENCIES -->\n"
+            "轮到自己选日常活动时，可以参考已形成的全局倾向，结合适用情境和反向分寸决定。"
+            "世界现状、待办顺序和工具权限照旧；倾向不能证明活动已经发生。\n"
+            + body + "\n<!-- END_FISHWORLD_GLOBAL_TENDENCIES -->")
+
+
 def attach_native_snapshot(request, snapshot, instruction):
     from .heartbeat_world import bounded_overview
     text = bounded_overview(snapshot["result"])
