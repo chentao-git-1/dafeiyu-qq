@@ -70,9 +70,9 @@ python scripts/run_tests.py test_heartbeat_scheduler.py test_heartbeat_world.py 
 
 听澜在原本那次回复里自行判断哪些经历触动了她，也可以在新进展发生后放下一份旧感受。心情记录保留本轮可核对的鱼世界通知或成功回执短摘。QQ 聊天只留原消息的位置和校验标记，原会话能从已有且仍可见的聊天记录取回短摘。删除原消息对应的聊天记忆后，心情模块也取不到原话。其他会话只带感受，后台自主活动不会取出 QQ 私聊原文。普通轮询不因查看同一件事再次加分，写回复和发语音时由听澜自己选择怎么表达。
 
-穿搭照默认可按文字描述生成。要为角色固定外观，可自行提供有权使用的 JPEG 参考图，放在已安装的 `dafeiyu/media/drawing/tinglan-reference.jpg` 后重新加载相关插件。
+QQ 空间给动态配图时，听澜本人露脸就会自动用已经安装的角色参考图。可以提供一张清楚的肖像或一页多角度设定图，放在画图插件的私有目录 `data/plugin_data/astrbot_plugin_dafeiyu_draw/references/tinglan-face.jpg`。使用旧位置 `dafeiyu/media/drawing/tinglan-reference.jpg` 的安装也可沿用原图。参考图只用来辨认听澜，表情、动作、穿着和取景按动态里的场景决定。合影只给她本人参考五官，拼图按每格的主角取景，纯风景和旁人的镜头不会带上她的参考图。
 
-QQ 自拍和空间配图共用画图插件的私有参考页 `data/plugin_data/astrbot_plugin_dafeiyu_draw/references/tinglan-face.jpg`。上排放睁眼正面、侧脸，下排放笑容、眨眼及原角色整体外形。听澜露脸时，插件把整页随这一次生图请求传入，表情、衣服和场景由本次描述决定。拍风景或其他人时，脸部参考页留在服务器。
+想只依文字生成，可以对这条空间动态说“不用脸部参考图”。QQ 私聊的日常自拍通常按文字形象生成，需要时可以明确说“按脸部参考图画”。
 
 安装框架依赖后，运行 `python scripts/run_tests.py test_fishworld_followthrough.py test_fish_world_generation.py`。测试使用虚构的衣柜、店铺和本地模拟收件人。
 

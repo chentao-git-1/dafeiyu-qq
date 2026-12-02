@@ -150,12 +150,14 @@ def face_in_frame(description: str, shows_face: bool | None, portrait: bool, req
 
 def photo_input(description: str, presentation: str, face_sheet: Path, *,
                shows_face: bool | None = None, portrait: bool = False, chat_request: str | None = None,
-               requested_pose: str = "", reference_request: str = "") -> tuple[str, Path | None]:
-    """Everyday photos use the character description. A likeness study can use the face sheet."""
+               requested_pose: str = "", reference_request: str = "",
+               use_character_reference: bool = False) -> tuple[str, Path | None]:
+    """Attach an identity image only to a picture that includes Tinglan's face."""
     framing.image_facts(presentation)
     source = chat_request if chat_request is not None else reference_request
     match_face = specifically_requested(source, FACE_REQUEST)
     shows_face = face_in_frame(description, shows_face, portrait, source)
+    prefer_reference = use_character_reference and (match_face or not FACE_REQUEST.search(source))
 
     if presentation == "story_photo" and shows_face and chat_request is not None:
         pose = requested_direction(chat_request, requested_pose)
@@ -187,20 +189,21 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
             current = description.rpartition("\n本轮完整画面描述：")[-1]
             if SEATED_WINDOW.search(current) and not SPECIAL_SEAT.search(current + source):
                 style += PASSENGER_SEAT
-        if shows_face and not match_face:
-            return (style + CHARACTER + "由此刻的注意对象和相机位置决定头部转向、视线和面部透视。"
-                    "\n本次画面要求：" + description), None
     if shows_face:
-        if not face_sheet.is_file():
+        if match_face or prefer_reference or (presentation == "artwork" and not use_character_reference):
+            reference = face_sheet if face_sheet.is_file() else None
+            if reference is None and use_character_reference and framing.STORY_REFERENCE and framing.STORY_REFERENCE.is_file():
+                reference = framing.STORY_REFERENCE
+            if reference:
+                identity = ("借参考图辨认陈听澜，沿用她的脸型、眉眼、鼻唇和头发。合影中只有听澜使用这组五官。"
+                            "只在听澜露脸的画面使用这些特征。其他人物保留各自的外貌，空镜与背影按场景要求。"
+                            "让本次画面决定姿势、视线、表情、服装、光照、背景与构图。")
+                return style + identity + "\n本次画面要求：" + description, reference
             if match_face:
                 raise DrawingError("这次指定的听澜脸部参考图暂时不可用。", stage="preparing")
-            return description, None
-        identity = (
-            "参考页中的四张头像是同一个陈听澜。以上排睁眼正面和侧脸确定脸型、蓝紫色眼睛、"
-            "眉眼间距、鼻唇和下颌轮廓。参考页只用来认人，头的朝向、目光与表情由本张画面决定。"
-            "右下的小图补充整体轮廓和蓝白鲸尾。合影中只有听澜使用这组五官。"
-            "成图是一幅完整画面。本次描述决定表情、视角、服装、姿势、光线和背景。"
-        )
-        return style + identity + "\n本次画面要求：" + description, face_sheet
+        if presentation == "story_photo":
+            return (style + CHARACTER + "由此刻的注意对象和相机位置决定头部转向、视线和面部透视。"
+                    "\n本次画面要求：" + description), None
+        return description, None
     return (style + "把镜头对准描述中的景物、物件或其他人物。拍摄者在镜头后，"
             "描述点明的手或背影可以自然入画。\n本次画面要求：" + description), None
