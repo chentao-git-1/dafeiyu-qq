@@ -65,7 +65,8 @@ class PhotoHistory(unittest.TestCase):
 
     def test_explicit_artwork_is_not_rewritten_and_invalid_modes_are_rejected(self):
         self.assertEqual(image_prompt('一个图表','artwork'),'一个图表')
-        self.assertIn('临湾',image_prompt('镜头朝外的街角','story_photo'))
+        self.assertNotIn('临湾', image_prompt('镜头朝外的街角', 'story_photo'))
+        self.assertIn('临湾的旧街角', image_prompt('回忆临湾的旧街角', 'story_photo'))
         with self.assertRaises(ValueError):image_facts('real_camera')
         with tempfile.TemporaryDirectory() as tmp:
             store=agenda.LifeStore(Path(tmp));packet=agenda.materials(store,agenda.SelfJournal(store.root),'2026-11-07',9,21,'2.00',now=agenda.stamp())

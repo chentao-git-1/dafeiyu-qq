@@ -35,6 +35,8 @@ class FreeExpression(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await obj.generate_post(diary=True,now=self.now.timestamp()),text)
                 provider.text_chat.assert_awaited_once()
                 args=provider.text_chat.await_args.kwargs
+                self.assertIn('你是陈听澜', args['system_prompt'])
+                self.assertNotIn('你是哦鲸鲸', args['system_prompt'])
                 self.assertEqual(args['request_max_retries'],1)
                 self.assertIsNone(args['func_tool']);self.assertEqual(args['contexts'],[])
                 obj._get_persona_context.assert_not_awaited();obj._get_group_context.assert_not_awaited()

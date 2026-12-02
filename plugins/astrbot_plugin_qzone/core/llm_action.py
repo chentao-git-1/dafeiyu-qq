@@ -5,6 +5,8 @@ import random
 import re
 from typing import Any
 
+from dafeiyu.memory.self_profile import identity_profile
+
 from astrbot.api import logger
 from astrbot.core.provider.provider import Provider
 
@@ -208,7 +210,7 @@ class LLMAction:
         plan, history = (await self.editorial.choose_plan(topic, diary=True, now=now)
                          if diary else await self.editorial.choose_plan(topic))
         system_prompt = self._join_prompt_parts(
-            '你是哦鲸鲸，公开表达自己的想法。本轮仅使用明确提供的公开资料。',
+            f'你是{identity_profile()["name"]}，公开表达自己的想法。本轮仅使用明确提供的公开资料。',
             self.cfg.llm.post_prompt,
             self.editorial.writing_prompt(plan, history),
             source_policy(autonomous),

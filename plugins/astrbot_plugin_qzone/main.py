@@ -880,7 +880,7 @@ class QzonePlugin(Star):
 
     @filter.llm_tool(name='dafeiyu_qzone_read_own')
     async def read_own_space(self,event,pos:int=0,count:int=3,include_images:bool=False,image_index:int=0):
-        """读取鲸鲸自己7000000002的QQ空间正文、时间和配图，不查询聊天对象的空间，不点赞、评论或发消息。
+        """读取听澜自己7000000002的QQ空间正文、时间和配图，不查询聊天对象的空间，不点赞、评论或发消息。
 
         Args:
             pos(number): 从第几条开始，0是最新，最大30

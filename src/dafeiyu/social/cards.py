@@ -22,7 +22,7 @@ def render_card(row, directory, message=''):
         t = y / 699
         draw.line((0,y,999,y), fill=tuple(round(a*(1-t)+b*t) for a,b in zip((241,251,255),(208,235,248))))
     draw.rounded_rectangle((35,35,965,665), radius=32, outline=(151,199,220), width=2)
-    draw.text((70,65), '哦鲸鲸', font=ImageFont.truetype(FONT,26), fill=(57,105,132))
+    draw.text((70,65), '陈听澜', font=ImageFont.truetype(FONT,26), fill=(57,105,132))
     draw.text((68,125), '生日' if row['kind']=='birthday' else '纪念日', font=ImageFont.truetype(BOLD,74), fill=(25,78,112))
     label = row['name'] if row['kind']=='birthday' else row['title']
     label_font = ImageFont.truetype(FONT,37)
@@ -46,7 +46,7 @@ def render_card(row, directory, message=''):
     if len(lines)>5: raise ValueError('祝福语换行太多，请缩短一点。')
     for index,line in enumerate(lines):
         draw.text((75,345+46*index), line, font=font, fill=(46,88,112))
-    draw.text((75,610), '{:02d}月{:02d}日 · 哦鲸鲸'.format(row['month'],row['day']), font=ImageFont.truetype(FONT,24), fill=(69,117,143))
+    draw.text((75,610), '{:02d}月{:02d}日 · 陈听澜'.format(row['month'],row['day']), font=ImageFont.truetype(FONT,24), fill=(69,117,143))
     for old in sorted(directory.glob('jingjing_card_*.png'),key=lambda p:p.stat().st_mtime,reverse=True)[19:]:
         old.unlink(missing_ok=True)
     path=directory/('jingjing_card_'+uuid.uuid4().hex+'.png')

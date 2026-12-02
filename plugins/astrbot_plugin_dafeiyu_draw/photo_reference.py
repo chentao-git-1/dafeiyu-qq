@@ -3,7 +3,6 @@ import hashlib
 import re
 from pathlib import Path
 
-from dafeiyu.life.topic_context import world_profile
 from dafeiyu.media.drawing import framing
 from dafeiyu.media.drawing.drawing import DrawingError
 
@@ -179,8 +178,7 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
         return description, None
     style = ""
     if presentation == "story_photo":
-        city = world_profile()["city"]["name"]
-        style = (f"画一幅清透细腻的二维动画插画，用柔和的明暗和现场光线画出{city}生活里的这一刻。"
+        style = ("画一幅清透细腻的二维动画插画，按本次提供的地点、时间与动作取景，用现场光线表现这一刻。"
                  "每个镜头从已描述的动作或景物里选一个视觉重点。沿用指定的角度和裁切；"
                  "画面里有接触动作时，画清相接处的遮挡、受力或贴合。"
                  "挑一处看得见的材质，用它在现场光线下的明暗表现质感，周围景物保持简洁。")

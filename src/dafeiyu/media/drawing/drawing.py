@@ -7,6 +7,7 @@ import binascii
 import io
 import ipaddress
 import json
+import logging
 from pathlib import Path
 
 import aiohttp
@@ -18,6 +19,7 @@ EDIT_ENDPOINT = 'https://cf.sheapi.cc/v1/images/edits'
 MODEL = 'gpt-image-2'
 MAX_JSON_BYTES = 24 * 1024 * 1024
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
+LOG = logging.getLogger(__name__)
 
 
 class DrawingError(Exception):
@@ -76,6 +78,7 @@ async def generate(
         try:
             reference_bytes = await asyncio.to_thread(reference.read_bytes)
         except OSError:
+            LOG.warning("Drawing input: reference=unreadable")
             raise DrawingError('听澜的形象参考图暂时无法读取。', stage='preparing') from None
         form = aiohttp.FormData()
         for name, value in fields.items():
@@ -85,6 +88,7 @@ async def generate(
         form.add_field('image', reference_bytes, filename=reference.name, content_type='image/jpeg')
         endpoint = EDIT_ENDPOINT
         request_body = {'data': form}
+    LOG.info("Drawing input: reference=%s", "loaded" if reference is not None else "none")
     limits = aiohttp.ClientTimeout(total=max(30, min(int(timeout), 240)), connect=15)
     try:
         async with aiohttp.ClientSession(timeout=limits, trust_env=False, headers={'User-Agent':'Mozilla/5.0'},
