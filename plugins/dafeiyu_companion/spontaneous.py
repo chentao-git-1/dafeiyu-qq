@@ -1,5 +1,6 @@
 """Grounded, model-led private initiative for the owner."""
 import asyncio
+from copy import deepcopy
 import datetime as dt
 from decimal import Decimal,InvalidOperation
 import hashlib
@@ -10,6 +11,7 @@ from astrbot.api import logger
 from astrbot.api.event import MessageChain
 from astrbot.core.message.components import Plain
 from dafeiyu.initiative.spontaneous_store import InitiativeStore,TZ
+from dafeiyu.runtime.outbound import message_id
 from .conversation_evidence import recent_interactions, review_initiative
 from .reply_expectation import expects_reply
 
@@ -62,6 +64,8 @@ class InitiativeEngine:
         controller=self.active('dafeiyu_dialogue')
         return controller if controller and controller.owner_policy_enabled('initiative_policy_v2') else None
     def allowed(self):
+        if OWNER in self.plugin.state.get('care_disabled', []):
+            return False
         social=getattr(self.plugin,'social_engine',None)
         if social and (social.lock.locked() or social.store.peer(OWNER)['pending_since'] or social.store.active_for(OWNER)):return False
         cfg=self.context.get_config(SESSION)['platform_settings']
@@ -94,11 +98,7 @@ class InitiativeEngine:
                     'note':direction['question']+'\n'+direction['next_step'],'version':direction['version'],
                     'status':'intent','activity':direction['kind']}
                 if not self.store.used(source['id']):yield source
-            record=life.public_context()
-            if record and 0<=now-record.get('completed_at',0)<=48*3600:
-                source={'id':str(record['id']),'kind':'life','day':record['day'],
-                    'activity':record['kind'],'note':record['note'],'thought':record['thought'],
-                    'completed_at':record['completed_at'],'source':record.get('source',{})}
+            for source in await asyncio.to_thread(self.life_candidates, life):
                 if not self.store.used(source['id']):yield source
         natural=self.active('dafeiyu_natural_chat')
         if not natural:return
@@ -122,6 +122,21 @@ class InitiativeEngine:
             source={'id':'episode:'+str(row['id']),'kind':'care','episode_id':row['id'],
                 'updated':row['updated'],'topic':row['topic'],'day':row['event_day'],'evidence':row['evidence'][:500]}
             if not self.store.used(source['id']) and await self.care_allowed(source['topic']):yield source
+    def life_candidates(self, life, work_id=None):
+        recent = getattr(life, 'recent_public_works', None)
+        records = recent(work_id) if callable(recent) else [life.public_context()]
+        now = self.clock()
+        sources = []
+        for record in records:
+            if not record or not 0 <= now - record.get('completed_at', 0) <= 48 * 3600:
+                continue
+            candidate_id = str(record['id'])
+            if work_id is None or candidate_id == work_id:
+                sources.append({'id': candidate_id, 'kind': 'life', 'day': record['day'], 'activity': record['kind'],
+                                'note': record['note'], 'thought': record['thought'], 'completed_at': record['completed_at'],
+                                'source': deepcopy(record.get('source', {}))})
+        return sources
+
     def conversation_candidates(self):
         natural=self.active('dafeiyu_natural_chat')
         if not natural or not callable(getattr(natural,'exchange_store',None)):return []
@@ -158,8 +173,8 @@ class InitiativeEngine:
             row=natural.store.get(source['episode_id']) if natural else None
             return bool(row and row['owner']==OWNER and row['phase'] in ('planned','ongoing') and row['updated']==source['updated']
                 and await self.care_allowed(source['topic']))
-        life=self.active('dafeiyu_life');current=life.public_context() if life else None
-        return bool(current and str(current['id'])==source['id'] and 0<=self.clock()-current['completed_at']<=48*3600)
+        life = self.active('dafeiyu_life')
+        return bool(life and source in await asyncio.to_thread(self.life_candidates, life, source['id']))
     async def tick(self):
         if self.semantic_controller():return await self.tick_semantic()
         await asyncio.to_thread(self.store.diagnose,'skip','semantic_controller_unavailable')
@@ -192,8 +207,11 @@ class InitiativeEngine:
             if not due or not await asyncio.to_thread(self.store.eligible) or not self.allowed():return
             day,slot=due;epoch=await asyncio.to_thread(self.store.epoch);controller=self.semantic_controller()
             if OWNER in getattr(controller,'learning_state_inflight',()):return
+            sharing_again = await asyncio.to_thread(self.store.sharing_again_without_reply)
             candidates=[]
             async for candidate in self.candidates():
+                if sharing_again and candidate['kind'] not in ('life', 'intention'):
+                    continue
                 candidates.append(candidate)
                 if len(candidates)>=12:break
             if not candidates:return
@@ -210,24 +228,35 @@ class InitiativeEngine:
                 growth=await controller.growth_profile(turn) if callable(getattr(controller,'growth_profile',None)) else {}
                 relationships=await controller.relationship_profile(turn) if callable(getattr(controller,'relationship_profile',None)) else []
                 context_key=hashlib.sha256(json.dumps({'candidates':candidates,'recent':recent,'previous':previous,
-                    'growth':growth,'relationship_memory':relationships,'epoch':epoch},ensure_ascii=False,sort_keys=True).encode()).hexdigest()
-                if not await asyncio.to_thread(self.store.claim_evaluation,day,slot,epoch,context_key):return
+                    'growth':growth,'relationship_memory':relationships,'epoch':epoch,
+                    'sharing_again_without_reply':sharing_again},ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+                if not await asyncio.to_thread(self.store.claim_evaluation,day,slot,epoch,context_key,
+                                               sharing_again=sharing_again):return
                 self.current=(day,slot)
                 timing=await asyncio.to_thread(self.store.timing_context)
-                source,body,minutes=await choose_initiative(provider,candidates,recent,previous,day,growth=growth,timing=timing,
-                    relationships=relationships,include_schedule=True)
+                timing['sharing_again_without_reply'] = sharing_again
+                source,body,minutes,await_reply=await choose_initiative(provider,candidates,recent,previous,day,growth=growth,timing=timing,
+                    relationships=relationships,include_schedule=True,include_reply_intent=True)
                 await asyncio.to_thread(self.store.finish_evaluation,day,slot,'selected' if source else 'no_action',minutes)
                 if not source:return
+                looks_like_question = expects_reply(body)
+                wants_answer = await_reply if await_reply is not None else looks_like_question
+                casual_share = (source['kind'] in ('life', 'intention')
+                                and await_reply is False and not looks_like_question)
+                if sharing_again and not casual_share:
+                    await asyncio.to_thread(self.store.diagnose,'skip','waiting_for_owner_reply')
+                    return
                 if epoch!=await asyncio.to_thread(self.store.epoch) or not await self.source_valid(source):return
                 if not await self.review(provider, source, body, recent, previous, controller):
                     await asyncio.to_thread(self.store.finish_evaluation,day,slot,'filtered',minutes)
                     await asyncio.to_thread(self.store.diagnose,'skip','semantic_review_declined');return
                 since = self.clock()
-                previous_receipt = await self.question_receipt(body, since) if expects_reply(body) else None
+                previous_receipt = await self.question_receipt(body, since) if wants_answer or casual_share else None
                 async with self.plugin.lock:
                     if (not self.allowed() or not await self.source_valid(source)
-                            or not await asyncio.to_thread(self.store.reserve,day,slot,source['id'],source['kind'],epoch)):return
-                    if not await asyncio.to_thread(self.store.begin_send,day,slot,epoch,body):
+                            or not await asyncio.to_thread(self.store.reserve,day,slot,source['id'],source['kind'],epoch,
+                                                         sharing_again=sharing_again)):return
+                    if not await asyncio.to_thread(self.store.begin_send,day,slot,epoch,body,sharing_again=sharing_again):
                         await asyncio.to_thread(self.store.finish,day,slot,'cancelled','eligibility_changed');return
                     if source['kind']=='care':
                         self.plugin.state.setdefault('care_attempt_days',{})[OWNER]=day;self.plugin.save()
@@ -238,11 +267,15 @@ class InitiativeEngine:
                 await asyncio.to_thread(self.store.finish,day,slot,'sent' if sent else 'unknown','' if sent else 'send_not_confirmed')
                 if sent and previous_receipt is not None:
                     receipt = await self.question_receipt(body, since)
-                    if receipt and receipt != previous_receipt and OWNER not in self.plugin.state.get('care_disabled', []):
+                    if (message_id({'message_id': receipt}) and receipt != previous_receipt
+                            and OWNER not in self.plugin.state.get('care_disabled', [])):
                         try:
-                            await asyncio.to_thread(self.store.arm_reply_wait, 'qq:' + receipt, sent_at, epoch)
+                            if wants_answer:
+                                await asyncio.to_thread(self.store.arm_reply_wait, 'qq:' + receipt, sent_at, epoch)
+                            elif not sharing_again:
+                                await asyncio.to_thread(self.store.confirm_share_pause, day, slot, epoch, minutes)
                         except Exception as error:
-                            logger.warning('[initiative] Could not record the reply wait (%s)', type(error).__name__)
+                            logger.warning('[initiative] Could not record confirmed share timing (%s)', type(error).__name__)
             except asyncio.CancelledError:
                 await asyncio.to_thread(self.store.finish_evaluation,day,slot,'unknown')
                 await asyncio.to_thread(self.store.finish,day,slot,'unknown','interrupted');raise

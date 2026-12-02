@@ -10,6 +10,8 @@ import sqlite3
 import time
 
 TZ = dt.timezone(dt.timedelta(hours=8))
+PUBLIC_WORK_FIELDS = ('id','day','kind','note','thought','story','project','stage','source','completed_at',
+                      'presentation','content_nature','production','physical_camera_used','narrative_viewpoint')
 
 
 def beijing_day(now=None):
@@ -148,16 +150,34 @@ class LifeStore:
             if table=='activities':c.execute('INSERT OR IGNORE INTO activity_failures VALUES(?,?,?,?,?,?,?)',(key,day,row['day'],row['kind'],'failed',code,now))
             else:c.execute('INSERT OR IGNORE INTO failed_attempts VALUES(?,?,?,?,?,?)',(key,row['day'],row['kind'],'failed',code,now))
             c.execute("UPDATE "+table+" SET status='failed',error=?,updated=? WHERE "+column+"=?",(code,now,day))
+    def _public_work(self, record, now):
+        try:
+            if not -5 <= now - record['completed_at'] <= 7 * 86400:
+                return None
+            path = (self.root / record['artifact']).resolve()
+            if (path.parent == (self.root / 'works').resolve() and path.is_file()
+                    and hashlib.sha256(path.read_bytes()).hexdigest() == record['sha256']):
+                return {key: record[key] for key in PUBLIC_WORK_FIELDS if key in record}
+        except (KeyError, OSError, TypeError, ValueError):
+            return None
+
     def public_context(self):
-        for record in self.records(1):
-            try:
-                path=self.root/record['artifact']
-                if path.parent!=self.root/'works' or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()!=record['sha256']:continue
-                if time.time()-record['completed_at']>7*86400 or record['completed_at']>time.time()+5:continue
-                return {k:record[k] for k in ('id','day','kind','note','thought','story','project','stage','source','completed_at',
-                    'presentation','content_nature','production','physical_camera_used','narrative_viewpoint') if k in record}
-            except (KeyError,OSError,ValueError):continue
-        return None
+        latest = self.records(1)
+        return self._public_work(latest[0], time.time()) if latest else None
+
+    def recent_public_works(self, work_id=None):
+        """Expose at most four verified works. A selected ID can be checked after newer work arrives."""
+        now = time.time()
+        works = []
+        for record in self.records(60):
+            if work_id is not None and record.get('id') != work_id:
+                continue
+            work = self._public_work(record, now)
+            if work:
+                works.append(work)
+                if work_id is not None or len(works) == 4:
+                    break
+        return works
     def public_context_for_day(self, now=None):
         now = time.time() if now is None else now
         for record in self.records(60):

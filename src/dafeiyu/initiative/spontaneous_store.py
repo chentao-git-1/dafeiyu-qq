@@ -9,6 +9,7 @@ import time
 
 TZ=dt.timezone(dt.timedelta(hours=8))
 _LAST_LOCAL_TIMESTAMP = dt.datetime.max.replace(tzinfo=TZ, microsecond=0).timestamp()
+_SHARE_KINDS = ('life', 'intention')
 
 
 def valid_reply_review_minutes(minutes, start=None):
@@ -52,6 +53,10 @@ class InitiativeStore:
             for key,value in {'activated_at':clock(),'last_activity':clock(),'last_push':0,'pending_at':0,'epoch':0}.items():
                 db.execute('INSERT OR IGNORE INTO meta VALUES (?,?)',(key,json.dumps(value)))
             db.execute('INSERT OR IGNORE INTO meta VALUES (?,?)',('next_push_at',json.dumps(self.get(db,'last_push')+14400 if self.get(db,'last_push') else 0)))
+            owner = self.get(db, 'reply_last_incoming') or {}
+            if owner.get('needs_space') and 'space_reconsider_at' not in owner:
+                owner['space_reconsider_at'] = self._space_reconsider_at(db, owner['stamp'])
+                self.set(db, 'reply_last_incoming', owner)
             db.execute("UPDATE attempts SET status='unknown',error='interrupted' WHERE status IN ('generating','sending')")
         self.path.chmod(0o600)
     @contextmanager
@@ -91,29 +96,68 @@ class InitiativeStore:
             if not self._eligible(db,now) or now-self.get(db,'last_evaluation_at')<60:return None
             return (self.day(now),self._next_slot(db,self.day(now)))
     def _automatic_care_ready(self,db,now):
-        return not self.get(db,'pending_at')
-    def _eligible(self,db,now):
-        return self._automatic_care_ready(db,now)
+        owner = self.get(db, 'reply_last_incoming') or {}
+        return not self.get(db,'pending_at') and now >= owner.get('space_reconsider_at', 0)
+
+    def _space_reconsider_at(self, db, received_at):
+        minutes = self.get(db, 'last_model_reconsider_minutes')
+        if minutes:
+            return received_at + minutes * 60
+        # Older decisions stored a deadline instead of the chosen interval.
+        previous = db.execute(
+            "SELECT d.next_check_at-e.at FROM evaluations e JOIN initiative_decisions d USING(day,slot) "
+            "WHERE e.at<=? AND e.status IN ('selected','no_action','filtered') ORDER BY e.at DESC LIMIT 1",
+            (received_at,)).fetchone()
+        delay = min(86400, max(60, previous[0])) if previous else 3600
+        return received_at + delay
+
+    @staticmethod
+    def _has_reply_wait(db):
+        return db.execute('SELECT 1 FROM reply_waits WHERE current=1').fetchone() is not None
+
+    def _eligible(self, db, now, *, sharing_again=None, allow_second_share=True):
+        if self._has_reply_wait(db):
+            return False
+        awaiting_reply = bool(self.get(db, 'pending_at'))
+        if sharing_again is not None and sharing_again is not awaiting_reply:
+            return False
+        owner = self.get(db, 'reply_last_incoming') or {}
+        if owner.get('needs_space') and (awaiting_reply or now < owner['space_reconsider_at']):
+            return False
+        if not awaiting_reply:
+            return True
+        pause = self.get(db, 'share_pause')
+        return bool(allow_second_share and pause and pause['epoch'] == self.get(db, 'epoch')
+                    and pause['resume_at'] is not None and now >= pause['resume_at'])
+
+    def sharing_again_without_reply(self):
+        """Only independent life/intention candidates are eligible in this state."""
+        with self.connect() as db:
+            db.execute('BEGIN')
+            return self._eligible(db, self.clock(), sharing_again=True)
+
     def eligible(self):
         with self.connect() as db:return self._eligible(db,self.clock())
     def epoch(self):
         with self.connect() as db:return self.get(db,'epoch')
     def used(self,source):
         with self.connect() as db:return db.execute('SELECT 1 FROM attempts WHERE source=?',(source,)).fetchone() is not None
-    def reserve(self,day,slot,source,kind,epoch):
+    def reserve(self,day,slot,source,kind,epoch,*,sharing_again=None):
         now=self.clock()
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            if not self._slot_ready(db,day,slot,now) or not self._eligible(db,now) or self.get(db,'epoch')!=epoch:return False
+            if (not self._slot_ready(db,day,slot,now) or self.get(db,'epoch')!=epoch
+                    or not self._eligible(db, now, sharing_again=sharing_again, allow_second_share=kind in _SHARE_KINDS)):return False
             try:db.execute('INSERT INTO attempts VALUES (?,?,?,?,?,?,?,?)',(day,slot,source,kind,'generating',now,None,None))
             except sqlite3.IntegrityError:return False
         return True
 
-    def claim_evaluation(self,day,slot,epoch,context_key=''):
+    def claim_evaluation(self,day,slot,epoch,context_key='',*,sharing_again=None):
         now=self.clock()
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            if (not self._slot_ready(db,day,slot,now) or self.get(db,'epoch')!=epoch or not self._eligible(db,now)
+            if (not self._slot_ready(db,day,slot,now) or self.get(db,'epoch')!=epoch
+                    or not self._eligible(db, now, sharing_again=sharing_again)
                     or now-self.get(db,'last_evaluation_at')<60
                     or db.execute('SELECT 1 FROM attempts WHERE day=? AND slot=?',(day,slot)).fetchone()):return False
             if context_key==self.get(db,'last_context_key') and now<self.get(db,'next_evaluation_at'):return False
@@ -134,12 +178,17 @@ class InitiativeStore:
             db.execute('UPDATE evaluations SET status=? WHERE day=? AND slot=?',(status,day,slot))
             due=self.clock()+reconsider_after_minutes*60
             db.execute('UPDATE initiative_decisions SET next_check_at=? WHERE day=? AND slot=?',(due,day,slot))
-            if row['epoch']==self.get(db,'epoch'):self.set(db,'next_evaluation_at',due)
+            if row['epoch']==self.get(db,'epoch'):
+                self.set(db,'next_evaluation_at',due)
+                if status in ('selected', 'no_action', 'filtered'):
+                    self.set(db, 'last_model_reconsider_minutes', reconsider_after_minutes)
 
     def timing_context(self):
         now=self.clock()
         with self.connect() as db:
+            owner = self.get(db, 'reply_last_incoming') or {}
             return {'beijing_now':dt.datetime.fromtimestamp(now,TZ).isoformat(),'daily_message_limit':None,
+                'recent_request_for_space_at':owner.get('stamp') if owner.get('needs_space') else None,
                 'seconds_since_last_activity':max(0,now-self.get(db,'last_activity')),
                 'last_initiative_at':self.get(db,'last_push'),'next_consideration_at':self.get(db,'next_evaluation_at')}
 
@@ -148,38 +197,68 @@ class InitiativeStore:
             # Private human material is not promoted to a new topic/history store.
             return [dict(r,body=r['body'] if r['kind'] in ('life','intention') else None)
                 for r in db.execute("SELECT source,kind,body,at FROM attempts WHERE status='sent' ORDER BY at DESC LIMIT 12")]
-    def begin_send(self,day,slot,epoch,body):
+    def begin_send(self,day,slot,epoch,body,*,sharing_again=None):
         now=self.clock()
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT status,kind FROM attempts WHERE day=? AND slot=?',(day,slot)).fetchone()
             if (not self._slot_ready(db,day,slot,now) or not row or row[0]!='generating' or self.get(db,'epoch')!=epoch
-                    or not self._automatic_care_ready(db,now)):return False
+                    or not self._eligible(db,now,sharing_again=sharing_again,allow_second_share=row['kind'] in _SHARE_KINDS)):return False
             # Private discussion text stays in its source store, where forgetting can remove it.
             db.execute("UPDATE attempts SET status='sending',body=? WHERE day=? AND slot=?",(None if row['kind']=='conversation' else body,day,slot))
+            # Only the first send may later acquire a pause from a verified receipt.
+            # Consume an earlier pause before transport, including an ambiguous send.
+            first_share = row['kind'] in _SHARE_KINDS and not self.get(db, 'pending_at')
+            self.set(db, 'share_pause', dict(day=day, slot=slot, epoch=epoch, resume_at=None) if first_share else 0)
             self.set(db,'pending_at',now);self.set(db,'last_activity',now);self.set(db,'last_push',now)
         return True
+
+    def confirm_share_pause(self, day, slot, epoch, minutes):
+        """After a fresh receipt for a statement, allow one later independent share."""
+        if type(minutes) is not int or not 1 <= minutes <= 1440 or type(slot) is not int or type(epoch) is not int:
+            return False
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            pause = self.get(db, 'share_pause')
+            if (pause != dict(day=day, slot=slot, epoch=epoch, resume_at=None)
+                    or self.get(db, 'epoch') != epoch or not self.get(db, 'pending_at')
+                    or (self.get(db, 'reply_last_incoming') or {}).get('needs_space') or self._has_reply_wait(db)):
+                return False
+            sent = db.execute("SELECT 1 FROM attempts WHERE day=? AND slot=? AND status='sent'", (day, slot)).fetchone()
+            if not sent:
+                return False
+            pause['resume_at'] = self.clock() + minutes * 60
+            self.set(db, 'share_pause', pause)
+            return True
+
     def finish(self,day,slot,status,error=''):
-        with self.connect() as db:db.execute('UPDATE attempts SET status=?,error=? WHERE day=? AND slot=?',(status,error[:100],day,slot))
+        with self.connect() as db:
+            # A stale transport callback cannot turn a recovered unknown into a confirmed send.
+            db.execute("UPDATE attempts SET status=?,error=? WHERE day=? AND slot=? AND status IN ('generating','sending')",
+                       (status,error[:100],day,slot))
     def observe_incoming(self,mid,stamp,*,needs_space=False):
         now=self.clock()
         if not mid or type(stamp) not in (int,float) or not math.isfinite(stamp) or stamp<0 or stamp>now+300:return False
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             if not db.execute('INSERT OR IGNORE INTO incoming VALUES (?,?)',(str(mid),now)).rowcount:return False
-            # Preserve the original proactive-send gate, including OneBot's second precision.
-            if int(stamp)>=int(self.get(db,'pending_at')):self.set(db,'pending_at',0)
             db.execute('DELETE FROM incoming WHERE at<?',(now-30*86400,))
             db.execute('DELETE FROM incoming WHERE mid NOT IN (SELECT mid FROM incoming ORDER BY at DESC,rowid DESC LIMIT 2000)')
             owner = self.get(db, 'reply_last_incoming') or {}
             waiting = db.execute('SELECT sent_at FROM reply_waits WHERE current=1').fetchone()
-            if (_incoming_precedes(stamp, owner.get('stamp', 0))
+            if (_incoming_precedes(stamp, self.get(db, 'pending_at'))
+                    or _incoming_precedes(stamp, owner.get('stamp', 0))
                     or (waiting and _incoming_precedes(stamp, waiting['sent_at']))):
                 return False
+            self.set(db, 'pending_at', 0)
+            self.set(db, 'share_pause', 0)
             epoch = self.get(db, 'epoch') + 1
             self.set(db,'last_activity',now);self.set(db,'epoch',epoch)
-            self.set(db, 'reply_last_incoming', dict(mid=str(mid), stamp=max(owner.get('stamp', 0), stamp), epoch=epoch,
-                                                      needs_space=bool(needs_space)))
+            incoming = dict(mid=str(mid), stamp=max(owner.get('stamp', 0), stamp), epoch=epoch,
+                            needs_space=bool(needs_space))
+            if needs_space:
+                incoming['space_reconsider_at'] = self._space_reconsider_at(db, now)
+            self.set(db, 'reply_last_incoming', incoming)
             if waiting:
                 db.execute('UPDATE reply_waits SET current=NULL, due_at=NULL WHERE current=1')
         return True
@@ -214,6 +293,8 @@ class InitiativeStore:
             due_at = sent_at + after_minutes * 60 if planned else now
             inserted = db.execute('INSERT OR IGNORE INTO reply_waits(key,sent_at,due_at,current,planned) VALUES(?,?,?,?,?)',
                                   (key, sent_at, None if occupied else due_at, None if occupied else 1, planned)).rowcount
+            if inserted and not occupied:
+                self.set(db, 'share_pause', 0)
             return bool(inserted and not occupied)
 
     def reply_wait_due(self):
@@ -244,6 +325,7 @@ class InitiativeStore:
                               (key, now)).rowcount:
                 return False
             self.set(db, 'pending_at', now)
+            self.set(db, 'share_pause', 0)
             self.set(db, 'last_activity', now)
             self.set(db, 'last_push', now)
             self.set(db, 'epoch', self.get(db, 'epoch') + 1)
@@ -272,6 +354,7 @@ class InitiativeStore:
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             if not self._automatic_care_ready(db,now):return False
+            self.set(db, 'share_pause', 0)
             self.set(db,'pending_at',now);self.set(db,'last_activity',now);self.set(db,'last_push',now)
         return True
     def diagnose(self,kind,reason=''):

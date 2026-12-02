@@ -82,6 +82,9 @@ class JingjingLife(Star):
     def public_context(self):
         return self.store.public_context()
 
+    def recent_public_works(self, work_id=None):
+        return self.store.recent_public_works(work_id)
+
     def public_context_for_day(self, now=None):
         return self.store.public_context_for_day(now)
 
