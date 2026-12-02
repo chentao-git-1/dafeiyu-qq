@@ -16,6 +16,7 @@ from data.plugins.dafeiyu_life.life import LifeEngine
 from data.plugins.dafeiyu_companion.spontaneous import InitiativeEngine,OWNER,SESSION
 from data.plugins.dafeiyu_companion.spontaneous_store import InitiativeStore
 from data.plugins.dafeiyu_natural_chat.exchanges import ExchangeStore
+from dafeiyu.initiative.spontaneous_policy import choose_initiative, parse_decision
 
 
 def proposal(materials,revision=0,**changes):
@@ -140,6 +141,32 @@ class PrivateContinuation(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sources[0]['status'],'intent');self.assertTrue(await engine.source_valid(sources[0]))
             now[0]+=10801;direction.finish(direction.claim(materials),proposal(materials,1,decision='pause'))
             self.assertFalse(await engine.source_valid(sources[0]))
+
+
+class InitiativeReplyIntent(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.source = {'id': 'life:map', 'day': '2026-12-01', 'note': '画好了一张小地图'}
+        self.draft = dict(candidate_id=self.source['id'], text=self.source['note'], source_quote='小地图',
+                          reason='想跟爸爸分享', activity_day=self.source['day'], related_message_ids=[])
+
+    async def test_old_callers_and_optional_reply_intent(self):
+        pair = (self.source, self.draft['text'])
+        for fields, minutes, intent in [({}, 60, None), ({'await_reply': False}, 60, False),
+                                        ({'reconsider_after_minutes': 17, 'await_reply': True}, 17, True)]:
+            with self.subTest(fields=fields):
+                response = NS(completion_text=json.dumps(self.draft | fields))
+                provider = NS(text_chat=AsyncMock(return_value=response))
+                args = (provider, [self.source], [], [], self.source['day'])
+                self.assertEqual(await choose_initiative(*args), pair)
+                self.assertEqual(await choose_initiative(*args, include_schedule=True), (*pair, minutes))
+                self.assertEqual(await choose_initiative(*args, include_reply_intent=True), (*pair, minutes, intent))
+
+    def test_reply_intent_must_be_boolean_and_no_action_has_no_reply_intent(self):
+        for invalid in (0, 'false', None):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                parse_decision(json.dumps(self.draft | {'await_reply': invalid}), [self.source], [])
+        no_action = dict(self.draft, candidate_id='', text='', source_quote='', await_reply=False)
+        self.assertEqual(parse_decision(json.dumps(no_action), [], [], include_reply_intent=True), (None, '', 60, None))
 
 
 if __name__=='__main__':unittest.main()
