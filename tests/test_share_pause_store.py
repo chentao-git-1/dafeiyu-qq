@@ -19,6 +19,18 @@ class SharePauseStore(unittest.TestCase):
     def reopen(self):
         return InitiativeStore(self.path, clock=lambda: self.now)
 
+    def test_only_the_owner_message_advances_her_clock_after_a_restart(self):
+        self.assertIsNone(self.store.timing_context()['last_owner_message'])
+        first = self.now
+        self.store.observe_incoming('owner', first)
+        self.now += 3*3600
+        self.store.observe_outgoing()
+        self.now += 120
+        timing = self.reopen().timing_context()
+        self.assertEqual(timing['last_owner_message']['minutes_ago'], 182)
+        self.assertEqual(timing['seconds_since_last_activity'], 120)
+        self.assertIsNone(self.store.timing_context(after=first)['last_owner_message'])
+
     def begin(self, source, kind):
         day, slot = self.store.due()
         epoch = self.store.epoch()

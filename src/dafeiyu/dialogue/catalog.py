@@ -99,7 +99,7 @@ class MemoryCatalog:
                 items.extend(own_space_items(self._read,self.public_space,turn,now))
             except (OSError,sqlite3.Error,KeyError,TypeError,ValueError):
                 unavailable.append('own_space')
-        return CatalogSnapshot(tuple(items), tuple(unavailable))
+        return CatalogSnapshot(tuple(items), tuple(unavailable), cached_after)
 
     def owned_group_legacy_ids(self,turn):
         if not turn.is_group:return []

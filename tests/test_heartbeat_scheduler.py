@@ -1,6 +1,7 @@
 """Exercise the real poller with a fake clock, native observations and a local queue."""
 import asyncio
 from datetime import datetime
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -16,7 +17,7 @@ from mcp.types import CallToolResult, TextContent, Tool
 stage = Path(sys.argv.pop(1))
 data.plugins.__path__ = [str(stage), *data.plugins.__path__]
 from data.plugins.astrbot_plugin_fishworld import heartbeat_scheduler as scheduler, main as poller
-from data.plugins.astrbot_plugin_fishworld.core import BEIJING, StateStore
+from data.plugins.astrbot_plugin_fishworld.core import BEIJING, StateStore, wake_prompt
 
 SPEECH = "小鱼#123（消息，今天 10:00）：\n> 你到了吗？"
 
@@ -94,6 +95,56 @@ class HeartbeatScheduler(unittest.IsolatedAsyncioTestCase):
 
     def notification(self, kind="message"):
         return {"kind":kind, "t":int(self.now*1000), "from":"小鱼#123", "text":"有新动静"}
+
+    async def test_delayed_speech_uses_fish_speaking_day_instead_of_first_observation(self):
+        self.now = datetime(2026, 1, 1, 8, 10, tzinfo=BEIJING).timestamp()
+        spoken = datetime(2025, 12, 31, 23, 58, tzinfo=BEIJING).timestamp()
+        self.incoming = "小鱼#123（消息，昨天 23:58）：\n> 明天一起看画册吧。"
+        self.active = "睡觉"
+        note = dict(self.notification(), t=int(spoken*1000))
+        self.fish.store.ingest({"cursor":"two","items":[note]}, {"message"}, self.now)
+        await self.fish.check()
+        self.assertFalse(self.prompts)
+        self.incoming = self.active = ""
+        self.now += 3600
+        await self.fish.check()
+        prompt, = self.prompts
+        self.assertIn("2025-12-31 23:58）：", prompt)
+        self.assertIn("明天一起看画册吧", prompt)
+        self.assertIn('"事件时间": "2025-12-31 23:58"', prompt)
+        self.assertIn('"首次观测时间": "2026-01-01 08:10"', prompt)
+        self.assertIn("本轮查看于北京时间 2026-01-01 09:10", prompt)
+
+    async def test_identical_words_from_different_days_survive_deduplication(self):
+        self.incoming = SPEECH
+        result = await self.read(self.fish, self.binding)
+        row = dict(text=SPEECH, at=self.now-86400)
+        self.assertIn("2026-11-30 10:00", scheduler.pending_prompt([row], result, self.now))
+        self.incoming = SPEECH.replace("今天", "昨天")
+        result = await self.read(self.fish, self.binding)
+        self.assertEqual(scheduler.pending_prompt([row], result, self.now), "")
+
+    async def test_read_that_reaches_midnight_keeps_the_native_day(self):
+        self.now = datetime(2026, 1, 1, 0, 0, 12, tzinfo=BEIJING).timestamp()
+        raw = "12-31 周三 23:59\n你在：家\n在做：睡觉\n\n小鱼#123（消息，今天 23:58）：\n> 明天一起看画册。"
+        self.read.side_effect = None
+        self.read.return_value = CallToolResult(content=[TextContent(type="text", text=raw)])
+        await self.fish.check()
+        row, = self.state["heartbeat"]["inbox"]
+        self.assertEqual(row["at"], self.now)
+        self.assertIn("2025-12-31 23:58", row["text"])
+        self.assertIn("2025-12-31 23:58", scheduler.pending_prompt([row], self.read.return_value, self.now))
+
+    def test_invalid_notification_time_only_reports_its_observation(self):
+        for stamp in (None, True, int(self.now), int((self.now+86400)*1000)):
+            row = {"item":dict(self.notification(), t=stamp, time="08:10"), "received":self.now}
+            prompt = wake_prompt([row], now=self.now)
+            self.assertNotIn('"事件时间"', prompt)
+            self.assertIn('"首次观测时间"', prompt)
+        rows = [{"item":dict(self.notification(), text="鱼友的消息"*100), "received":self.now}] * 50
+        projected = wake_prompt(rows, now=self.now).splitlines()[-1]
+        self.assertLessEqual(len(projected), 24000)
+        self.assertTrue(0 < len(json.loads(projected)) < len(rows))
 
     async def finish(self):
         e = self.queue[-1]

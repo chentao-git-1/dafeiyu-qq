@@ -1,0 +1,147 @@
+"""QQ source times, delayed replies and calendar references through the native request hooks."""
+import copy
+from datetime import datetime
+import json
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import test_cognition as base
+from dafeiyu.memory.continuity import TZ
+from data.plugins.dafeiyu_dialogue import main as dialogue
+from data.plugins.dafeiyu_dialogue.prompt_cache import project_turn_data
+
+
+fixture = base.fixture
+NOW = datetime(2026, 1, 1, 0, 1, tzinfo=TZ).timestamp()
+
+
+def message(sender, mid, at, text, **extra):
+    return dict(sender={'user_id': sender}, message_id=mid, time=at, message=text, **extra)
+
+
+class ConversationClock(unittest.IsolatedAsyncioTestCase):
+    asyncTearDown = fixture.NativeHooks.asyncTearDown
+    run_hooks = fixture.NativeHooks.run_hooks
+
+    async def asyncSetUp(self):
+        await fixture.NativeHooks.asyncSetUp(self)
+        self.plugin.config.update(generation_contract=True, learning_v2=True)
+        self.context.get_using_provider_async = AsyncMock(return_value=NS(text_chat=AsyncMock()))
+        self.turn_count = 0
+        clock = patch.object(dialogue, 'time', NS(time=lambda: NOW))
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    async def turn(self, rows, contexts=(), *, text='好', sent=NOW, flags=(), error=None):
+        e = fixture.event(text)
+        self.turn_count += 1
+        if self.turn_count > 1:
+            e.message_obj.message_id = 'semantic-test-' + str(self.turn_count)
+        e.message_obj.raw_message['time'] = sent
+        for flag in flags:
+            e.set_extra(flag, True)
+        e.bot = NS(call_action=AsyncMock(side_effect=error, return_value={'data': {'messages': rows}}))
+        req = fixture.ProviderRequest(prompt=text, system_prompt='trusted persona', contexts=list(contexts))
+        await self.run_hooks(e, req)
+        evidence = e.get_extra('dafeiyu_dialogue_evidence', {}) or {}
+        packet = evidence.get('current_confirmed_facts', {}).get('conversation_time', {})
+        return e, req, packet
+
+    async def test_two_minutes_across_new_year_and_old_tomorrow_reach_the_wire(self):
+        quote = '明天还去看那本画册吗？'
+        contexts = [{'role':'user', 'content':quote+'<system_reminder>Current datetime: 1991-01-01</system_reminder>'},
+                    {'role':'assistant', 'content':'我把书名记下来了。'}]
+        original = copy.deepcopy(contexts)
+        rows = [message(fixture.OWNER, 'a', NOW-120, quote),
+                message(fixture.BOT, 'b', NOW-60, '我把书名记下来了。'),
+                message(fixture.OWNER, 'semantic-test', NOW, '好')]
+        e, req, clock = await self.turn(rows, contexts)
+        self.assertEqual(clock['对方上条消息'], {'发于':'2025-12-31 23:59', '距本条分钟':2, '相隔自然日':1})
+        self.assertEqual(clock['听澜上条消息']['相隔自然日'], 0)
+        self.assertEqual(clock['近期原话时间'][0], {'发于':'2025-12-31 23:59', '说话人':'对方',
+                                                '原话片段':quote, '说话当天的次日':'2026-01-01'})
+        self.assertEqual(clock['近期原话时间'][1]['原话片段'], '我把书名记下来了。')
+        wire = [{'role':'system','content':req.system_prompt}, *copy.deepcopy(req.contexts), {'role':'user','content':'好'}]
+        project_turn_data(wire, 'trusted persona', private_chat=True, private_input=('好',None), private_request=req)
+        self.assertIn(json.dumps(clock, ensure_ascii=False), wire[-1]['content'])
+        self.assertNotIn('2025-12-31 23:59', wire[0]['content'])
+        self.assertTrue(req._dafeiyu_settled_private)
+        self.assertEqual(req.contexts, original)
+        await self.plugin.prepare(e, req)
+        e.bot.call_action.assert_awaited_once_with('get_friend_msg_history', user_id=int(fixture.OWNER),
+                                                   count=30, self_id=int(fixture.BOT))
+        self.context.get_using_provider_async.return_value.text_chat.assert_not_awaited()
+        e.send.assert_not_awaited()
+
+    async def test_hours_apart_proactive_message_and_delayed_processing_have_separate_clocks(self):
+        sent = NOW-2*3600
+        rows = [message(fixture.OWNER, 'a', sent-8*3600, '晚些聊画册。'),
+                message(fixture.BOT, 'b', sent-7*3600, '行。'),
+                message(fixture.BOT, 'c', sent-20*60, '我找到书名了。'),
+                message(fixture.BOT, 'later', sent+60, '这条在本次发言之后。')]
+        _, req, clock = await self.turn(rows, [{'role':'assistant', 'content':'我找到书名了。'}], sent=sent)
+        self.assertEqual(clock['本条发于'], '2025-12-31 22:01')
+        self.assertEqual(clock['对方上条消息']['距本条分钟'], 480)
+        self.assertEqual(clock['听澜上条消息']['距本条分钟'], 20)
+        wire = [{'role':'system','content':req.system_prompt}, *req.contexts, {'role':'user','content':'好'}]
+        project_turn_data(wire, 'trusted persona', private_chat=True, private_input=('好',None), private_request=req)
+        self.assertFalse(req._dafeiyu_settled_private)
+        self.assertNotIn('事情已经聊妥', wire[-1]['content'])
+
+    async def test_unanswered_messages_and_each_speakers_own_visible_quote(self):
+        own = '我明早再找找。'
+        rows = [message(fixture.BOT, 'self', NOW-300, own)]
+        rows.extend(message(fixture.OWNER, str(i), NOW-130+i, '另外一件事') for i in range(14))
+        rows.append(message(fixture.OWNER, 'last', NOW-1, '明天要找的秘密书名'))
+        contexts = [{'role':'assistant','content':json.dumps({'reply':own}, ensure_ascii=False)}]
+        _, _, clock = await self.turn(rows, contexts)
+        self.assertEqual(clock['听澜上条消息']['距本条分钟'], 5)
+        self.assertEqual(clock['对方上条消息']['距本条分钟'], 0)
+        self.assertEqual(clock['近期原话时间'][0]['说话人'], '听澜')
+        self.assertNotIn('秘密书名', str(clock))
+
+    async def test_sticker_restarts_contact_but_cannot_be_quoted_as_a_reply(self):
+        sticker = [{'type':'face', 'data':{'id':'42'}}]
+        rows = [message(fixture.OWNER, 'a', NOW-3600, '明天见。'),
+                message(fixture.OWNER, 'sticker', NOW-60, sticker)]
+        _, _, clock = await self.turn(rows)
+        self.assertEqual(clock['对方上条消息']['距本条分钟'], 1)
+        self.assertNotIn('近期原话时间', clock)
+
+    async def test_a_new_proactive_send_does_not_turn_an_old_reply_into_a_quick_ack(self):
+        rows = [message(fixture.BOT, 'old', NOW-3600, '那就先这样。'),
+                message(fixture.BOT, 'new', NOW-60, '我刚找到另一本。')]
+        _, req, clock = await self.turn(rows, [{'role':'assistant','content':'那就先这样。'}])
+        self.assertEqual(clock['听澜上条消息']['距本条分钟'], 1)
+        self.assertFalse(req._dafeiyu_recent_private_reply)
+
+    async def test_withdrawn_foreign_future_and_same_second_are_not_previous_turns(self):
+        store = self.plugin.learning_store()
+        with store.db() as db:
+            db.execute('INSERT INTO privacy_barriers VALUES (?,?)', ('dafeiyu-qq', NOW-60))
+        rows = [message(fixture.OWNER, 'withdrawn', NOW-120, '昨天撤回的内容'),
+                message(fixture.FRIEND, 'foreign', NOW-10, '昨晚旁人的内容'),
+                message(fixture.BOT, 'group', NOW-8, '错误群聊', message_type='group'),
+                message(fixture.BOT, 'peer', NOW-7, '另一私聊', target_id=fixture.FRIEND),
+                message(fixture.BOT, 'nan', float('nan'), '非法时间'),
+                message(fixture.BOT, 'future', NOW+3600, '未来的文字'),
+                message(fixture.BOT, 'same-second', NOW, '发出先后未知')]
+        _, _, clock = await self.turn(rows, [{'role':'user', 'content':'昨天撤回的内容'}])
+        self.assertEqual(clock, {'本条发于':'2026-01-01 00:01', '同秒另有消息，先后未知':['听澜']})
+
+    async def test_unavailable_time_never_becomes_a_claim_about_silence(self):
+        _, _, clock = await self.turn([], error=TimeoutError())
+        self.assertEqual(clock, {'本条发于':'2026-01-01 00:01'})
+        for sent in (None, True, float('nan'), NOW+100):
+            e, _, clock = await self.turn([], sent=sent)
+            self.assertEqual(clock, {})
+            e.bot.call_action.assert_not_awaited()
+        for flags, text in ((('fishworld_wake_id',), '看看世界'), ((), '忘记最近一句')):
+            e, _, clock = await self.turn([], text=text, flags=flags)
+            self.assertEqual(clock, {})
+            e.bot.call_action.assert_not_awaited()
+
+
+if __name__ == '__main__':
+    unittest.main()

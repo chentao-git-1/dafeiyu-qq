@@ -241,7 +241,7 @@ class InitiativeEngine:
                 if not await asyncio.to_thread(self.store.claim_evaluation,day,slot,epoch,context_key,
                                                sharing_again=sharing_again):return
                 self.current=(day,slot)
-                timing=await asyncio.to_thread(self.store.timing_context)
+                timing=await asyncio.to_thread(self.store.timing_context, after=getattr(snapshot,'privacy_cutoff',0))
                 timing['sharing_again_without_reply'] = sharing_again
                 source,body,minutes,await_reply=await choose_initiative(provider,candidates,recent,previous,day,growth=growth,timing=timing,
                     relationships=relationships,include_schedule=True,include_reply_intent=True,mood=self.current_mood())

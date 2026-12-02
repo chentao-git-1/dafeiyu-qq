@@ -183,12 +183,16 @@ class InitiativeStore:
                 if status in ('selected', 'no_action', 'filtered'):
                     self.set(db, 'last_model_reconsider_minutes', reconsider_after_minutes)
 
-    def timing_context(self):
+    def timing_context(self, *, after=0):
         now=self.clock()
         with self.connect() as db:
             owner = self.get(db, 'reply_last_incoming') or {}
+            stamp = owner.get('stamp')
+            known = type(stamp) in (int, float) and max(after, now-30*86400, 0) < stamp <= now
             return {'beijing_now':dt.datetime.fromtimestamp(now,TZ).isoformat(),'daily_message_limit':None,
-                'recent_request_for_space_at':owner.get('stamp') if owner.get('needs_space') else None,
+                'last_owner_message':{'beijing':dt.datetime.fromtimestamp(stamp,TZ).isoformat(timespec='minutes'),
+                                      'minutes_ago':int((now-stamp)//60)} if known else None,
+                'recent_request_for_space_at':stamp if known and owner.get('needs_space') else None,
                 'seconds_since_last_activity':max(0,now-self.get(db,'last_activity')),
                 'last_initiative_at':self.get(db,'last_push'),'next_consideration_at':self.get(db,'next_evaluation_at')}
 

@@ -162,23 +162,33 @@ class NaturalChat(Star):
             self.memory=MemoryCoordinator(self.store,self.exchange_store)
         return self.memory
 
-    async def current_chat_evidence(self, event):
+    async def read_chat_history(self, event, *, timeout=4, limit=12, include_nontext=False):
+        if (event.get_group_id() or event.get_platform_id()!='dafeiyu-qq' or event.get_extra('fishworld_wake_id')
+                or event.get_extra('cron_job') or event.get_extra('cron_payload')
+                or event.get_extra('dafeiyu_semantic_forgetting') or forget_spec(event.message_str)):
+            return []
         cached=event.get_extra('jingjing_actual_chat',None)
         if cached is not None:return cached
-        result=[]
-        platform_getter=getattr(self.context,'get_platform',None)
-        if not event.get_group_id() and callable(platform_getter):
-            platform=platform_getter('aiocqhttp')
-            bot=getattr(platform,'bot',None)
-            if platform and platform.meta().id=='dafeiyu-qq' and callable(getattr(bot,'call_action',None)):
-                try:
-                    with phase('history', event):
-                        raw=await asyncio.wait_for(bot.call_action('get_friend_msg_history',user_id=int(event.get_sender_id()),count=30,self_id=7000000002),timeout=4)
-                    stamp=getattr(event.message_obj,'raw_message',{}).get('time')
-                    before=stamp if isinstance(stamp,(int,float)) else time.time()
-                    result=decode_history(raw,str(event.get_sender_id()),before=before,exclude_id=str(getattr(event.message_obj,'message_id','')))
-                except Exception as error:
-                    logger.debug('Current private evidence unavailable: %s',type(error).__name__)
+        try:
+            bot=getattr(event,'bot',None)
+            if not callable(getattr(bot,'call_action',None)):
+                getter=getattr(self.context,'get_platform',None)
+                platform=getter('aiocqhttp') if callable(getter) else None
+                if not platform or platform.meta().id!='dafeiyu-qq':return []
+                bot=platform.bot
+            with phase('history', event):
+                raw=await asyncio.wait_for(bot.call_action('get_friend_msg_history',user_id=int(event.get_sender_id()),
+                    count=30,self_id=7000000002),timeout=timeout)
+            stamp=getattr(event.message_obj,'raw_message',{}).get('time')
+            before=stamp if type(stamp) in (int,float) else time.time()
+            return decode_history(raw,str(event.get_sender_id()),before=before,
+                exclude_id=str(getattr(event.message_obj,'message_id','')),limit=limit,include_nontext=include_nontext)
+        except Exception as error:
+            logger.debug('Current private evidence unavailable: %s',type(error).__name__)
+            return []
+
+    async def current_chat_evidence(self, event):
+        result=await self.read_chat_history(event)
         event.set_extra('jingjing_actual_chat',result)
         return result
 
