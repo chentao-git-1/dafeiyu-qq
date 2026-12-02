@@ -49,7 +49,8 @@ def classify(human, contexts, event):
     if not words or len(words) > 90 or QUOTED.search(words) or re.search(r"如果|假如|转告|让他|让她|故事|台词|比如", words):
         return None
     mode = "act"
-    if ASSENT.fullmatch(words):
+    confirmed_offer = bool(ASSENT.fullmatch(words))
+    if confirmed_offer:
         last = contexts[-1] if contexts and isinstance(contexts[-1], dict) else {}
         reply = previous_reply(last)
         clock = event.get_extra("dafeiyu_clock_snapshot")
@@ -77,9 +78,9 @@ def classify(human, contexts, event):
             mode = "check"
     garment = GARMENT.search(words)
     if garment and (CHANGE.search(words) or mode == "check" and re.search(r"换|穿", words)):
-        return dict(kind="outfit", mode=mode, target=garment[0])
+        return dict(kind="outfit", mode=mode, target=garment[0], confirmed_offer=confirmed_offer)
     if SLEEP.search(words) or re.fullmatch(r"睡(?:觉)?(?:吧|啦|呀|啊|咯)?", DIRECT.sub("", words, count=1)):
-        return dict(kind="sleep", mode=mode)
+        return dict(kind="sleep", mode=mode, confirmed_offer=confirmed_offer)
     return None
 
 
@@ -236,7 +237,11 @@ def personal_tools(kwargs):
         options.insert(0, tool)
     selected = copy.copy(registry)
     selected.tools = options
-    return dict(kwargs, func_tool=selected, tool_choice="required")
+    # A new suggestion can get a plain refusal. An assent to her own offer keeps the native follow-through step.
+    scoped = dict(kwargs, func_tool=selected)
+    if action.get("confirmed_offer", True):
+        scoped["tool_choice"] = "required"
+    return scoped
 
 
 def observe(action, name, args, report):

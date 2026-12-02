@@ -75,6 +75,22 @@ class PrivateActions(IsolatedAsyncioTestCase):
                            native.result('好的，你开始睡觉了。'))
         self.assertEqual(await fact_check.wording(self.plugin, event, draft), draft)
 
+    async def test_she_can_reply_to_a_new_suggestion_without_taking_the_action(self):
+        for human, reply, action in (('好，去睡吧', '我不想睡，想再自己待会儿。', 'world_do'),
+                                     ('换上睡衣吧', '不换，今天我喜欢这件。', 'world_update')):
+            with self.subTest(human=human):
+                with patch.dict(native.NAMES, {'wear-pajamas':'格子棉睡衣'}):
+                    event, req = await self.request(human)
+                wire = NativeContexts([{'role':'user','content':human}], 'fixture', private_chat=True, private_request=req)
+                kwargs = dict(contexts=wire, func_tool=req.func_tool)
+                choices = personal_actions.personal_tools(kwargs)
+                self.assertEqual(choices.get('tool_choice', 'auto'), 'auto')
+                self.assertIsNotNone(choices['func_tool'].get_tool(action))
+                self.assertFalse(any(name == action for name, _ in self.world.log))
+                self.assertEqual(await fact_check.wording(self.plugin, event, reply), reply)
+                invented = '我已经钻进被窝啦。' if action == 'world_do' else '我已经换好睡衣啦。'
+                self.assertNotEqual(await fact_check.wording(self.plugin, event, invented), invented)
+
     async def test_unrelated_assent_and_hypotheticals_do_not_authorize_writes(self):
         for human, previous in (('去吧','你先睡吧，我再看会儿书。'), ('晚安',''), ('你帮我写一段睡着的故事',''),
                                 ('我去换睡衣了',''), ('去吧','我不想去换睡衣。'), ('小蓝睡了吗？',''),

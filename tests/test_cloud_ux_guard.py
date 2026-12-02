@@ -217,7 +217,7 @@ class UXGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(args['prompt'])['待改写'], original)
         self.assertEqual(args['contexts'], [])
         self.assertIsNone(args['func_tool'])
-        for part in ('陈听澜', 'QQ', '15～40', '纯文本'):
+        for part in ('陈听澜', 'QQ', '15～40', '纯文本', '拒绝仍是拒绝', '原有的粗口'):
             self.assertIn(part, args['system_prompt'])
         event.send.assert_not_awaited()
 

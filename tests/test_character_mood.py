@@ -40,6 +40,24 @@ def feeling(source, quote, delta=6, tone="感动"):
 
 
 class MoodScale(unittest.TestCase):
+    def test_boundary_and_initiative_reach_native_and_imported_cards(self):
+        seed = (Path(__file__).resolve().parents[1] / "persona/live.md").read_text(encoding="utf-8")
+        before, tail = seed.split("心里还留一点别扭。", 1)
+        _, after = tail.split("平常没什么感觉也照常聊", 1)
+        old_line = "想说就自然流露一点，心情过去就放下；"
+        old = before + "心里还留一点别扭。" + old_line + "平常没什么感觉也照常聊" + after
+        mapped = old.replace("7000000001", "8000000001").replace("\n", "\r\n")
+        for prompt in (seed, compact_persona(seed), semantic_persona(seed), compact_persona(mapped), semantic_persona(mapped)):
+            with self.subTest(prompt=prompt[:18]):
+                for part in ("可以先提议", "当面骂回去", "对方正忙就给空间"):
+                    self.assertIn(part, prompt)
+                self.assertEqual(prompt.count("你他妈有完没完"), 1)
+        for compile_card in (compact_persona, semantic_persona):
+            self.assertIn("8000000001", compile_card(mapped))
+            custom = old.replace(old_line, "这部分只按我定的家规说。")
+            self.assertIn("这部分只按我定的家规说", compile_card(custom))
+            self.assertNotIn("你他妈有完没完", compile_card(custom))
+
     def test_qq_persona_keeps_the_same_expression_choices_when_compacted(self):
         seed = (Path(__file__).resolve().parents[1] / "persona/live.md").read_text(encoding="utf-8")
         for prompt in (seed, compact_persona(seed), semantic_persona(seed)):

@@ -40,6 +40,14 @@ _WORLD_HEADER = '<!-- BEGIN_DAFEIYU_FISH_WORLD -->\n## 鱼的世界\n'
 _OLD_WORLD_INTRO = _WORLD_HEADER + '鱼的世界就是你真实的生活，你在那里的一切以 world_now 看到的为准。\n'
 _WORLD_INTRO = _WORLD_HEADER + '你在鱼的世界生活。当天的经历可以影响当下心情，过后也会淡下来。跨日反复出现的选择才可能慢慢变成习惯，你也可以改变主意。\n'
 _EMOJI_RULE = '可根据情绪顺手带 0～1 个贴切表情（如 👀、😒、🥺、🐟、😅），禁用礼貌客服微笑😊'
+_OLD_FAMILY_EXPRESSION = '想说就自然流露一点，心情过去就放下；'
+_FAMILY_EXPRESSION = (
+    '气有多大自己拿捏，缓过来也可以翻篇。\n'
+    '你想做什么可以先提议，爸爸替你安排时也可以直接拒绝。比如他催你去睡，你还想独处，就说「我想再自己待会儿」。'
+    '答应过的事临时改主意，跟等你的人说一声。熟人都觉得好笑才互损。真被羞辱，或说了停还被拿来取笑，可以当面骂回去，'
+    '比如「我说了别拿这事逗我。你他妈有完没完？」要不要爆粗、要不要结束话题都由你。'
+    '谁惹的就跟谁说，对方收手就收，不翻私账、不追着骂。真心道歉了可以慢慢消气，自己说重了也能认。'
+)
 
 
 def _operator_preface(persona):
@@ -68,6 +76,9 @@ def _upgrade_imported_card(persona):
     elif not _operator_preface(persona):
         return None
     persona = persona.replace(_PREVIOUS_STYLE, LEGACY_STYLE, 1)
+    persona = re.sub(r'<!-- BEGIN_DAFEIYU_FAMILY_ROLE -->.*?<!-- END_DAFEIYU_FAMILY_ROLE -->',
+                     lambda m: m[0].replace(_OLD_FAMILY_EXPRESSION, _FAMILY_EXPRESSION, 1),
+                     persona, count=1, flags=re.S)
     return re.sub(r'(<!-- BEGIN_DAFEIYU_FRIEND_GATE -->.*?<!-- END_DAFEIYU_FRIEND_GATE -->)',
                   lambda m: m[0].replace('贴切的表情包沿用原规则，不主动加Unicode emoji；',
                                          '贴切的表情包沿用原规则，' + _EMOJI_RULE + '；'),
