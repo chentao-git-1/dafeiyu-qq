@@ -2,7 +2,7 @@
 import asyncio
 import copy
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from functools import partial
 import hashlib
 import re
@@ -12,7 +12,7 @@ from astrbot.core.agent.mcp_client import MCPTool
 
 from .core import BEIJING
 from .heartbeat_travel import notice
-from .heartbeat_world import overview_minute, overview_text
+from .heartbeat_world import CLOCK, overview_minute, overview_text
 
 
 INVITE = re.compile(r"主人约你下五子棋（\d\d:\d\d 前答复：[^）\n]*gomoku-yes[^）\n]*）")
@@ -42,6 +42,22 @@ class BoardTurn:
         return self.signal.startswith("主人约你")
 
 
+def turn_at(stamp, signal, stones):
+    clock = CLOCK.fullmatch(stamp.partition(" · ")[0].strip())
+    if not clock:
+        return None
+    day, at = clock.groups()
+    if at.startswith("23:") and re.search(r"00:[0-5]\d 前", signal):
+        # A turn offered before midnight keeps the same key when checked after midnight.
+        month, number = map(int, day.split("-"))
+        try:
+            due = date(datetime.fromtimestamp(time.time(), BEIJING).year, month, number) + timedelta(days=1)
+        except ValueError:
+            return None
+        day = due.strftime("%m-%d")
+    return BoardTurn(day, signal, stones)
+
+
 def current_turn(raw):
     """Use the native status header, never yesterday's timeline or a fish's message."""
     if not raw:
@@ -51,9 +67,9 @@ def current_turn(raw):
         if line.endswith(("：", ":")) or line.startswith(("> ", "· ")):
             break
         if INVITE.fullmatch(line):
-            return BoardTurn(header[0][:5], line, ())
+            return turn_at(header[0], line, ())
         if MOVE.fullmatch(line):
-            return BoardTurn(header[0][:5], line, stone_rows(raw.splitlines()))
+            return turn_at(header[0], line, stone_rows(raw.splitlines()))
     return None
 
 
@@ -154,5 +170,7 @@ class BoardGame:
                 stones = stone_rows(lines)
                 opening = next((m for line in lines if (m := OPENING.fullmatch(line))), None)
                 if stones and opening:
-                    event.set_extra(VIEW, BoardTurn(turn.day, "五子棋" + opening[1], stones).key)
+                    first = turn_at(raw.splitlines()[0], "五子棋" + opening[1], stones)
+                    if first:
+                        event.set_extra(VIEW, first.key)
             return receipt

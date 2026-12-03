@@ -20,7 +20,7 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import Aioc
 from astrbot.core.provider.entities import LLMResponse, ProviderRequest
 from mcp.types import CallToolResult, TextContent, Tool
 
-from astrbot_plugin_fishworld import board, heartbeat_world
+from astrbot_plugin_fishworld import heartbeat_world
 from astrbot_plugin_fishworld.core import BEIJING, StateStore
 from astrbot_plugin_fishworld.heartbeat_notes import HeartbeatNotes
 from astrbot_plugin_fishworld.main import FishWorldPlugin, settings

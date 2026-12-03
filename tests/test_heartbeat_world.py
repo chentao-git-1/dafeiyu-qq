@@ -70,6 +70,7 @@ class NativeHeartbeat(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(heartbeat.body_needs_attention(["体感有点热"], ["体感很热"]))
         self.assertFalse(heartbeat.body_needs_attention(["体感很热"], ["体感热"]))
         self.assertTrue(heartbeat.body_needs_attention(["体感热"], ["体感冷"]))
+        self.assertFalse(heartbeat.body_needs_attention(["很累", "很饿"], ["有点累", "肚子饿了"]))
 
     def test_board_reads_only_an_actionable_header_and_both_colours(self):
         move = "五子棋轮到你落子（15:13 前）"
@@ -81,6 +82,14 @@ class NativeHeartbeat(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(board.current_turn(heartbeat.overview_text(overview("栖墨#91（消息，今天 15:09）：", "> "+move))))
         partial = board.current_turn(heartbeat.overview_text(overview(move, "", "> "+native_board[0], *native_board[1:])))
         self.assertFalse(partial.stones)
+
+    def test_a_board_turn_crossing_midnight_keeps_its_identity(self):
+        invite = "主人约你下五子棋（00:08 前答复：gomoku-yes 下、gomoku-no 不下）"
+        before = board.current_turn("12-31 周四 23:59\n你在：家\n" + invite)
+        after = board.current_turn("01-01 周五 00:00\n你在：家\n" + invite)
+        tomorrow = board.current_turn("01-02 周六 00:00\n你在：家\n" + invite)
+        self.assertEqual(before.key, after.key)
+        self.assertNotEqual(after.key, tomorrow.key)
 
     def test_native_deadlines_across_midnight_ignore_menus_and_speech(self):
         at = datetime(2026, 11, 30, 23, 55, tzinfo=heartbeat.BEIJING).timestamp()
