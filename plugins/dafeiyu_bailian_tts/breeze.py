@@ -14,7 +14,7 @@ from astrbot.core.provider.entities import ProviderType
 from astrbot.core.provider.provider import TTSProvider
 from astrbot.core.provider.register import provider_cls_map, register_provider_adapter
 from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
-from dafeiyu.media.voice.expression import SPEECH_CONTEXT, speech_plan
+from dafeiyu.media.voice.expression import AUDITION_TEXT, SPEECH_CONTEXT, speech_plan, synthesis_instruction
 
 ADAPTER='dafeiyu_breeze_tts'
 MODEL='breeze-tts-2'
@@ -64,7 +64,7 @@ class BreezeSpeech(TTSProvider):
             raise ValueError('Speech text must contain 1 to 2000 characters')
         context=SPEECH_CONTEXT.get()
         plan=speech_plan(text,context) if context and self.provider_config.get('expressive_style',True) else None
-        instructions=INSTRUCTION+(plan['instruction'] if plan else '')
+        instructions=synthesis_instruction(INSTRUCTION, self.provider_config, plan)
         phase='connect';received=0;started=time.monotonic()
         try:
             async with asyncio.timeout(self.synthesis_timeout),self.generation_lock:
@@ -103,7 +103,7 @@ class BreezeSpeech(TTSProvider):
             raise RuntimeError('Breeze speech failed: '+reason+' during '+phase) from None
 
     async def test(self):
-        await self.get_audio('你好，鲸鲸的新声音准备好啦。')
+        await self.get_audio(AUDITION_TEXT)
 
 
 if ADAPTER in provider_cls_map:
@@ -111,4 +111,4 @@ if ADAPTER in provider_cls_map:
 else:
     register_provider_adapter(ADAPTER,'BreezeBlue saved voice speech',provider_type=ProviderType.TEXT_TO_SPEECH,
         default_config_tmpl={'provider_type':'text_to_speech','model':MODEL,'voice':'','api_key':'',
-            'guidance_scale':2,'expressive_style':True},provider_display_name='鲸鲸 Breeze TTS 2')(BreezeSpeech)
+            'guidance_scale':2,'expressive_style':True,'clear_youthful_tone':True},provider_display_name='鲸鲸 Breeze TTS 2')(BreezeSpeech)

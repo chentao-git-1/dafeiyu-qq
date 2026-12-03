@@ -23,7 +23,9 @@ from astrbot.core.provider.register import provider_cls_map, register_provider_a
 from .bailian_asr import register_asr
 from astrbot.core.utils.astrbot_path import get_astrbot_temp_path, get_astrbot_data_path
 
-from dafeiyu.media.voice.expression import SPEECH_CONTEXT, relationship, relationship_prompt, speech_plan
+from dafeiyu.media.voice.expression import (
+    AUDITION_TEXT, SPEECH_CONTEXT, relationship, relationship_prompt, speech_plan, synthesis_instruction,
+)
 from .breeze import ADAPTER as BREEZE_ADAPTER
 
 ADAPTER = 'dafeiyu_bailian_tts'
@@ -48,7 +50,7 @@ class BailianSpeech(TTSProvider):
         if not isinstance(text, str) or not text.strip() or len(text) > 4000:
             raise ValueError('Speech text must contain 1 to 4000 characters')
         plan = speech_plan(text, SPEECH_CONTEXT.get()) if self.provider_config.get('expressive_style') else None
-        instruction = self.provider_config['instruction'] + (plan['instruction'] if plan else '')
+        instruction = synthesis_instruction(self.provider_config.get('instruction', ''), self.provider_config, plan)
         try:
             async with asyncio.timeout(40):
                 async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=30) as client:
@@ -130,7 +132,7 @@ class BailianSpeech(TTSProvider):
             raise RuntimeError('Bailian speech failed: ' + safe_error) from None
 
     async def test(self):
-        await self.get_audio('爸爸，鲸鲸的温柔可爱语音已经准备好啦。你想聊天的时候，叫我一声就好。')
+        await self.get_audio(AUDITION_TEXT)
 
 
 register_asr()
@@ -144,7 +146,7 @@ else:
             'provider_type': 'text_to_speech', 'model': MODEL,
             'workspace_id': '', 'api_key': '', 'voice': VOICE,
             'instruction': '', 'timeout': 40,
-            'expressive_style': False,
+            'expressive_style': False, 'clear_youthful_tone': True,
         },
         provider_display_name='鲸鲸百炼聊天语音',
     )(BailianSpeech)
@@ -197,13 +199,14 @@ class JingjingBailianTTS(Star):
         provider = await self.context.get_using_tts_provider_async('dafeiyu-qq:FriendMessage:7000000001')
         active = provider is not None and provider.meta().type in (ADAPTER,BREEZE_ADAPTER)
         return json_response({
-            'version':'0.5.0',
+            'version':'0.6.0',
             'active': active,
             'engine':provider.meta().type if active else None,
             'provider_id': provider.meta().id if provider else None,
             'model': provider.get_model() if active else None,
             'voice': provider.provider_config.get('voice') if active else None,
             'expressive_style': bool(provider.provider_config.get('expressive_style')) if active else False,
+            'clear_youthful_tone': active and provider.provider_config.get('clear_youthful_tone', True) is True,
             'count_based_familiarity':False,'legacy_counts_used':False,'model_selected_delivery':True,
             'last_result': provider.last_result if active else {},
         })

@@ -4,6 +4,11 @@ import hashlib
 import json
 
 SPEECH_CONTEXT = ContextVar('jingjing_speech_context', default=None)
+CLEAR_YOUTHFUL_TONE = (
+    '用舒适的中高音区说话，声线清亮、轻盈，有自然的少女感。'
+    '起音放松，齿音柔和，句尾自然收住。轻声时把音量放小，声音依然清透。'
+)
+AUDITION_TEXT = '在呢。最大的那块小鱼干，归谁呀？'
 FAMILY = {'7000000001': ('dad', '爸爸'), '7000000011': ('family', '猛叔叔'),
           '7000000012': ('family', '田阿姨'), '7000000013': ('family', '定叔叔')}
 
@@ -18,6 +23,14 @@ def relationship(uid, record=None):
 def relationship_prompt(profile):
     return ('\n【本轮身份】已确认称呼：'+profile['address']+'。这只说明身份，不决定信任或亲近程度；'
             '相处方式由真实关系记忆和眼前交流决定，不按聊天次数分档。为第三人写消息时按实际收件人称呼。')
+
+
+def synthesis_instruction(base, config, plan):
+    """Use the same baseline register for live speech and provider auditions."""
+    delivery = plan['instruction'] if plan else ''
+    if config.get('clear_youthful_tone', True) is not True:
+        return (base or '') + delivery
+    return '\n'.join(part for part in (base, CLEAR_YOUTHFUL_TONE, delivery) if part)
 
 
 def speech_plan(text, context=None):
