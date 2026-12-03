@@ -45,7 +45,7 @@ from .relationship_memory import RelationshipContext
 from .world_observation import DAY_QUERY, WorldObservation, asks_current_detail, binding_scope
 from .world_receipts import ledger_for
 from .route_receipts import ROUTE, note_route, prepare_route, set_request_id
-from . import action_continuity, fact_check, handovers, photo_reply, private_diary, world_prefetch
+from . import action_continuity, owner_orders, fact_check, handovers, photo_reply, private_diary, world_prefetch
 from .spoken_price import QUOTE, prior_price
 from .recent_closing import recent_bedtime_closing
 from .prompt_cache import choice_invitation
@@ -278,6 +278,8 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
     async def prepare_transport(self,event):
         try:turn=self.identity(event)
         except ValueError:return
+        if self.selected(turn) and self.config.get('mode', 'shadow') != 'off':
+            owner_orders.capture(self,event)
         if self.selected(turn) and self.config.get('generation_contract',True):
             event.set_extra('enable_streaming',False)
             event.set_extra('enable_reasoning',False)
@@ -466,6 +468,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                 await handovers.prepare(self,event,req,source)
                 photo_reply.restrict_redraw(event,req,source['text'])
                 action_continuity.attach(self,event,req)
+                await action_continuity.prepare_owner_order(self,event,req)
                 # Final fact/receipt guards and confirmed-delivery recording remain active.
         except asyncio.CancelledError:
             raise

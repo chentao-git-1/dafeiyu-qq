@@ -41,7 +41,9 @@ def capture_filter(original, runners, enabled=lambda:True):
     # Returning None leaves the event in the normal native session-lock queue.
     def capture(event):
         if not enabled():return original(event)
-        if is_wake(event):
+        from .owner_orders import MARK
+        order = event.get_extra(MARK) if callable(getattr(event, "get_extra", None)) else None
+        if is_wake(event) or order and order[2]:
             return None
         active = runners.get(event.unified_msg_origin)
         other = getattr(getattr(getattr(active,"run_context",None),"context",None),"event",None)
