@@ -12,7 +12,7 @@ from astrbot.api import logger
 from . import fact_check, private_diary, self_mood, turn_audit
 from dafeiyu.dialogue.review import review, verify_revision, packet_key, ReviewResult, UNAVAILABLE, SCHEMA_RETRY
 from dafeiyu.dialogue.self_state import self_state
-from dafeiyu.dialogue.bubbles import INTERRUPTIBLE_TAIL, OWNER_BUBBLES
+from dafeiyu.dialogue.bubbles import BUBBLE_PLAN, INTERRUPTIBLE_TAIL, OWNER_BUBBLES, plan_bubbles
 from dafeiyu.dialogue.generation import parse_generation, claim_sources, validate_claim_sources, request_contract
 from dafeiyu.dialogue.learning import LearningStore, proposals
 
@@ -363,6 +363,7 @@ class GenerationWorkflow:
     async def finalize_generation(self, event, response):
         if event.get_extra('dafeiyu_generation_final_text',None)==response.completion_text:return
         event.set_extra(OWNER_BUBBLES, None)
+        event.set_extra(BUBBLE_PLAN, None)
         event.set_extra(INTERRUPTIBLE_TAIL, False)
         event.set_extra('dafeiyu_reply_expectation', None)
         event.set_extra('dafeiyu_reply_after_minutes', None)
@@ -583,16 +584,19 @@ class GenerationWorkflow:
                 if generated.await_reply and generated.reply_after_minutes is not None:
                     event.set_extra('dafeiyu_reply_after_minutes', generated.reply_after_minutes)
             if owner_chat and body and not confirmed:
-                # False keeps the reviewed text together. None leaves other QQ turns on native splitting.
-                split = (generated.split_bubbles and trusted_generation
-                         and body == generated.reply and 'fiction' not in generated.focus)
-                event.set_extra(OWNER_BUBBLES, split)
-                # Only ordinary chat may give up its unsent words. A tool result
-                # or grounded claim can be in a later paragraph of the same reply.
-                event.set_extra(INTERRUPTIBLE_TAIL, split and not generated.claims and not tool_rows
-                                and set(generated.focus) <= {'social', 'help', 'feedback'}
-                                and not any(event.get_extra(key) for key in
-                                            ('dafeiyu_action_facts', 'dafeiyu_flow_write', 'jingjing_any_tool')))
+                focus = set(generated.focus)
+                plain_chat = (not generated.claims and not tool_rows and not any(event.get_extra(key) for key in
+                              ('dafeiyu_action_facts', 'dafeiyu_flow_write', 'jingjing_any_tool')))
+                parts = ()
+                if trusted_generation and body == generated.reply and 'fiction' not in focus:
+                    casual = plain_chat and focus <= {'social', 'self', 'help', 'feedback'}
+                    parts = plan_bubbles(body, generated.split_bubbles, casual=casual)
+                event.set_extra(OWNER_BUBBLES, bool(parts))
+                if parts:
+                    event.set_extra(BUBBLE_PLAN, (body, parts))
+                # Actions and grounded claims must finish even if a newer QQ message arrives.
+                event.set_extra(INTERRUPTIBLE_TAIL, bool(parts) and plain_chat
+                                and focus <= {'social', 'help', 'feedback'})
         except asyncio.CancelledError:
             event.set_extra('dafeiyu_public_ideas',[])
             response.completion_text = UNAVAILABLE

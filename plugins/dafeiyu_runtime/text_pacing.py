@@ -7,7 +7,7 @@ import re
 import time
 
 from astrbot.core.message.components import At, Plain, Reply
-from dafeiyu.dialogue.bubbles import INTERRUPTIBLE_TAIL, OWNER_BUBBLES, paragraphs
+from dafeiyu.dialogue.bubbles import INTERRUPTIBLE_TAIL, OWNER_BUBBLES, reviewed_parts
 from dafeiyu.initiative.reply_expectation import expects_reply
 from dafeiyu.runtime.outbound import BOT, PREFIX
 
@@ -62,7 +62,7 @@ class OwnerTextPacing:
             origin = event.unified_msg_origin
             tail = None
             if len(parts) > 1 and event.get_extra(INTERRUPTIBLE_TAIL):
-                reviewed = paragraphs(event.get_extra('dafeiyu_generation_final_text') or '')
+                reviewed = reviewed_parts(event, event.get_extra('dafeiyu_generation_final_text') or '')
                 if reviewed:
                     reviewed[0] = (stage.platform_settings.get('reply_prefix') or '') + reviewed[0]
                 if [part.text for part in parts] == reviewed:

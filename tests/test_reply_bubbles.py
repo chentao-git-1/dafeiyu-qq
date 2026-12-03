@@ -209,6 +209,70 @@ class OwnerBubbleDelivery(unittest.IsolatedAsyncioTestCase):
                 self.context.get_using_provider_async.return_value.text_chat.assert_not_awaited()
                 self.assertEqual(self.decorator.split_mode, 'regex')
 
+    async def test_ordinary_owner_chat_can_choose_one_two_or_three_bubbles_without_metadata(self):
+        for body, parts in [
+            ("在呀。", ["在呀。"]),
+            ("嗯。你说。", ["嗯。你说。"]),
+            ("那最后一口归我。\n给你留半块饼干。", ["那最后一口归我。", "给你留半块饼干。"]),
+            ("等等\r\n\r\n你管这个叫小鱼？\r\n桶都快装不下了！", ["等等", "你管这个叫小鱼？", "桶都快装不下了！"]),
+            ("那半块饼干我可记着呢。你选巧克力还是海盐的？", ["那半块饼干我可记着呢。", "你选巧克力还是海盐的？"]),
+            ("我投海盐一票。咸甜配着吃有意思。", ["我投海盐一票。咸甜配着吃有意思。"]),
+        ]:
+            with self.subTest(body=body):
+                event, _, final = await self.generate("你怎么想？", body, focus=["social"])
+                self.assertEqual(final, body)
+                self.after.reset_mock()
+                _, bot = await self.deliver(body=final,event=event)
+                self.assertEqual(self.texts(bot), parts)
+                self.after.assert_awaited_once()
+                self.assertEqual(reply_text(event.get_extra("dafeiyu_confirmed_delivery"),event),body)
+
+    async def test_optional_bubble_choice_and_literal_text(self):
+        for body, focus, fields, parts in [
+            ("等下。原来你说的是鱼桶！", "social", {"split_bubbles":True}, ["等下。","原来你说的是鱼桶！"]),
+            ("我懂。\n你想听细节吗？", "social", {"split_bubbles":False}, None),
+            ("我懂。\n你想听细节吗？", "social", {"split_bubbles":"false"}, None),
+            ("她说：“等下。你准备好了？”", "social", {}, None),
+            ("她说：「听海。\n听见了吗？」", "social", {}, None),
+            ("“这个给我”\n“成交”", "social", {}, ["“这个给我”", "“成交”"]),
+            ("这段风声很轻。\n夜里还在。", "fiction", {}, None),
+            ("先选海盐味。\n巧克力留给我呗。", "help", {}, ["先选海盐味。", "巧克力留给我呗。"]),
+            ("- 食盐\n- 海苔", "help", {}, None),
+            ("1、剪开袋子。\n2、把海苔倒进碗里。", "help", {}, None),
+            ("按 `Esc` 退出。\n再点保存。", "help", {}, None),
+            ("地址是 https://example.test/?q=fish。你能打开吗？", "help", {}, None),
+            ("一共三份。你想知道哪一份的价格？", "action", {}, None),
+        ]:
+            with self.subTest(body=body, fields=fields):
+                if focus == "action":
+                    self.plugin.reviewed = AsyncMock(return_value=NS(segments=[body]))
+                event, _, final = await self.generate("我听着呢", body, focus=[focus], **fields)
+                _, bot = await self.deliver(body=final,event=event)
+                self.assertEqual(self.texts(bot),parts or [body])
+
+    async def test_implicit_two_bubble_reply_is_interruptible_and_remembers_only_the_sent_text(self):
+        body = "这勺小鱼干归我。你那边还有海苔味的吗？"
+        event, _, final = await self.generate("分我一点？",body,focus=["social"])
+        incoming = f.event("等等，换个话题。")
+        parts, _ = await self.send_with_arrivals(event,final,[incoming])
+        self.assertEqual(parts,["这勺小鱼干归我。"])
+        self.assertEqual(reply_text(event.get_extra("dafeiyu_confirmed_delivery"),event),parts[0])
+        self.assertFalse(incoming.is_stopped())
+
+    async def test_unmarked_breaks_reach_qq_on_voice_fallback(self):
+        parts = ["可以分你半块", "最大的那块别碰啊"]
+        body = "\n".join(parts)
+        for failed in (False, True):
+            event, _, final = await self.generate("分我一块呗", body, focus=["social"])
+            self.tts.get_audio.reset_mock()
+            _, bot = await self.deliver(mode="voice", failure=failed, body=final, event=event)
+            self.tts.get_audio.assert_awaited_once_with(body)
+            if failed:
+                self.assertEqual(self.texts(bot), parts)
+            else:
+                self.assertEqual(bot.send_private_msg.await_count, 1)
+                self.assertEqual(bot.send_private_msg.await_args.kwargs["message"][0]["type"], "record")
+
     async def test_changed_review_or_late_text_uses_current_words_in_one_message(self):
         draft = '等等。\n\n得再看一下。'
         changed = '先等下。\n\n这句得改。'

@@ -1,17 +1,9 @@
-"""Use the owner's reviewed QQ paragraphs in AstrBot's native segmented sender."""
+"""Deliver the owner's reviewed QQ bubbles with AstrBot's native segmented sender."""
 from copy import copy
 from functools import wraps
-import re
 
 from astrbot.core.message.components import Plain, Record
-from dafeiyu.dialogue.bubbles import OWNER_BUBBLES, paragraphs
-
-
-FORMATTED = re.compile(r"(?m)^\s*(?:\|[^\n]*\||[-*+]\s+|\d+[.)、]\s+|#{1,6}\s+)")
-
-
-def structured_text(text):
-    return "```" in text or "~~~" in text or bool(FORMATTED.search(text))
+from dafeiyu.dialogue.bubbles import OWNER_BUBBLES, reviewed_parts, structured_text
 
 
 def reviewed_text(parts, reviewed):
@@ -29,7 +21,7 @@ def reviewed_text(parts, reviewed):
     return " ".join(parts)
 
 
-def apply_bubbles(result, reviewed, separate, prefix):
+def apply_bubbles(result, reviewed, parts, prefix):
     if not result or not result.is_llm_result() or any(isinstance(part, Record) for part in result.chain):
         return
     indices = [i for i, part in enumerate(result.chain) if isinstance(part, Plain)]
@@ -42,10 +34,8 @@ def apply_bubbles(result, reviewed, separate, prefix):
     else:
         text = reviewed_text([result.chain[i].text.strip() for i in indices], expected)
     chunks = [text]
-    if separate and text == expected and not structured_text(reviewed):
-        chunks = paragraphs(reviewed)
-        if chunks:
-            chunks[0] = prefix + chunks[0]
+    if parts and text == expected and not structured_text(reviewed):
+        chunks = [prefix + parts[0], *parts[1:]]
     result.chain[first:indices[-1] + 1] = [Plain(part) for part in chunks]
 
 
@@ -63,7 +53,8 @@ def owner_bubble_decorator(process):
             yield step
         prefix = stage.reply_prefix or ""
         within_limit = len(prefix) + len(reviewed) <= stage.words_count_threshold
-        apply_bubbles(event.get_result(), reviewed, separate and within_limit, prefix)
+        parts = reviewed_parts(event, reviewed) if separate and within_limit else ()
+        apply_bubbles(event.get_result(), reviewed, parts, prefix)
 
     @wraps(process)
     def decorate(stage, event):
