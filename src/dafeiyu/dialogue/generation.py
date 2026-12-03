@@ -9,11 +9,12 @@ INTENTS = {'chat', 'comfort', 'explain', 'happy', 'neutral'}
 FOCUS = {'social','help','self','fiction','feedback','action'}
 CLAIM_KINDS = {'self_activity', 'memory', 'external_action'}
 OWNER_BUBBLE_POLICY = (
-    '和爸爸这轮QQ私聊，reply就是你要发的完整正文。一口气说的话放一条，有几个句号也行。'
-    '真想另发一句，就在reply里用空行（JSON字符串写作 \\n\\n）标出停顿，并附 "split_bubbles":true。'
-    '比如「嗯。还气着呢。」可以一条发完。听见稀奇事，也可能先发「等下」，又问「比桶还大？」，最后补句「给我看看！」。'
-    '要不要连发由当下想说的话决定，连续几轮一句也行。平常省略这个字段。'
-    '认真求助要讲清楚，代码、清单和作品中的空行照原格式保留。'
+    '和爸爸在QQ私聊，reply写你这次想说的全部。招呼或应声几个字就够。'
+    '他提了件有意思的事，先把第一反应发过去。还有自己的看法、好奇或想补的细节，就接着发。'
+    '每条可以很短，整轮按话题说够。闲聊时想让他分开收到，就在reply中换行（JSON里写 \\n），条数随你。'
+    '例如他问「在吗」，可以写 "reply":"在呀"。他逗你护食，可以写 "reply":"分你半块也行\\n最大的那块别碰啊"。'
+    '没换行但想按完整句子连发，可以写 "split_bubbles":true。想整条发，或对方要一次发完，就写 "split_bubbles":false。'
+    '闲聊的停顿用在想另说一句的地方。代码、清单、引文和作品按原排版。'
 )
 
 POLICY = '''本轮由你一次完成理解和表达。根据对方当下说的话、最近的交流和已知关系组织回答，表达自己的具体看法；可以赞同、不同意、犹豫或改变判断。语气、篇幅、分段和是否提问由你按语境决定，尊重本人当前要求与有来源的偏好。问题可以来自真实好奇或共同探索，也可以接住一句话就停。不必每轮邀请对方继续，不替对方认定情绪、动机或经历；被纠正时承认并修正具体内容。
@@ -75,7 +76,7 @@ class Generation:
     await_reply: bool | None=None
     reply_after_minutes: int | None=None
     keep_wording: bool=False
-    split_bubbles: bool=False
+    split_bubbles: bool | None=None
 
 
 def empty_learning():
@@ -155,11 +156,14 @@ def parse_generation(raw,recover_claims=False,recover_metadata=False):
     if not isinstance(delivery,str) or len(delivery)>120:delivery=''
     await_reply = obj.get('await_reply') if type(obj.get('await_reply')) is bool else None
     minutes = obj.get('reply_after_minutes')
+    split_bubbles = None
+    if 'split_bubbles' in obj:
+        split_bubbles = obj['split_bubbles'] is True
     return Generation(reply,tuple(claims) if claims_valid else (),learning,expression,tuple(focus),
         claims_valid,metadata_valid,framing_recovered,obj.get('sharing'),obj.get('relationship'),delivery,
         obj.get('fishworld_plan') if isinstance(obj.get('fishworld_plan'),dict) else None,
         await_reply, minutes if await_reply is True and valid_reply_review_minutes(minutes) else None,
-        keep_wording=obj.get('keep_wording') is True, split_bubbles=obj.get('split_bubbles') is True)
+        keep_wording=obj.get('keep_wording') is True, split_bubbles=split_bubbles)
 
 
 def claim_sources(materials, tool_results=()):
