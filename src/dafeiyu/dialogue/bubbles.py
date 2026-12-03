@@ -3,6 +3,7 @@ import re
 
 
 OWNER_BUBBLES = 'dafeiyu_owner_text_bubbles'
+INTERRUPTIBLE_TAIL = 'dafeiyu_interruptible_text_tail'
 BLANK_LINE = re.compile(r"\r?\n(?:[ \t]*\r?\n)+")
 
 

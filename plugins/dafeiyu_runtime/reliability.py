@@ -16,6 +16,7 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
 from .delivery import RECEIPTS_KEY, append_receipt
 from dafeiyu.runtime.diagnostics import phase
 from dafeiyu.dialogue.action_facts import system_notice
+from .text_pacing import OwnerTextPacing
 
 STATE_KEY = "dafeiyu_reply_delivery"
 
@@ -36,6 +37,7 @@ class ReplyReliability:
         progress_cooldown=60,
     ):
         self.original_send = original_send
+        self.pacing = OwnerTextPacing()
         self.timeout = timeout
         self.progress_after = progress_after
         self.send_timeout = send_timeout
@@ -68,6 +70,7 @@ class ReplyReliability:
         return event.get_extra(STATE_KEY, None)
 
     def admit(self, event):
+        self.pacing.incoming(event)
         state = self.state(event)
         if state:
             state["admitted"] = True
@@ -151,8 +154,16 @@ class ReplyReliability:
                 if state and state["expired"]:
                     self.stats["late_sends_blocked"] += 1
                     return
+                tail = self.pacing.segment(event, components)
+                if tail is not None:
+                    if tail.last_confirmed and tail.interrupted.is_set():
+                        return
+                    tail.attempted += 1
                 result = await self._send_direct(event, message,purpose='reply')
                 if result is False:return
+                if tail is not None:
+                    tail.last_confirmed = tail.attempted
+                    tail.last_text = plain
                 if state:
                     state["sends"] += 1
                     state["final_sends"] += 1
