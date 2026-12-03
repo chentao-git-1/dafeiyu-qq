@@ -4,9 +4,9 @@
 
 参考 [BreezeBlue 官方流式接口](https://docs.breezeblue.ai/api-reference/text-to-speech/stream-text-to-speech)，配置 `model: breeze-tts-2`、本人账户的 `voice`、`api_key`，默认 `guidance_scale: 2`。真实密钥和音色 ID 只写入仓库外的 AstrBot 私有配置。仅向固定官方 HTTPS 地址发送鉴权，不跟随重定向。
 
-Breeze 和百炼的聊天语音默认开启 `clear_youthful_tone`，已有配置省略此项也会生效。听澜在原音色舒适的中高音区说话，起音轻松、齿音柔和。轻声安慰时可以放小音量，开心或认真解释时的节奏仍由当轮表达决定。这个声线设置也用于关闭 `expressive_style` 时的普通朗读。
+Breeze 和百炼的聊天语音默认开启 `clear_youthful_tone`，已有配置省略此项也会生效。听澜沿用原音色，在舒适的音区自然起落。同一个意思可以连着说，重点词稍重。开启 `expressive_style` 时优先采用本轮最终文字对应的表达提示，比如顺口答应之后，把临时补上的条件说重一点。没有具体提示时按这一轮的语气处理。关闭 `expressive_style` 时只用基础声线和日常口语节奏。
 
-想对比效果，可以在同一个提供商的私有配置里分别用 `clear_youthful_tone: false` 和 `true` 做一次提供商测试。两次都读「在呢。最大的那块小鱼干，归谁呀？」。每次合成成功后可从状态接口的 `last_result.path` 找到本次 WAV。实际音高和音质也取决于选择的音色。
+想对比效果，可以在同一个提供商的私有配置里分别用 `clear_youthful_tone: false` 和 `true` 做一次提供商测试。两次都读「分你半块也行。等下，最大的那块我还想留着呢」，方便听她怎样从答应转到改口。每次合成成功后可从状态接口的 `last_result.path` 找到本次 WAV。实际音高和音质也取决于选择的音色。
 
 复用现有关系及语气上下文，表演提示由固定规则生成，用户原文不拼接为表演指令。保留语音总开关、概率、会话偏好、单段合成和失败回退文字；请求发出后不重试、不切换到另一个音色、不执行充值或订阅操作。
 

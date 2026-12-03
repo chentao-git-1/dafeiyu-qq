@@ -64,7 +64,8 @@ class BreezeSpeech(TTSProvider):
             raise ValueError('Speech text must contain 1 to 2000 characters')
         context=SPEECH_CONTEXT.get()
         plan=speech_plan(text,context) if context and self.provider_config.get('expressive_style',True) else None
-        instructions=synthesis_instruction(INSTRUCTION, self.provider_config, plan)
+        instructions=synthesis_instruction(INSTRUCTION, self.provider_config, plan,
+                                           chat_base='保持已保存音色，用标准普通话说话。')
         phase='connect';received=0;started=time.monotonic()
         try:
             async with asyncio.timeout(self.synthesis_timeout),self.generation_lock:

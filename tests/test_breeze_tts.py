@@ -1,6 +1,7 @@
 """Native TTS adapter regressions, with captured HTTP and no account access."""
 import asyncio
 import base64
+import hashlib
 import importlib
 import io
 import json
@@ -60,11 +61,11 @@ class Breeze(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.provider.last_result['ok']);self.assertEqual(len(self.requests),1)
 
     async def test_existing_breeze_voice_gets_a_clear_tone_even_without_expression_context(self):
-        spoken = '在呢。最大的那块小鱼干，归谁呀？'
+        spoken = '分你半块也行。等下，最大的那块我还想留着呢。'
         config = dict(self.config, expressive_style=False)
         for options, expected in (({}, True), ({'clear_youthful_tone': False}, False)):
             provider = b.BreezeSpeech({**config, **options}, {})
-            await provider.get_audio(spoken)
+            await provider.test()
             payload = json.loads(self.requests[-1].content)
             self.assertEqual(payload['text'], spoken)
             self.assertEqual('舒适的中高音区' in payload['instructions'], expected)
@@ -95,6 +96,23 @@ class Breeze(unittest.IsolatedAsyncioTestCase):
                 original = main.speech_plan(spoken, b.SPEECH_CONTEXT.get())['instruction']
                 self.assertEqual(payload['instruction'], config['instruction'] + original)
             self.assertEqual(provider.last_result['style'], 'comfort')
+        self.assertEqual(len(self.requests), 2)
+
+    async def test_spoken_reply_uses_its_own_delivery_cue_and_keeps_the_words(self):
+        spoken = '你等等，我还以为你说的是那条小鱼。'
+        cue = '前半句脱口而出，后半句才反应过来。'
+        digest = hashlib.sha256(json.dumps({'text': spoken}, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        b.SPEECH_CONTEXT.set({'semantic_generation': True, 'profile': {'role': 'dad'},
+                              'human_text': 'PRIVATE-QUESTION',
+                              'expression': {'intent': 'chat', 'delivery': cue, 'text_hash': digest}})
+        for words, expect_cue in ((spoken, True), ('我再想想。', False)):
+            await self.provider.get_audio(words)
+            body = json.loads(self.requests[-1].content)
+            self.assertEqual(body['text'], words)
+            self.assertIn('回一条QQ语音', body['instructions'])
+            self.assertEqual(cue in body['instructions'], expect_cue)
+            self.assertNotIn('PRIVATE-QUESTION', body['instructions'])
+            self.assertNotIn('平稳自然地朗读', body['instructions'])
         self.assertEqual(len(self.requests), 2)
 
     async def test_streaming_header_is_rewritten_to_actual_frames(self):

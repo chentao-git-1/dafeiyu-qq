@@ -5,10 +5,17 @@ import json
 
 SPEECH_CONTEXT = ContextVar('jingjing_speech_context', default=None)
 CLEAR_YOUTHFUL_TONE = (
-    '用舒适的中高音区说话，声线清亮、轻盈，有自然的少女感。'
-    '起音放松，齿音柔和，句尾自然收住。轻声时把音量放小，声音依然清透。'
+    '在舒适的中高音区随句意自然起落，声音清透、轻盈，有少女感。起音松弛，齿音柔和。'
 )
-AUDITION_TEXT = '在呢。最大的那块小鱼干，归谁呀？'
+QQ_PERFORMANCE = '像给眼前的人回一条QQ语音。一个意思顺着说，重音落在这句最在意的词上，其余词轻轻带过。只说原文。'
+MOOD_PERFORMANCE = {
+    'chat': '熟悉的话可以顺口接上，有转念才留一拍。',
+    'comfort': '安慰人时放轻音量，想让对方听进去的半句说稳一点，留点接话的空儿。',
+    'explain': '相关的词连着说，关键的条件或步骤稍慢一点。',
+    'happy': '惊喜的那一下可以脱口而出，接着顺势说下去。',
+    'neutral': '',
+}
+AUDITION_TEXT = '分你半块也行。等下，最大的那块我还想留着呢。'
 FAMILY = {'7000000001': ('dad', '爸爸'), '7000000011': ('family', '猛叔叔'),
           '7000000012': ('family', '田阿姨'), '7000000013': ('family', '定叔叔')}
 
@@ -25,12 +32,13 @@ def relationship_prompt(profile):
             '相处方式由真实关系记忆和眼前交流决定，不按聊天次数分档。为第三人写消息时按实际收件人称呼。')
 
 
-def synthesis_instruction(base, config, plan):
-    """Use the same baseline register for live speech and provider auditions."""
+def synthesis_instruction(base, config, plan, *, chat_base=None):
+    """Keep voice character stable while directing the delivery of this particular reply."""
     delivery = plan['instruction'] if plan else ''
     if config.get('clear_youthful_tone', True) is not True:
         return (base or '') + delivery
-    return '\n'.join(part for part in (base, CLEAR_YOUTHFUL_TONE, delivery) if part)
+    cue = (plan.get('delivery') or MOOD_PERFORMANCE[plan['mood']]) if plan else ''
+    return '\n'.join(part for part in (chat_base or base, CLEAR_YOUTHFUL_TONE, QQ_PERFORMANCE, cue) if part)
 
 
 def speech_plan(text, context=None):
@@ -51,7 +59,8 @@ def speech_plan(text, context=None):
         if mood not in deliveries:mood='neutral'
         delivery=spec.get('delivery','') if spec.get('text_hash')==actual else ''
         if not isinstance(delivery,str) or len(delivery)>120:delivery=''
-        return {'mood':mood,'relationship':profile['role'],'instruction':relation+(delivery or deliveries[mood])}
+        return {'mood':mood,'relationship':profile['role'],'instruction':relation+(delivery or deliveries[mood]),
+                'delivery':delivery}
     # Use only fixed style strings; incoming text never becomes an instruction.
     support = ('难过', '难受', '不开心', '心情不好', '好累', '压力大', '失落', '辛苦', '慢慢来', '歇一会', '不用勉强', '别着急')
     explain = ('为什么', '怎么做', '如何', '解释', '步骤', '设置', '教程', '操作', '原因是', '具体来说', '首先')
