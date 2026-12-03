@@ -166,21 +166,26 @@ def before_read(event, tool, arguments=None):
 def observe(plugin,event,tool,result,arguments=None):
     turn = event.get_extra(KEY)
     if (not turn or getattr(tool,"mcp_server_name",None)!="fish-world" or not still_bound(plugin,event,turn)
-            or is_local(result) or failed(result)):
+            or is_local(result)):
         return
     mem = turn["memory"]
     if tool.name=="world_now" and turn.get("now_reads",{}).pop(id(arguments),turn["revision"])==mem.revision:
         text=raw_text(result)
         now=time.time()
-        if mem.see_now(text,now):
-            turn["menu"]=(mem.revision,now,NativeMenu(text),set())
-            turn["carried_dishes"]=(mem.revision,now,takeaway.carried_menu(text))
+        if not failed(result) and mem.see_now(text,now):
+            menu=NativeMenu(text,full=(arguments or {}).get("full") is True)
+            turn["menu"]=(mem.revision,now,menu,set())
+            turn["carried_dishes"]=(mem.revision,now,menu.carried_counts())
+            if "wash-up" in menu.names.get("洗脸刷牙",{}):
+                mem.view.menu["wash-up"]="洗脸刷牙"
             mem.recent_activity.signals(recent_activity.genuine_signals(event),now,mem.view)
             turn["work_view"]=(mem.revision,now,shift_work.WorkView.from_now(text,now))
         else:
             turn.pop("menu",None)
             turn.pop("carried_dishes",None)
             turn.pop("work_view",None)
+    elif failed(result):
+        return
     elif (tool.name=="world_profile" and arguments=={} and turn["auto"] and
           turn.get("profile_reads",{}).pop(id(arguments),None)==mem.revision):
         entries=inventory(raw_text(result))
@@ -357,17 +362,33 @@ async def completed_stock_note(plugin,event,turn,action,now):
     return local_note(f"{prior.when[11:]} 已{LABELS[prior.action]}{prior.item}。刚查过自己的库存，当前没有这件物品。")
 
 
+def current_menu(turn, now):
+    snapshot = turn.get("menu")
+    if snapshot and snapshot[0] == turn["memory"].revision and 0 <= now - snapshot[1] <= 90:
+        return snapshot[2]
+
+
 async def resolve_argument(plugin,turn,name,args,now):
     field=FIELDS.get(name)
     value=args.get(field)
     if not isinstance(value,str) or not value:
         return value,""
     mem=turn["memory"]
-    snapshot=turn.get("menu")
-    menu=snapshot[2] if snapshot and snapshot[0]==mem.revision and 0<=now-snapshot[1]<=90 else None
+    menu=current_menu(turn,now)
     if name=="world_do":
+        if value in ("cook-", "做饭"):
+            if menu:
+                return menu.cooking_choice(args.get("name"))
+            return value,"做饭要选具体菜。请先用 world_now(full=true) 查看厨房和菜谱，再选菜名或完整编号。"
         if menu:
-            return menu.resolve(value,snapshot[3])
+            chosen,notice=menu.resolve(value,turn["menu"][3])
+            if not notice and chosen.startswith("cook-") and "name" in args:
+                named,note=menu.cooking_choice(args["name"])
+                if named!=chosen:
+                    return value,note or "菜名和编号需要指向厨房菜单上的同一道菜。请选定后只填完整编号。"
+            return chosen,notice
+        if value.startswith("cook-") and "name" in args:
+            return value,"请先用 world_now(full=true) 核对菜名，做饭只填选中的完整编号。"
         if not IDENTIFIER.fullmatch(value) and value not in turn.setdefault("missing_menu",set()):
             turn["missing_menu"].add(value)
             return value,"按动作名选择需要今轮的现场菜单。可以先看 world_now，或填已知的原生编号。"
@@ -389,7 +410,10 @@ def effective_arguments(event,tool,arguments,result):
     resolved=(getattr(result,"meta",None) or {}).get(CHOSEN)
     if (field and isinstance(resolved,list) and len(resolved)==2 and all(isinstance(s,str) for s in resolved)
             and arguments.get(field)==resolved[0]):
-        return {**arguments,field:resolved[1]}
+        arguments={**arguments,field:resolved[1]}
+    if (tool.name=="world_do" and str(arguments.get("id","")).startswith("cook-")
+            and "name" in arguments and not is_local(result)):
+        return {key:value for key,value in arguments.items() if key!="name"}
     return arguments
 
 
@@ -417,14 +441,21 @@ async def execute(plugin,event,turn,tool,context,/,**args):
             repeat_for=args.pop("repeat_for","")
             if not isinstance(repeat_for,str) or len(repeat_for)>120:
                 return local_note("再做一次的打算可以用一句简短的话说明。")
+            menu=current_menu(turn,now)
+            if isinstance(action,str) and action.startswith("cook-"):
+                args.pop("name",None)
+                if turn["auto"]:
+                    if not menu:
+                        return local_note("先用 world_now(full=true) 看当前菜谱和能吃的饭菜，再决定要不要开锅。")
+                    if note:=menu.cooking_stock_note(action,mem.view.running,now,new_batch=bool(repeat_for.strip())):
+                        return local_note(note)
             packed=isinstance(action,str) and action.startswith("take-")
-            native_menu=turn.get("menu")
-            if packed and native_menu and native_menu[0]==mem.revision and 0<=now-native_menu[1]<=90:
-                packed=not native_menu[2].explicit_nonfood(action)
+            if packed and menu:
+                packed=not menu.explicit_nonfood(action)
             if not packed:args.pop("order_quote",None)
             step=mem.recent_activity.finished(now)
             again=bool(step and action==step.action and turn["auto"] and
-                       (not mem.view.fresh(now) or mem.view.place==step.place))
+                       (not mem.view.fresh(now) or step.in_place(mem.view.place)))
             repeat=recent_activity.repeat_source(event,step) if again and repeat_for.strip() else ""
             if again and (not repeat or repeat in str(step.repeated).split()):
                 info=mem.recent_activity.summary(now)
@@ -581,7 +612,7 @@ def attach(plugin,event,req):
         props=tool.parameters.get("properties",{})
         field=FIELDS.get(tool.name)
         if field in props:
-            hint={"world_do":"可直接填本轮菜单上唯一的完整动作名或菜名。",
+            hint={"world_do":"可直接填本轮菜单上唯一的完整动作名或菜名。做饭用厨房列出的完整 cook- 编号；客厅只列灶台时先去厨房看菜谱。",
                   "world_go":"城里的地点也可填地图上唯一的全名；房间和场内分区按原名。",
                   "world_find":"地区也可填地图上的全名。"}[tool.name]
             props[field]["description"]=(props[field].get("description","")+" "+hint).strip()
@@ -591,7 +622,7 @@ def attach(plugin,event,req):
             props["invite"]["description"]="当面正式邀请对方现在结伴出行选 true；普通聊天或约将来见面选 false。在自己家中 true 表示留宿。以对方接受为准。"
         elif tool.name=="world_do" and "id" in props:
             props["reread"]={"type":"boolean","description":"已读完一本书，自己决定从头重读时选 true。"}
-            props["repeat_for"]={"type":"string","description":"同一情境下刚完成的动作，确实另有自己的新打算再做一次时简述缘由；普通轮询省略。"}
+            props["repeat_for"]={"type":"string","description":"刚做完又有新打算，或看到现成饭菜还决定另做一锅时，简述具体缘由。普通轮询省略。"}
             if not turn["auto"]:
                 props["order_quote"]={"type":"string","description":"仅打包：本人本条明确托你新买时摘录这句原话，count 是本次新买份数。询问、回顾和自己打算买时省略。"}
             if "count" in props:
@@ -613,7 +644,7 @@ def attach(plugin,event,req):
     recent=mem.recent_activity.step
     step=None
     if (recent and recent_activity.local_day(recent.finished or recent.start)==recent_activity.local_day(now)
-            and (not mem.view.fresh(now) or recent.place==mem.view.place)):
+            and (not mem.view.fresh(now) or recent.in_place(mem.view.place))):
         step=dict(action=recent.action,label=recent.label,start=recent.start,finished=recent.finished)
     event.set_extra("fishworld_local_step",step)
     if turn["auto"]:
@@ -627,10 +658,13 @@ def attach(plugin,event,req):
             packet["上一步已完成"]=finished
         if intention:packet["自己的下一步"]=intention
         if event.get_extra("fishworld_idle_turn"):packet["本轮"]="空闲"
-        menu=turn.get("menu")
-        if menu and menu[0]==mem.revision and menu[2].takeaways and mem.view.fresh(now):
+        menu=current_menu(turn,now)
+        if menu and menu.plates and mem.view.place.partition(" · ")[0]=="家":
+            meals=menu.ready_meals()
+            packet["现成可吃的饭菜"]=[menu.describe_plates(label,plates) for label,plates in list(meals.items())[:4]]
+        if menu and menu.takeaways and mem.view.fresh(now):
             prior=ledger_for(plugin).last_takeaway(plugin.context,event,now,place=mem.view.place)
-            if prior and prior["action"] in menu[2].takeaways:
+            if prior and prior["action"] in menu.takeaways:
                 packet["这家店最近打包"]={"时间":prior["when"],"菜":prior["meal"],"实付贝":prior["amount"]}
         done=ledger_for(plugin).wake_completions(plugin.context,event,time.time())
         if done:
@@ -639,7 +673,7 @@ def attach(plugin,event,req):
         if pending:
             packet["近期发出过邀请，同行以当前名单为准"]=pending
         if packet and event.get_extra("dafeiyu_provider_json_mode",False):
-            local_places=menu[2].local_places if menu and menu[0]==mem.revision else ()
+            local_places=menu.local_places if menu else ()
             turn_audit.prepare_choice(event,packet,mem.view.menu,local_places)
             add_packet(req,"WORLD_CONTINUITY",packet)
 

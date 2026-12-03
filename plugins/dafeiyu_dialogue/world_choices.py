@@ -12,6 +12,7 @@ from .current_activity import ENTRY
 MAP_URL = "https://api.yuyuworld.app/v1/public/map"
 IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
 MENU_HEADER = re.compile(r"[^（(：:【】#“”「」<>]{1,30}[（(][^\n]*[）)][:：]")
+PLATE = re.compile(r"· (.+?) (eat-dish-\d+(?:、eat-dish-\d+)*) —— (.+)")
 
 
 class PublicMap:
@@ -71,12 +72,14 @@ class PublicMap:
 
 
 class NativeMenu:
-    def __init__(self, text):
+    def __init__(self, text, *, full=False):
         self.names = defaultdict(dict)
         self.families = defaultdict(dict)
         self.local_places = set()
         self.takeaways = set()
         self.packed_names = {}
+        self.plates = defaultdict(dict)
+        self.food_checked = full
         section = prefix = ""
         for raw in text.splitlines():
             line = raw.strip()
@@ -89,6 +92,9 @@ class NativeMenu:
                     continue
                 if "world_go" in line and ("房间名" in line or "块" in line):
                     section = "rooms" if "房间名" in line and "world_do" in line else "local"
+                elif line.startswith("能吃的（world_do"):
+                    section = "food"
+                    self.food_checked = True
                 elif "world_do" in line:
                     family = re.search(r"world_do\s*填\s*([a-z][a-z0-9-]*-)\s*加", line)
                     if family:
@@ -103,7 +109,12 @@ class NativeMenu:
                 if section == "rooms":
                     for label,code in re.findall(r"(?:（|、)([^（），、：\s]+)\s+([a-z][a-z0-9-]*)(?=[）、])",line):
                         self.add(label,code,"")
-            elif section in ("actions","family") and (row := ENTRY.fullmatch(line)):
+            elif section == "food" and (plate := PLATE.fullmatch(line)):
+                label, ids, detail = plate.groups()
+                for code in ids.split("、"):
+                    self.plates[label][code] = detail
+                    self.add(label, code, "")
+            elif section in ("actions","family","food") and (row := ENTRY.fullmatch(line)):
                 label, code, _ = row.groups()
                 self.add(label, code, prefix)
                 if "能打包" in re.split(r"[，,；;]\s*",row[3] or ""):
@@ -124,13 +135,65 @@ class NativeMenu:
         return action not in self.takeaways and any(action in codes for codes in self.names.values())
 
     def add(self, label, code, prefix, reason=""):
-        if prefix and not code.startswith(prefix):
+        if code == "cook-" or prefix and (not code.startswith(prefix) or code == prefix):
             return  # Only use complete IDs explicitly displayed by the native tool.
         self.names[label][code] = reason
         if prefix:
             self.families[prefix][code] = (label, reason)
 
+    def cooking_choice(self, dish):
+        recipes = self.families.get("cook-", {})
+        matches = [(code, reason) for code, (label, reason) in recipes.items() if dish in (label, code)]
+        if len(matches) == 1:
+            code, reason = matches[0]
+            return (None, f"厨房菜单写着「{dish}」{reason}。") if reason else (code, "")
+        if recipes:
+            available = [f"{label} {code}" for code, (label, reason) in recipes.items() if not reason]
+            if available:
+                return None, "请从厨房菜单选一道，用完整编号做饭。现在能做：" + "、".join(available[:8])
+            return None, "厨房这页的菜都缺材料。可以看看现成的饭菜，或按缺的材料另作打算。"
+        if "厨房" in self.local_places:
+            return None, '这里显示的是灶台入口。想做饭可以先用 world_go(place="厨房")，到了用 world_now(full=true) 看菜名和完整编号。'
+        return None, "做饭要填厨房菜单上的完整编号。先用 world_now(full=true) 看当前房间和能做的菜。"
+
+    def carried_counts(self):
+        return {label: count for label, plates in self.plates.items()
+                if (count := sum("带在身上" in detail for detail in plates.values()))}
+
+    def ready_meals(self):
+        meals = defaultdict(dict)
+        for label, plates in self.plates.items():
+            meals[label.removesuffix("（好吃）")].update(plates)
+        return meals
+
+    @staticmethod
+    def describe_plates(label, plates):
+        groups = defaultdict(list)
+        for code, detail in plates.items():
+            condition = next((word for word in ("保温", "凉了", "带在身上") if word in detail), "")
+            groups[condition].append(code)
+        return label + " " + "、".join(f"{len(ids)} 盘{condition}（{ids[0]}）" for condition, ids in groups.items())
+
+    def cooking_stock_note(self, action, running, now, *, new_batch):
+        recipe = self.families.get("cook-", {}).get(action)
+        label = recipe[0] if recipe else ("白米饭" if action == "cook-white-rice" else "")
+        plates = self.ready_meals().get(label)
+        if plates and not new_batch:
+            return ("能吃的菜单上已有" + self.describe_plates(label, plates) +
+                    "。想用现成的就选菜单上那一盘；想热饭先看厨房有没有加热选项。确实另做一锅时用 repeat_for 写下缘由。")
+        task = "做" + label
+        if label and not new_batch and task in running and (running[task] is None or now < running[task]):
+            return f"锅里还在做{label}，可以等这锅做好。确实要另做一批时用 repeat_for 写下缘由。"
+        if action == "cook-white-rice" and not self.food_checked:
+            return "开新锅前先用 world_now(full=true) 看「能吃的」里还有几盘米饭。"
+        return ""
+
     def resolve(self, value, shown):
+        if value in ("cook-", "做饭"):
+            return self.cooking_choice(None)
+        recipe = self.families.get("cook-", {}).get(value)
+        if recipe and recipe[1]:
+            return value, f"本轮菜单写着「{recipe[0]} {value}」{recipe[1]}。"
         if any(value in codes for codes in self.names.values()):
             return value, ""  # A native ID always keeps its original meaning.
         matches = self.names.get(value, {})

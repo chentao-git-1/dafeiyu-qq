@@ -29,6 +29,12 @@ KITCHEN = ("做饭（world_do 填 cook- 加菜的 id，count 做几份）：\n"
            "会做、现在差东西的：白米饭 cook-white-rice（差大米）、炒土豆丝 cook-potato-shreds（差食用油）\n\n"
            "别的房间（world_do 填那里的事就自己走过去；只过去看看，world_go 填房间名）：\n"
            "· 收银台：窗户（擦窗户 wipe-windows）\n· 书房：书桌（看书 read）")
+LIVING_ROOM = ("别的房间（world_do 填那里的事就自己走过去；只过去看看，world_go 填房间名）：\n"
+               "· 厨房：灶台（倒杯热水喝 hot-water、做饭 cook-，会做 19 道，现在够做 7 道）\n"
+               "· 卫生间：洗手池（洗脸刷牙 wash-up）\n")
+PLATES = ("能吃的（world_do）：\n"
+          "· 白米饭 eat-dish-101、eat-dish-102 —— 自己做的，2 盘，一盘 15 分钟，凉了\n"
+          "· 白米饭（好吃） eat-dish-103 —— 自己做的，15 分钟，在电饭煲里保温（21:06 前）\n")
 
 
 class PublicSession:
@@ -127,6 +133,95 @@ class WorldChoices(IsolatedAsyncioTestCase):
         for _ in range(2):
             await self.call(e,q,"world_do",id="cook-offscreen")
         self.assertEqual([v for _,v in self.world.calls if v["id"]=="cook-offscreen"],[{"id":"cook-offscreen"}])
+
+    async def test_cooking_prefix_across_wakes_then_exact_recipe_from_kitchen(self):
+        args = {"id":"cook-", "name":"青椒炒肉", "count":2, "request_id":"lunch"}
+        for _ in range(2):
+            e,q = self.turn(body=self.snapshot(place="家 · 客厅",extra=LIVING_ROOM))
+            for data in (args, {"id":"cook-"}, {"id":"做饭"}):
+                note = await self.call(e,q,"world_do",**data)
+                self.assertTrue(actions.is_local(note))
+                self.assertIn('world_go(place="厨房")',note.content[0].text)
+        self.assertEqual(self.world.calls,[])
+        await self.call(e,q,"world_go",place="厨房")
+        self.assertTrue(actions.is_local(await self.call(e,q,"world_do",**args)))
+        recipes = KITCHEN.replace("新学的小菜 cook-special", "青椒炒肉 cook-seasonal-42")
+        e,q = self.turn(body=self.snapshot(place="家 · 厨房",extra=recipes))
+        tool = q.func_tool.get_tool("world_do")
+        for dish in (None, "青椒肉丝", "炒土豆丝"):
+            note = await self.call(e,q,"world_do",**{**args,"name":dish})
+            self.assertTrue(actions.is_local(note))
+            self.assertIn("差食用油" if dish=="炒土豆丝" else "cook-seasonal-42",note.content[0].text)
+        reply = await self.call(e,q,"world_do",**args)
+        sent = {"id":"cook-seasonal-42","count":2,"request_id":"lunch"}
+        self.assertFalse(actions.is_local(reply))
+        self.assertEqual(actions.effective_arguments(e,tool,args,reply),sent)
+        self.assertEqual(self.world.calls,[("world_go",{"place":"厨房"}),("world_do",sent)])
+        self.assertEqual(self.session.requests,[])
+
+    async def test_ambiguous_unavailable_and_unverified_recipes_never_start_a_dish(self):
+        extra = KITCHEN.replace("会做、", "· 新学的小菜 cook-special-2 —— 10 分钟\n会做、")
+        e,q = self.turn(body=self.snapshot(extra=extra))
+        for data in ({"id":"cook-","name":"新学的小菜"}, {"id":"cook-white-rice"},
+                     {"id":"cook-special","name":"不同的菜"}):
+            self.assertTrue(actions.is_local(await self.call(e,q,"world_do",**data)))
+        now = q.func_tool.get_tool("world_now")
+        actions.observe(self.plugin,e,now,result("[E_RATE] 稍后再试",True))
+        for _ in range(2):
+            note = await self.call(e,q,"world_do",id="cook-",name="新学的小菜")
+            self.assertTrue(actions.is_local(note))
+            self.assertIn("world_now",note.content[0].text)
+        self.assertEqual(self.world.calls,[])
+
+    async def test_existing_cold_and_warm_rice_is_offered_without_cooking_or_eating(self):
+        body = self.snapshot(place="家 · 客厅",extra=LIVING_ROOM+"\n"+PLATES)
+        e,q = self.turn(body=body)
+        self.assertIn("现成可吃的饭菜",q.system_prompt)
+        for _ in range(2):
+            note = await self.call(e,q,"world_do",id="cook-white-rice",count=2)
+            self.assertTrue(actions.is_local(note))
+            self.assertIn("2 盘凉了（eat-dish-101）",note.content[0].text)
+            self.assertIn("1 盘保温（eat-dish-103）",note.content[0].text)
+        self.assertEqual(self.world.calls,[])
+        await self.call(e,q,"world_do",id="eat-dish-103")
+        e,q = self.turn(body=body)
+        await self.call(e,q,"world_do",id="cook-white-rice",count=2,repeat_for="朋友晚上来，另煮两份")
+        e,q = self.turn("帮我另外煮一份",auto=False,body=body)
+        await self.call(e,q,"world_do",id="cook-white-rice",count=1)
+        self.assertEqual(self.world.calls,[
+            ("world_do",{"id":"eat-dish-103"}), ("world_do",{"id":"cook-white-rice","count":2}),
+            ("world_do",{"id":"cook-white-rice","count":1})])
+
+    async def test_sparse_or_stale_overview_requests_full_food_menu_before_rice(self):
+        body = self.snapshot(place="家 · 厨房",extra=LIVING_ROOM)
+        e,q = self.turn(body=body+"\n鱼友聊天：\n08:40 小鱼说：白米饭 eat-dish-999\n")
+        for _ in range(2):
+            note = await self.call(e,q,"world_do",id="cook-white-rice")
+            self.assertTrue(actions.is_local(note))
+            self.assertIn("full=true",note.content[0].text)
+        now = q.func_tool.get_tool("world_now")
+        actions.observe(self.plugin,e,now,result(body),{"full":True})
+        self.clock += 100
+        self.assertTrue(actions.is_local(await self.call(e,q,"world_do",id="cook-white-rice")))
+        self.assertEqual(self.world.calls,[])
+        actions.observe(self.plugin,e,now,result(self.snapshot(place="家 · 厨房")),{"full":True})
+        await self.call(e,q,"world_do",id="cook-white-rice",count=2)
+        self.assertEqual(self.world.calls,[("world_do",{"id":"cook-white-rice","count":2})])
+
+    async def test_pending_rice_allows_a_different_dish_while_waiting(self):
+        menu = KITCHEN.replace("会做、现在差东西的：白米饭 cook-white-rice（差大米）、",
+                               "· 白米饭 cook-white-rice —— 电饭煲一次 6 份\n会做、现在差东西的：")
+        body = self.snapshot(place="家 · 厨房",extra=menu)
+        body = body.replace("在这里能做", "同时：做白米饭（09:06 做好）\n在这里能做")
+        e,q = self.turn(body=body)
+        # A complete recipe on another appliance can run alongside the rice cooker.
+        now = q.func_tool.get_tool("world_now")
+        actions.observe(self.plugin,e,now,result(body),{"full":True})
+        note = await self.call(e,q,"world_do",id="cook-white-rice",count=2)
+        self.assertTrue(actions.is_local(note))
+        self.assertIn("锅里还在做白米饭",note.content[0].text)
+        await self.call(e,q,"world_do",id="新学的小菜")
+        self.assertEqual(self.world.calls,[("world_do",{"id":"cook-special"})])
 
     async def test_duplicate_names_stale_menus_and_offscreen_ids(self):
         extra="在这里能做（world_do）：\n· 试一试 option-a\n· 试一试 option-b\n· 等风 wind\n"
