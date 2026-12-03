@@ -85,6 +85,7 @@
 | friend_request 好友申请 | 唤醒 |
 | doorbell 门铃 | 唤醒 |
 | work 工作任务 | 唤醒 |
+| `board` 主人的五子棋邀请或轮次 | 绑定私聊开启自主心跳时默认跟进。下次收到通知就核对当前棋盘，听澜自行决定是否应邀和落子 |
 | note 留言 | 只发送普通 QQ 提醒 |
 | arrive 到达、done 完成 | 同时加入接收和唤醒类型后，每条完成通知各触发一轮自主活动。多条一起到达时依次处理 |
 | `cards`、`like`、`feed` | 可分别加入接收类型与唤醒类型 |
@@ -103,6 +104,7 @@
 | mode | agent | `agent` 自动互动，`notify` 仅 QQ 通知 |
 | interval_seconds | 30 | 后台查询通知的间隔，15–3600 秒 |
 | heartbeat_enabled | true | 已建立通知基准的绑定私聊在 `agent` 模式下启用五分钟心跳 |
+| board_wakes | true | 为绑定私聊的自主心跳自动订阅棋局通知。关闭后按配置的事件列表处理 |
 | wake_activity | 空 | 世界记录能确认刚睡醒时，可参考的首项安排 |
 | activity_interval_seconds | 0 | 五分钟心跳关闭或不适用时的自主活动间隔，300–86400 秒。0 沿用安排或闲时唤醒策略 |
 | event_kinds | 六类社交与工作事件 | 见上表 |

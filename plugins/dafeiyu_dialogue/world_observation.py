@@ -9,9 +9,19 @@ WORLD_TIME = re.compile(r"(\d{2}-\d{2})\s+\S+\s+(\d{2}:\d{2})")
 TRANSFER = re.compile(r"^\d{2}:\d{2}\s+(?:买了|购入|卖了|收到物品|获得|拿到|捡到|获赠|赠送|领取)")
 CURRENT_DETAIL = re.compile(r"(?:穿|戴)(?:着|的|了|的是)?(?:什么|啥|哪件|哪套|哪一|哪条)|"
                             r"(?:自行车|单车|车子).{0,5}(?:在哪|停哪|停在什么地方)")
+BODY_QUESTION = re.compile(
+    r"(?:^|你|听澜|大肥鱼)[，, ]*(?:现在|这会儿|今天|还|觉得|感觉|肚子)*"
+    r"(?:(?P<feeling>[饿累困冷热])不(?P=feeling)|[饿累困冷热](?:了)?[吗么嘛]|是不是(?:有点|很)?[饿累困冷热]|"
+    r"身体(?:怎么样|怎样|咋样|还?好[吗么]|舒服吗)|体感(?:如何|怎么样)|精力(?:如何|怎么样)|"
+    r"有没有(?:哪里)?不舒服|(?:生病|不舒服|淋湿)(?:了)?吗)")
 VISIT_QUERY = re.compile(r"[?？]|什么|啥|怎么|怎样|多少|哪|谁|几次|有没|了吗|了没|是吗|真的|说清楚|记错")
 DAY_QUERY = re.compile(r"(?:今天|今早|刚才|刚刚|上午|下午|中午).{0,12}(?:买|做|去)|"
                        r"(?:买|做|去)(?:了|过|的)?(?:什么|啥|哪)")
+
+
+def asks_body_status(text):
+    return (isinstance(text, str) and not any(word in text for word in ("昨天", "那天", "上次", "之前", "明天", "要是", "如果"))
+            and bool(BODY_QUESTION.search(text)))
 
 
 def asks_current_detail(text):

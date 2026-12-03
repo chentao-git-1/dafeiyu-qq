@@ -12,7 +12,7 @@ from typing import Any
 
 KINDS = {
     "talk", "message", "note", "friend_request", "doorbell", "work",
-    "arrive", "done", "cards", "like", "feed",
+    "arrive", "done", "cards", "board", "like", "feed",
 }
 DEFAULT_EVENTS = ["talk", "message", "note", "friend_request", "doorbell", "work"]
 DEFAULT_WAKE = ["talk", "message", "friend_request", "doorbell", "work"]
@@ -343,7 +343,10 @@ def heartbeat_prompt(now: datetime, tasks: str, wake_activity: str = "") -> str:
         "鱼友的邀约可以推掉，你有更想去的地方也可以自己开口约。已经约好又改了主意，记得跟正在等你的鱼说一声。"
         "碰见以前聊过的鱼，按鱼友编号认人。想接上次的话又记不清时，可以用 world_history 核对原话。"
         "谁先提议、对方有没有答应、后来有没有改约，都按实际往来记。\n"
-        "接下来按你原有的性格、记忆、心情和身体状况选择。饿了可以找吃的，缺钱可以找工作，"
+        "翻翻这次 world_now 里自己的「身体」。有点累还能聊，真困了可以推掉邀约去歇着；"
+        "饿了挑眼下能吃的，吃撑了就缓缓。体感冷热、衣服湿了或身体不舒服时，看看能否换衣、避雨或休息。"
+        "按世界写的感受和当下能做的事拿主意；气温、菜单、别人的话都不能替你断定身体怎样。"
+        "已经在吃饭或休息就让它继续，变化影响眼下的打算时再提一句。缺钱可以找工作，"
         "想找人玩可以去见朋友，累了或困了可以回家睡觉。你也可以留在原地歇一会儿。"
         "想给眼下这件事留多久，由你拿主意。在最终 JSON 的 heartbeat.reconsider_after_minutes 写分钟数"
         "（1 到 1440 的整数，写 0 表示下次观察时再想）。安静看书、想独处一会儿，都可以留时间。"
@@ -388,6 +391,9 @@ def wake_prompt(rows: list[dict], *, idle: bool = False, test: bool = False,
         purpose += f"本轮查看于北京时间 {datetime.fromtimestamp(now, BEIJING):%Y-%m-%d %H:%M}。"
     if rows:
         instruction += "通知里的相对日期按发言或事件发生时理解。只有观测时间时，发生日期仍待核实。"
+        if not test and any(row["item"]["kind"] == "board" for row in rows):
+            instruction += ("主人那边有棋局动静。按本轮棋盘核对邀约、执子和轮次，可以答应也可以推掉；"
+                            "轮到自己就看清双方棋子，自己用 world_do 走一步。轮到主人就等他下，棋步以回执为准。")
     data = []
     remaining = 24000 - 2  # enclosing JSON array
     for row in rows:

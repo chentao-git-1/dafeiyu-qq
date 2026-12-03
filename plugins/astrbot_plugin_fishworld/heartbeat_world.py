@@ -11,12 +11,41 @@ from astrbot.core.agent.run_context import ContextWrapper
 from .core import BEIJING
 
 CLOCK = re.compile(r"(\d{2}-\d{2})\s+\S+\s+((?:[01]\d|2[0-3]):[0-5]\d)")
-SLEEP = re.compile(r"(?:正在)?(?:上床睡觉|睡觉|睡眠|补觉|午睡|小睡)(?:中)?")
+SLEEP = re.compile(r"(?:正在)?(?:上床睡觉|睡觉|睡眠|补觉|午睡|小睡|打个?盹)(?:中)?")
 MESSAGE = re.compile(r"[^#\s（）]{1,20}#\d{1,12}（(?:消息|当面|留言)[，,]\s*"
                      r"(?:今天|昨天|前天|(?:\d{4}-)?\d\d-\d\d)\s+\d\d:\d\d(?:[，,]\s*[^（）]{1,60})?）[：:]")
 MENU = re.compile(r"^[^>·（：\n]{1,50}（world_(?:do|go|update|find)\b[^）\n]*）[：:]$")
 EXCERPT_NOTICE = "〔本轮 world_now 节选，未列出的菜单与消息仍可按需查看。〕"
 EXCERPT_LIMIT = 3800
+COMFORTABLE = {"没感到饿", "不饿", "饱了", "有点饱", "精神不错", "精力充沛", "体感正合适"}
+TEMPERATURE = re.compile(r"体感(有点|很)?([冷热])")
+
+
+def body_needs(result):
+    """Return reported discomforts, or None if the fish's own body wasn't observed."""
+    for line in overview_text(result).splitlines()[1:32]:
+        if not line or line.endswith(("：", ":")) or line.startswith(("> ", "· ")):
+            break
+        if line.startswith("身体：") and 3 < len(line) <= 240:
+            parts = [re.sub(r"（(?:外面|屋里|室内|室外)[^（）]*[°℃]C?）", "", p).strip()
+                     for p in line[3:].split("·")]
+            return sorted({p for p in parts if p and p not in COMFORTABLE})
+    return None
+
+
+def body_needs_attention(previous, current):
+    def levels(parts):
+        result = {}
+        for part in parts:
+            key, level = part, 1
+            if match := TEMPERATURE.fullmatch(part):
+                key = match[2]
+                level = {"有点": 1, None: 2, "很": 3}[match[1]]
+            result[key] = max(level, result.get(key, 0))
+        return result
+
+    before = levels(previous)
+    return any(level > before.get(key, 0) for key, level in levels(current).items())
 
 
 def overview_text(result):
@@ -70,7 +99,7 @@ def bounded_overview(result):
         else:
             current = None
     # Give each menu and the inbox a chance even when another section has dozens of entries.
-    columns = [("", unread_rows(result)), *menus, ("", details)]
+    columns = [("", details), ("", unread_rows(result)), *menus]
     selected = [[] for _ in columns]
     for entries in zip_longest(*(values for _, values in columns)):
         for index, entry in enumerate(entries):
@@ -146,7 +175,7 @@ def overview_minute(raw, local):
     return None
 
 
-async def read_overview(plugin, binding):
+async def read_overview(plugin, binding, *, full=False):
     """Return one freshly dated MCP result, with the same binding before and after I/O."""
     key = _binding_key(plugin, binding)
     if not key:
@@ -155,7 +184,8 @@ async def read_overview(plugin, binding):
         tool = plugin.context.get_llm_tool_manager().get_func("world_now")
         if not isinstance(tool, MCPTool) or tool.mcp_server_name != "fish-world" or not tool.active:
             return None
-        result = await asyncio.wait_for(tool.call(ContextWrapper(context=None, tool_call_timeout=5)), 5)
+        arguments = {"full": True} if full else {}
+        result = await asyncio.wait_for(tool.call(ContextWrapper(context=None, tool_call_timeout=5), **arguments), 5)
     except Exception as exc:
         logger.warning("[鱼世界] 心跳读取 world_now 失败（%s）", type(exc).__name__)
         return None

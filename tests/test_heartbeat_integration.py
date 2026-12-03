@@ -20,10 +20,10 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import Aioc
 from astrbot.core.provider.entities import LLMResponse, ProviderRequest
 from mcp.types import CallToolResult, TextContent, Tool
 
-from astrbot_plugin_fishworld import heartbeat_world
+from astrbot_plugin_fishworld import board, heartbeat_world
 from astrbot_plugin_fishworld.core import BEIJING, StateStore
 from astrbot_plugin_fishworld.heartbeat_notes import HeartbeatNotes
-from astrbot_plugin_fishworld.main import FishWorldPlugin
+from astrbot_plugin_fishworld.main import FishWorldPlugin, settings
 from dafeiyu.dialogue.generation import empty_learning
 from dafeiyu.dialogue.growth import GrowthStore
 from dafeiyu_dialogue import self_mood as dialogue_mood
@@ -104,6 +104,9 @@ class HeartbeatIntegration(unittest.IsolatedAsyncioTestCase):
         clock = self.enterContext(patch.object(heartbeat_world, "datetime", wraps=datetime))
         clock.now.side_effect = lambda tz: datetime.fromtimestamp(self.now, tz)
         self.activity = "看书"
+        self.body = ""
+        self.board_signal = ""
+        self.board_detail = ""
         self.speech = ""
         self.calls = []
         self.action_client = SimpleNamespace(call_tool_with_reconnect=AsyncMock())
@@ -148,6 +151,12 @@ class HeartbeatIntegration(unittest.IsolatedAsyncioTestCase):
         self.calls.append((tool_name, arguments))
         clock = datetime.fromtimestamp(self.now, BEIJING).strftime("%m-%d 周一 %H:%M")
         text = f"{clock} · 晴\n你在：家\n在做：{self.activity}"
+        if self.body:
+            text += "\n身体：" + self.body
+        if self.board_signal:
+            text += "\n" + self.board_signal
+        if self.board_detail:
+            text += "\n\n" + self.board_detail
         if self.speech:
             text += "\n\n" + self.speech
             self.speech = ""  # The native world may mark a message seen on read.
@@ -166,6 +175,7 @@ class HeartbeatIntegration(unittest.IsolatedAsyncioTestCase):
         replies = [r async for r in self.plugin.command(event, "绑定")]
         self.assertEqual(len(replies), 1)
         self.assertEqual(self.plugin.store.data["binding"]["umo"], event.unified_msg_origin)
+        return event
 
     def notes(self):
         state = self.plugin.store.data
@@ -202,6 +212,192 @@ class HeartbeatIntegration(unittest.IsolatedAsyncioTestCase):
         final = LLMResponse(role="assistant", completion_text=generated.reply)
         await self.plugin.on_response(event, final)
         await self.plugin.heartbeat_finished(event, None, final)
+
+    def set_position(self, black, white):
+        self.board_signal = "五子棋轮到你落子（12:10 前）"
+        self.board_detail = f"和主人下五子棋（你执黑，主人执白）\n黑（你）：{black}\n白（主人）：{white}"
+
+    async def board_notify(self, text):
+        self.now += 30
+        self.feed.items = [{"kind": "board", "text": text, "t": int(self.now * 1000)}]
+        await self.plugin.check()
+
+    async def test_private_board_subscription_with_preexisting_config_and_opt_out(self):
+        await self.bind()
+        binding = self.plugin.store.data["binding"]
+        self.assertEqual(self.plugin._settings()["wake_kinds"], {"message", "board"})
+        for override, target in (({"board_wakes": False}, binding), ({"mode": "notify"}, binding),
+                                 ({"heartbeat_enabled": False}, binding), ({}, dict(binding, group_id="33")), ({}, None)):
+            cfg = settings(dict(self.config, **override), target)
+            self.assertEqual((cfg["event_kinds"], cfg["wake_kinds"]), ({"message"}, {"message"}))
+
+    async def test_board_notifications_use_current_position_once_across_restart(self):
+        await self.bind()
+        await self.plugin.check()
+        initial, = self.events
+        await self.start_request(initial)
+        await self.finish(initial, {"reconsider_after_minutes": 30})
+        self.config["max_idle_wakes_per_day"] = 1
+        self.board_signal = "主人约你下五子棋（12:08 前答复：gomoku-yes 下、gomoku-no 不下）"
+        await self.board_notify("主人发来棋局邀请")
+        invitation = self.events[-1]
+        self.assertIsNot(invitation, initial)
+        self.assertEqual(self.calls[-1], ("world_now", {"full": True}))
+        await self.start_request(invitation)
+        # A native read alone doesn't acknowledge the board event if the model then fails.
+        await self.plugin.heartbeat_receipt(invitation, self.overview, {}, await self.read_world("world_now", {}))
+        self.assertEqual(len(self.plugin.store.data["pending"]), 1)
+        await self.action(invitation, "world_do", {"id": "gomoku-yes"}, "开始和主人下五子棋。")
+        self.assertFalse(self.plugin.store.data["pending"])
+        await self.finish(invitation, {})
+        self.plugin = self.load()
+        await self.board_notify("同一份迟到的邀请")
+        self.assertEqual(self.events, [initial, invitation])
+        self.assertFalse(self.plugin.store.data["pending"])
+        self.set_position("h8", "i8")
+        await self.board_notify("轮到你走")
+        first = self.events[-1]
+        await self.start_request(first)
+        self.assertIn("白（主人）：i8", self.request.system_prompt)
+        await self.action(first, "world_do", {"id": "gomoku-h9"}, "黑落在 h9。")
+        await self.finish(first, {})
+        self.set_position("h8、h9", "i8、i9")  # Same displayed deadline, different board.
+        await self.board_notify("轮到你走")
+        second = self.events[-1]
+        self.assertIsNot(second, first)
+        await self.start_request(second)
+        await self.finish(second, {})
+        self.board_signal = ""
+        await self.board_notify("过期的轮次")
+        self.assertEqual(self.events, [initial, invitation, first, second])
+        self.assertEqual(self.plugin.store.data["idle_count"], 1)
+        self.qq_send.assert_not_awaited()
+
+    async def test_concurrent_qq_and_heartbeat_only_submit_one_move_and_keep_new_speech(self):
+        direct = await self.bind()
+        self.set_position("h8", "i8")
+        await self.plugin.check()
+        wake, = self.events
+        req = await self.start_request(wake)
+        prompt = ProviderRequest(prompt="该你了", func_tool=self.tools, system_prompt="")
+        await self.plugin.heartbeat_admit(direct, prompt)
+        await self.plugin.heartbeat_receipt(direct, self.overview, {}, await self.read_world("world_now", {}))
+        receipt = CallToolResult(content=[TextContent(type="text", text="黑落在 h9。")])
+        self.action_client.call_tool_with_reconnect.return_value = receipt
+        self.speech = "小满#123（消息，今天 12:00）：\n> 晚点见。"
+
+        async def move(event, request):
+            context = ContextWrapper(context=SimpleNamespace(event=event), tool_call_timeout=5)
+            return await request.func_tool.get_tool("world_do").call(context, id="gomoku-h9")
+
+        results = await asyncio.gather(move(direct, prompt), move(wake, req))
+        self.assertEqual(sum(result is receipt for result in results), 1)
+        self.action_client.call_tool_with_reconnect.assert_awaited_once()
+        notices = [r for r in results if r is not receipt]
+        self.assertTrue(notices[0].meta["dafeiyu_local_action_notice"])
+        inbox = self.plugin.store.data["heartbeat"]["inbox"]
+        self.assertEqual(len(inbox), 1)
+        self.assertIn("晚点见", inbox[0]["text"])
+        await self.finish(wake, {})
+        self.assertEqual(self.plugin.store.data["heartbeat"]["inbox"], inbox)
+        self.set_position("h8、h9", "i8、i9")
+        replacement = await move(direct, prompt)
+        self.assertIn("重新决定", replacement.content[0].text)
+        self.assertIn("i8、i9", replacement.content[0].text)
+        self.action_client.call_tool_with_reconnect.assert_awaited_once()
+
+    async def test_body_change_interrupts_reading_once_and_lets_a_nap_finish(self):
+        await self.bind()
+        self.body = "没感到饿 · 精神不错 · 体感正合适（屋里 22°C）"
+        await self.plugin.check()
+        initial, = self.events
+        await self.start_request(initial)
+        await self.finish(initial, {"reconsider_after_minutes": 45})
+        self.body = self.body.replace("22°C", "21°C")
+        self.now += 300
+        await self.plugin.check()
+        self.assertEqual(self.events, [initial])
+        self.body = "没感到饿 · 有点累 · 体感很热（屋里 22°C）"
+        self.now += 300
+        await self.plugin.check()
+        self.assertEqual(len(self.events), 2)
+        event = self.events[-1]
+        await self.start_request(event)
+        self.assertIn(self.body, self.request.system_prompt)
+        await self.finish(event, {"reconsider_after_minutes": 30})
+        self.plugin = self.load()
+        for temperature in ("很热", "有点热"):
+            self.body = f"没感到饿 · 有点累 · 体感{temperature}（屋里 22°C）"
+            self.now += 300
+            await self.plugin.check()
+            self.assertEqual(len(self.events), 2)
+        self.activity = "打个盹（12:40 结束）"
+        self.body = "肚子饿了 · 很累 · 体感很热（屋里 22°C）"
+        self.now += 300
+        self.set_position("还没有", "还没有")
+        await self.board_notify("轮到你走")
+        self.assertEqual(len(self.events), 2)
+        self.assertEqual(self.plugin.store.data["heartbeat"]["status"], "sleeping")
+        self.assertEqual(len(self.plugin.store.data["pending"]), 1)
+        self.qq_send.assert_not_awaited()
+
+    async def test_verified_invite_receipt_allows_an_opening_move_and_handles_a_lost_reply(self):
+        event = await self.bind()
+        await self.plugin.check()
+        request = ProviderRequest(prompt="一起来下棋吧", func_tool=self.tools, system_prompt="")
+        await self.plugin.heartbeat_admit(event, request)
+        context = ContextWrapper(context=SimpleNamespace(event=event), tool_call_timeout=5)
+        play = request.func_tool.get_tool("world_do").call
+        self.board_signal = "主人约你下五子棋（12:08 前答复：gomoku-yes 下、gomoku-no 不下）"
+        acceptance = ("开始和主人下五子棋。\n和主人下五子棋（你执黑，主人执白）\n黑（你）：还没有\n白（主人）：还没有\n"
+                      "轮到你落子（12:10 前），world_do 填 gomoku- 加坐标")
+        native = self.action_client.call_tool_with_reconnect
+        native.return_value = CallToolResult(content=[TextContent(type="text", text=acceptance)])
+        self.assertIs(await play(context, id="gomoku-yes"), native.return_value)
+        self.set_position("还没有", "还没有")
+        native.return_value = CallToolResult(isError=True, content=[TextContent(type="text", text="[E_ACTION] 该手无效")])
+        self.assertIs(await play(context, id="gomoku-g8"), native.return_value)
+        self.assertIsNone(self.plugin.store.data.get("board_submission"))
+        native.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            await play(context, id="gomoku-h8")
+        self.assertEqual(native.await_count, 3)
+        self.plugin = self.load()
+        request = ProviderRequest(prompt="刚才下了吗", func_tool=self.tools, system_prompt="")
+        await self.plugin.heartbeat_admit(event, request)
+        repeat = await request.func_tool.get_tool("world_do").call(context, id="gomoku-i8")
+        self.assertTrue(repeat.meta["dafeiyu_local_action_notice"])
+        self.assertEqual(native.await_count, 3)
+        self.qq_send.assert_not_awaited()
+
+    async def test_board_recheck_blocks_partial_old_other_players_and_revoked_views(self):
+        event = await self.bind()
+        await self.plugin.check()
+        self.set_position("h8", "i8")
+        request = ProviderRequest(prompt="该你啦", func_tool=self.tools, system_prompt="")
+        await self.plugin.heartbeat_admit(event, request)
+        context = ContextWrapper(context=SimpleNamespace(event=event), tool_call_timeout=5)
+        play = request.func_tool.get_tool("world_do").call
+        await self.plugin.heartbeat_receipt(event, self.overview, {}, await self.read_world("world_now", {}))
+        full = await self.read_world("world_now", {})
+        self.assertIn("已有棋子", (await play(context, id="gomoku-h8")).content[0].text)
+        self.board_detail = ""
+        self.assertTrue((await play(context, id="gomoku-h9")).meta["dafeiyu_local_action_notice"])
+        self.board_signal = ""
+        self.assertIn("没有待你", (await play(context, id="gomoku-h9")).content[0].text)
+        self.now += 600
+        reader = self.overview.mcp_client
+        reader.call_tool_with_reconnect = AsyncMock(return_value=full)
+        self.assertIn("当前棋盘", (await play(context, id="gomoku-h9")).content[0].text)
+        self.now -= 600
+
+        async def revoke(**kwargs):
+            self.plugin.store.data["key_hash"] = "new-owner"
+            return full
+
+        reader.call_tool_with_reconnect = revoke
+        self.assertIn("绑定", (await play(context, id="gomoku-h9")).content[0].text)
+        self.action_client.call_tool_with_reconnect.assert_not_awaited()
 
     async def test_bound_sleeping_fish_observes_and_next_slot_merges_one_notification(self):
         await self.plugin.check()

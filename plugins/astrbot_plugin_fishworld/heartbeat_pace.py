@@ -4,7 +4,7 @@ import hashlib
 import re
 
 from .core import BEIJING
-from .heartbeat_world import overview_minute, overview_text
+from .heartbeat_world import body_needs, body_needs_attention, overview_minute, overview_text
 
 
 CLOCK = r"(?:[01]\d|2[0-3]):[0-5]\d"
@@ -67,6 +67,12 @@ def observe(record, result, at):
     if scene is None or pace.get("scene") not in (None, scene):
         record.pop("pace")
         return
+    needs = body_needs(result)
+    if needs is not None:
+        if body_needs_attention(pace.get("body", ()), needs):
+            record.pop("pace")
+            return
+        pace["body"] = needs
     pace["scene"] = scene
     if pace.pop("await_activity", False):
         if not end or not at < end <= at + MAX_MINUTES * 60:
@@ -100,6 +106,8 @@ def choose(record, choice, result, at, last_action=""):
             record["pace"] = {"until": (int(at // INTERVAL) + 2) * INTERVAL, "await_activity": True}
     elif not waiting(record.get("pace"), at) and end and at < end <= at + MAX_MINUTES * 60:
         record["pace"] = {"until": end, "scene": scene}
+    if "pace" in record and (needs := body_needs(result)) is not None:
+        record["pace"]["body"] = needs
 
 
 def appointment(task, seen, at):

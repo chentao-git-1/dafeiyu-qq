@@ -42,7 +42,7 @@ from .evidence_context import EvidenceContext
 from .generation_workflow import GenerationWorkflow
 from .public_sharing import PublicSharing
 from .relationship_memory import RelationshipContext
-from .world_observation import DAY_QUERY, WorldObservation, asks_current_detail, binding_scope
+from .world_observation import DAY_QUERY, WorldObservation, asks_body_status, asks_current_detail, binding_scope
 from .world_receipts import ledger_for
 from .route_receipts import ROUTE, note_route, prepare_route, set_request_id
 from . import action_continuity, owner_orders, fact_check, handovers, photo_reply, private_diary, world_prefetch
@@ -459,7 +459,8 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                                 (not route_turn and not fact_check.private_inspection(event) and not (event.get_extra(FLOW) or {}).get('intent'))):
                             await self.prefetch_place_history(event, req, source['text'])
                 if not event.get_extra('dafeiyu_provider_json_mode', False):
-                    if event.get_extra(world_prefetch.HEARTBEAT) is not None:
+                    direct_body = not turn.is_group and not event.get_extra('fishworld_wake_id') and asks_body_status(source['text'])
+                    if event.get_extra(world_prefetch.HEARTBEAT) is not None or direct_body:
                         await self.prefetch_world_now(event, req)
                     elif event.get_extra('fishworld_prefetch_world_now') and event.get_extra('dafeiyu_generation_contract'):
                         world_prefetch.report(self,event,'failed','provider_mode_unavailable')

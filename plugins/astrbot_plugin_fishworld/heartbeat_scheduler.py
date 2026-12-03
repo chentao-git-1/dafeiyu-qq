@@ -9,7 +9,7 @@ import time
 
 from astrbot.core.agent.mcp_client import MCPTool
 
-from . import heartbeat_pace
+from . import board, heartbeat_pace
 from .core import BEIJING, COMPLETION_KINDS, MAX_SEEN, day_at, has_wake_quota, in_quiet_hours
 from .heartbeat_pace import INTERVAL
 from .heartbeat_world import EXCERPT_LIMIT, overview_minute, overview_text, read_overview, sleeping, unread, unread_rows
@@ -59,6 +59,26 @@ def speech_key(speech, observed):
 def mark_delivered(record, received):
     keys = [speech_key(item["text"], item["at"]) for item in received]
     record["seen"] = list(dict.fromkeys([*record.get("seen", []), *keys]))[-MAX_SEEN:]
+
+
+def collect_unread(record, result, observed):
+    """A native overview can mark messages seen, including a read made to validate a move."""
+    inbox = list(record["inbox"])
+    known = set(record.get("seen", ()))
+    known.update(speech_key(item["text"], item["at"]) for item in inbox)
+    rows = unread_rows(result)
+    if rows:
+        local = datetime.fromtimestamp(observed, BEIJING)
+        clock = overview_minute(overview_text(result), local) or local
+        for row in rows:
+            speech = dated_speech(row, clock.timestamp())
+            key = speech_key(speech, observed)
+            if key not in known:
+                inbox.append({"at": observed, "text": speech})
+                known.add(key)
+    count_only = not rows and unread(result)
+    pending = record.get("pending_count", False) or count_only and not record.get("count_seen", False)
+    return inbox, count_only, pending
 
 
 def pending_prompt(inbox, result, now):
@@ -191,7 +211,8 @@ async def tick(plugin, cfg, now):
     if not new_slot and not any(row["id"] not in offered for row in (*agent, *due)):
         return
 
-    result = await read_overview(plugin, binding)
+    board_rows = [row for row in agent if row["item"]["kind"] == "board"]
+    result = await read_overview(plugin, binding, full=True) if board_rows else await read_overview(plugin, binding)
     observed = time.time()
     if (state is not store.data or state["binding"] is not binding or state["key_hash"] != scope[1]
             or not active(cfg, state)):
@@ -202,24 +223,19 @@ async def tick(plugin, cfg, now):
     store.roll_day(observed)
     if result is not None:
         count_event(record, observed, "observations")
+        if board_rows:
+            position = board.current_turn(overview_text(result))
+            if position is None or record.get("board_handled") == position.key or board.submitted(state, scope, position):
+                # The owner may already have played this turn from QQ, or withdrawn the invitation.
+                store.consume(board_rows)
+                agent = [row for row in agent if row["item"]["kind"] != "board"]
+            elif not position.invitation and not position.stones:
+                # A partial page establishes whose turn it is, but can't justify a move.
+                offered = list(dict.fromkeys([*offered, *(row["id"] for row in board_rows)]))
+                agent = [row for row in agent if row["item"]["kind"] != "board"]
     # An overview can mark native speech as seen. Save the first read, even when
     # sleep, quiet hours or the budget postpones the turn that can receive it.
-    inbox = list(record["inbox"])
-    known = set(record.get("seen", ()))
-    known.update(speech_key(item["text"], item["at"]) for item in inbox)
-    native_rows = unread_rows(result)
-    if native_rows:
-        local = datetime.fromtimestamp(observed, BEIJING)
-        clock = overview_minute(overview_text(result), local) or local
-        native_rows = [dated_speech(row, clock.timestamp()) for row in native_rows]
-    for row in native_rows:
-        key = speech_key(row, observed)
-        if key not in known:
-            inbox.append({"at": observed, "text": row})
-            known.add(key)
-    has_count_only = not native_rows and unread(result)
-    live_message = (record.get("pending_count", False)
-                    or has_count_only and not record.get("count_seen", False))
+    inbox, has_count_only, live_message = collect_unread(record, result, observed)
     missed = missed_plans(state["world_plans"], now) if plugin._uses_plans(cfg) else []
     signals.extend(row for row in state["pending"] if row["item"]["kind"] in COMPLETION_KINDS
                    and row["item"]["kind"] not in cfg["event_kinds"])
@@ -255,7 +271,9 @@ async def tick(plugin, cfg, now):
         urgent = bool(p0.keys() - presented) or any(
             due_at is not None and last_seen < due_at <= observed for due_at in p0.values())
         idle = idle and not urgent
-        if idle and record.get("pace") and not record.get("unconfirmed_wake"):
+        stale_board_only = board_rows and not new_slot
+        continuing = record.get("pace") and not record.get("unconfirmed_wake")
+        if idle and (stale_board_only or continuing):
             reason = "continuing"
         elif idle and not has_wake_quota(state["idle_count"], cfg["max_idle_wakes_per_day"]):
             reason = "quota"
