@@ -48,3 +48,11 @@ python scripts/install_plugins.py --target /path/to/AstrBot/data/plugins --ident
 - 自动空间动态改为北京时间 21:30–22:30 的每日一篇晚间日记。
 - 余额低于 1.00 元提醒主人，低于 0.70 元进入两位合规好友求助阶段，不再等待六小时。
 - 开发代码包含确认送达统计、独立公开摘要拒绝和旧状态迁移。部署前按 `MIGRATION.md` 备份并核对实际加载版本，不能仅凭文档认定生产已升级。
+
+### 导出诊断日志
+
+采集器写完 ZIP 后，在交付前运行以下命令，分享生成的第二个文件。脚本会遮盖 NapCat WebUI 令牌和面板链接中的同一凭据，保留图片原始字节，并更新包内清单的日志摘要与遮盖计数。
+
+```bash
+python3 scripts/redact_log_bundle.py "听澜-诊断.zip" "听澜-诊断-已遮盖.zip"
+```

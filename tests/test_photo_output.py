@@ -1,6 +1,7 @@
 """Exercise native drawing requests and upload bytes with a synthetic image provider."""
 import base64
 import io
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -93,6 +94,26 @@ class ProfileTransport(IsolatedAsyncioTestCase):
             with self.assertRaises(drawing.DrawingError):
                 await drawing.generate("fixture", "test", size="auto")
             self.assertEqual(http.post.call_count, 2)
+
+    async def test_reference_fingerprint_and_multipart_type_follow_uploaded_bytes(self):
+        with TemporaryDirectory() as folder:
+            ref = Path(folder) / "tinglan-face.jpg"
+            for fmt, mime, suffix in (("PNG","image/png",".png"),("JPEG","image/jpeg",".jpg"),("WEBP","image/webp",".webp")):
+                payload = picture(fmt=fmt)
+                ref.write_bytes(payload)
+                # Stop after request construction. No network request or generated picture is needed.
+                with patch.object(drawing.aiohttp, "FormData", wraps=drawing.aiohttp.FormData) as form, \
+                        patch.object(drawing.aiohttp, "ClientSession", side_effect=RuntimeError("offline")), \
+                        patch.object(drawing.aiohttp, "TCPConnector"), patch.object(drawing, "PublicResolver"), \
+                        self.assertLogs(drawing.LOG,"INFO") as logged:
+                    data=drawing.aiohttp.formdata.FormData()
+                    form.return_value=data
+                    with self.assertRaises((RuntimeError,drawing.DrawingError)):
+                        await drawing.generate("fixture","测试",reference=ref)
+                options,headers,uploaded=next(f for f in data._fields if f[0]["name"]=="image")
+                self.assertEqual((uploaded,options["filename"],headers["Content-Type"]),
+                                 (payload,"tinglan-face"+suffix,mime))
+                self.assertIn(hashlib.sha256(uploaded).hexdigest(),logged.output[-1])
 
     async def test_native_send_and_qzone_preserve_large_image(self):
         raw = picture((1536, 1024))

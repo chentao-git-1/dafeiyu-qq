@@ -317,7 +317,8 @@ async def past_ride(plugin, event, check, text):
 async def wording(plugin, event, text):
     checked = await _verified_wording(plugin, event, text)
     checked = action_continuity.companion_wording(plugin, event, checked)
-    return action_continuity.speech_wording(plugin, event, checked)
+    checked = action_continuity.speech_wording(plugin, event, checked)
+    return await action_continuity.order_wording(plugin,event,checked)
 
 
 async def _verified_wording(plugin, event, text):

@@ -11,7 +11,7 @@ FACE_SHEET = "tinglan-face.jpg"
 CHARACTER = ("陈听澜是蓝紫色长发的女孩，微卷发丝细而有层次，轻薄的碎刘海，浅灰蓝偏紫的眼睛，"
              "柔和的脸颊和小巧的下颌。合影中这些特征只属于听澜。")
 BODY_POSE = ("先按人物正在做的事安排身体的重心和支点，再画衣服。肩到肘、肘到腕的走向连贯，"
-             "袖口跟着前臂，手腕和手掌自然衔接。")
+             "袖口跟着前臂，手腕和手掌自然衔接。两侧肩膀各接一条手臂，按照动作安排每只手的去向；被餐具或车把挡住的手按实际遮挡。")
 PASSENGER_SEAT = ("普通椅面托住髋和大腿，静坐时小腿从座椅前沿自然垂下、脚底着地；"
                   "若人物正在做别的动作或指定了姿势，按那一刻实际的支点来画。")
 FACE_REQUEST = re.compile(r"(?:脸部|面部|五官|脸型|人脸|长相)(?:的)?参考(?:图|照)?|"
@@ -54,6 +54,14 @@ VIEWS = (
     "人物在画面左侧，关注的对象在画面右侧；从能看见她朝画面右边望过去的位置取景。",
     "从她关注的对象附近朝她取景，让物件在前景、人物在纵深处，脸接近正面，目光落向那个对象。",
 )
+# A request to see the fish identifies the subject, even if the planner copies
+# the whole request into requested_pose. It specifies no camera direction.
+GESTURE = re.compile(r"举(?:起|着|高)?[左右]手|比(?:个|一个)?(?:耶|心)|回头|侧身|托(?:着)?腮|挥(?:挥|手)|"
+                     r"看(?:向|着|一眼)(?:窗外|镜头)|低头|抬头|从.{0,5}(?:侧面|上方|下方)(?:拍|取景)")
+PHOTO_ONLY = re.compile(r"(?:(?:我想|想|让我|给我|我|请|再|也|就|来|能不能)\s*)*"
+                        r"(?:看(?:看|一下|一眼)(?:你|听澜)?(?:那边|现在的样子|的样子|在干嘛|在做什么)?|"
+                        r"(?:发|拍|来)(?:一)?张(?:你的|听澜的)?(?:照片|图|生活照))"
+                        r"[吧呀啊哦呢嘛呗啦哈~～\s]*")
 
 
 def choose_view(previous: str, scene: str) -> str:
@@ -68,7 +76,8 @@ def free_view(scene: str, request: str, pose: str) -> bool:
     current = scene.rpartition("\n本轮完整画面描述：")[-1]
     if current != scene and not re.search(r"再拍|再来一张|换.{0,3}(?:角度|机位)", request):
         return False
-    return not re.search(r"[左右][边侧方]|[朝向往][左右]|画面[偏靠]?[左右]|合影|背影|正面照", request + "\n" + current)
+    return not (re.search(r"[左右][边侧方]|[朝向往][左右]|画面[偏靠]?[左右]", request)
+                or re.search(r"画面[的偏靠]?[左右]|从(?:她|人物)?[左右]侧(?:拍|取景)|合影|背影|正面照", current))
 
 
 def specifically_requested(request: str, pattern: re.Pattern) -> bool:
@@ -85,14 +94,16 @@ def specifically_requested(request: str, pattern: re.Pattern) -> bool:
 
 def requested_direction(request: str, quote: str) -> str:
     quote = quote.strip() if isinstance(quote, str) else ""
-    if len(quote) > 160 or quote not in request:
+    parts = [words.strip() for words, _ in SHOT_CLAUSE.findall(quote)]
+    if (len(quote) > 160 or quote not in request or
+            all(PHOTO_ONLY.fullmatch(words) or words in {"没事", "没事儿", "嗯", "好呀"} for words in parts)):
         quote = ""
     for words, _ in SHOT_CLAUSE.findall(request):
         words = words.strip()
         # Keep the user's negation when the planner quoted only part of a direction.
         if quote and quote in words and len(words) <= 160:
             return words
-        if not quote and len(words) <= 32 and LENS_GREETING.search(words):
+        if not quote and len(words) <= 40 and (LENS_GREETING.search(words) or GESTURE.search(words)):
             return words
     return quote
 

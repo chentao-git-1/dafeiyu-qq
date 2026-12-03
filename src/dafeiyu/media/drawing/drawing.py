@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import io
 import ipaddress
 import json
@@ -74,6 +75,7 @@ async def generate(
     endpoint = ENDPOINT
     if reference is None:
         request_body = {'json': {**fields, 'n': 1, 'stream': False}}
+        LOG.info("Drawing input: reference=none")
     else:
         try:
             reference_bytes = await asyncio.to_thread(reference.read_bytes)
@@ -85,10 +87,18 @@ async def generate(
             form.add_field(name, value)
         form.add_field('n', '1')
         form.add_field('quality', 'medium')
-        form.add_field('image', reference_bytes, filename=reference.name, content_type='image/jpeg')
+        mime = 'image/jpeg'
+        if reference_bytes.startswith(b'\x89PNG\r\n\x1a\n'):
+            mime = 'image/png'
+        elif reference_bytes.startswith(b'RIFF') and reference_bytes[8:12] == b'WEBP':
+            mime = 'image/webp'
+        suffixes = {'image/jpeg': ('.jpg', '.jpeg'), 'image/png': ('.png',), 'image/webp': ('.webp',)}[mime]
+        filename = reference.name if reference.suffix.lower() in suffixes else reference.with_suffix(suffixes[0]).name
+        form.add_field('image', reference_bytes, filename=filename,
+                       content_type=mime)
         endpoint = EDIT_ENDPOINT
         request_body = {'data': form}
-    LOG.info("Drawing input: reference=%s", "loaded" if reference is not None else "none")
+        LOG.info("Drawing input: reference=loaded sha256=%s", hashlib.sha256(reference_bytes).hexdigest())
     limits = aiohttp.ClientTimeout(total=max(30, min(int(timeout), 240)), connect=15)
     try:
         async with aiohttp.ClientSession(timeout=limits, trust_env=False, headers={'User-Agent':'Mozilla/5.0'},

@@ -104,6 +104,28 @@ class PhotoTool(unittest.IsolatedAsyncioTestCase):
         draw.context=NS(get_config=lambda *args:{'platform_settings':{}})
         return draw
 
+    async def test_plain_requests_copied_into_pose_still_vary_the_shot(self):
+        scene = "听澜骑车，左侧是海，右侧是商铺。"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            draw = self.drawing(root)
+            sheet = root / 'references' / FACE_SHEET
+            sheet.parent.mkdir()
+            PillowImage.new('RGB', (12, 12), 'blue').save(sheet)
+            with patch.object(adapter, 'generate', AsyncMock(return_value=(b'fixture','.png',(18,18)))) as generate:
+                last = None
+                for human in ("没事\n看看你", "看看你", "我看看你"):
+                    await draw.draw_tool(f.event(human),scene,'story_photo',shows_face=True,requested_pose=human)
+                    args = generate.await_args
+                    self.assertEqual(args.kwargs['reference'],sheet)
+                    self.assertNotIn("依照对方指定的拍法",args.args[1])
+                    chosen = next(v for v in VIEWS if v in args.args[1])
+                    self.assertNotEqual(last,chosen)
+                    last = chosen
+                await draw.draw_tool(f.event("看看你，举起左手"),scene,'story_photo',shows_face=True,requested_pose="举起左手")
+                self.assertIn("依照对方指定的拍法：举起左手",generate.await_args.args[1])
+                self.assertNotIn("自然可行时的机位建议",generate.await_args.args[1])
+
     async def test_private_bedside_photo_with_visible_face_uses_uploaded_sheet(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

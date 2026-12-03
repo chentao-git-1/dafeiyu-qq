@@ -77,10 +77,20 @@ class NativeMenu:
         self.families = defaultdict(dict)
         self.local_places = set()
         self.takeaways = set()
+        self.meal_actions = set()
+        self.cancel_actions = set()
+        self.body = ""
+        for line in text.splitlines()[1:]:
+            if not line.startswith(("你在：","在做：","同时：","同行：","身体：")):
+                break
+            if line.startswith("身体："):
+                self.body = line[3:].split(" · ")[0].strip()
+                break
         self.packed_names = {}
         self.plates = defaultdict(dict)
         self.food_checked = full
         section = prefix = ""
+        native_actions = False
         for raw in text.splitlines():
             line = raw.strip()
             if not line:
@@ -88,6 +98,7 @@ class NativeMenu:
                 continue
             if raw == line and line.endswith(("）：", "):")):
                 section = prefix = ""
+                native_actions = line in ("在这里能做（world_do）：","当前行程（world_do）：","当前用餐（world_do）：")
                 if not MENU_HEADER.fullmatch(line):
                     continue
                 if "world_go" in line and ("房间名" in line or "块" in line):
@@ -117,6 +128,11 @@ class NativeMenu:
             elif section in ("actions","family","food") and (row := ENTRY.fullmatch(line)):
                 label, code, _ = row.groups()
                 self.add(label, code, prefix)
+                if native_actions and section == "actions":
+                    self.cancel_actions.add(code)
+                if (re.match(r"^(?:吃|来吃|享用)|^买一份.+趁热吃$", label)
+                        and not re.search(r"打包|带走|喂|给", label)):
+                    self.meal_actions.add(code)
                 if "能打包" in re.split(r"[，,；;]\s*",row[3] or ""):
                     self.takeaways.add("take-"+code)
                     offer=re.fullmatch(r"买一份(.+?)趁热吃",label)
