@@ -41,7 +41,7 @@ class ContinuityRig:
         self.clock=datetime.fromisoformat("2026-11-30T"+clock+":05").replace(tzinfo=SHANGHAI).timestamp()
         self.world.clock=clock
 
-    def wake(self,*,auto=True,mid=None,place="家",signals=(),timeline="",extra="",peer=None,human=""):
+    def wake(self,*,auto=True,mid=None,place="家",signals=(),timeline="",extra="",peer=None,human="",task=""):
         event=native.Event(human or ("空闲" if auto else "给朋友再打包一份"),auto=auto)
         if mid:event.message_obj.message_id=mid
         event.set_extra("fishworld_completion_signals",list(signals))
@@ -51,7 +51,7 @@ class ContinuityRig:
         req=SimpleNamespace(func_tool=self.tools,system_prompt="")
         menu=("在这里能做（world_do）：\n· 洗脸刷牙 wash-up —— 2 分钟\n"
               "· 做运动 exercise —— 2 分钟\n· 买一份关东煮趁热吃 oden —— 8 贝，10 分钟，能打包\n\n")
-        body=self.snapshot(place=place,extra=menu+timeline+extra)
+        body=self.snapshot(task=task,place=place,extra=menu+timeline+extra)
         action.observe(self.plugin,event,self.tools.get_tool("world_now"),native.result(body))
         action.attach(self.plugin,event,req)
         return event,req
@@ -90,7 +90,7 @@ class ContinuityRig:
                 self.lost=False
                 raise TimeoutError("lost after debit")
             return native.result(self.native_debits[key])
-        label={"wash-up":"洗脸刷牙","exercise":"做运动"}[code]
+        label={"wash-up":"洗脸刷牙","exercise":"做运动","eat-tea-egg":"吃茶叶蛋"}[code]
         end=(datetime.fromtimestamp(self.clock,SHANGHAI)+timedelta(minutes=2)).strftime("%H:%M")
         raw=self.tape.get((code,self.world.clock)) or (f"好的，你又开始{label}，{end} 结束。"
                 +self.world.footer()+f" · 在做：{label}（{end} 结束）")
@@ -103,6 +103,43 @@ class ContinuityRig:
 
 
 class Activity(ContinuityRig,IsolatedAsyncioTestCase):
+    async def test_morning_wash_survives_wakeup_breakfast_and_home_rooms(self):
+        self.moment("08:26")
+        self.tape["wash-up","08:26"] = ("你醒了，起来了。\n好的，你开始洗脸刷牙，08:28 结束。\n"
+                                        "—— 现在 08:26 · 在家 · 在做：洗脸刷牙（08:28 结束）")
+        await self.perform(self.wake(auto=False,human="醒了吗"),"wash-up")
+        self.moment("08:30")
+        done = {**self.done("08:28"),"text":"洗脸刷牙：洗漱完了，脸上还带着水珠"}
+        self.tape["eat-tea-egg","08:30"] = ("好的，你开始吃茶叶蛋，08:33 吃完。\n"
+                                            "—— 现在 08:30 · 在家 · 在做：吃茶叶蛋（08:33 结束）")
+        await self.perform(self.wake(place="家 · 客厅",signals=[done]),"eat-tea-egg")
+        del self.plugin.world_action_memory
+        e,q = self.wake(place="家 · 厨房",task="吃茶叶蛋（08:33 结束）")
+        self.assertIn("08:28",q.system_prompt)
+        self.moment("08:35")
+        e,q = self.wake(place="家 · 客厅")
+        raw = self.snapshot(place="家 · 客厅").replace("在这里能做", "同时：做白米饭（09:06 做好）\n在这里能做")
+        action.observe(self.plugin,e,self.tools.get_tool("world_now"),native.result(raw))
+        self.assertTrue(action.is_local(await self.perform((e,q),"wash-up")))
+        self.assertEqual(self.writes,[{"id":"wash-up"},{"id":"eat-tea-egg"}])
+        self.moment("09:05")
+        self.assertFalse(action.is_local(await self.perform(self.wake(place="家 · 客厅"),"wash-up")))
+
+    async def test_late_native_wash_completion_while_eating_after_restart(self):
+        self.moment("08:30")
+        e = native.Event("空闲",auto=True)
+        done = {**self.done("08:28"),"text":"洗脸刷牙：洗漱完了，脸上还带着水珠"}
+        e.set_extra("fishworld_completion_signals",[done])
+        action.begin(self.plugin,e,{"text":"空闲"})
+        rooms = ("别的房间（world_do 填那里的事就自己走过去；只过去看看，world_go 填房间名）：\n"
+                 "· 卫生间：洗手池（洗脸刷牙 wash-up）")
+        raw = self.snapshot(task="吃茶叶蛋（08:33 结束）",place="家 · 客厅",extra=rooms)
+        action.observe(self.plugin,e,self.tools.get_tool("world_now"),native.result(raw))
+        q = SimpleNamespace(func_tool=self.tools,system_prompt="")
+        action.attach(self.plugin,e,q)
+        self.assertTrue(action.is_local(await self.perform((e,q),"wash-up")))
+        self.assertEqual(self.writes,[])
+
     async def test_evening_and_restart(self):
         await self.perform(self.wake(),"wash-up")
         for i,clock in enumerate(("20:53","21:00","21:07")):

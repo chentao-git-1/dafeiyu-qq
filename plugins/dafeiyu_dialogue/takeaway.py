@@ -73,22 +73,6 @@ def bag(raw,now):
     return stock
 
 
-def carried_menu(raw):
-    """Menus may omit items; listed individual IDs are a lower bound, never a zero."""
-    inside=False;items={}
-    for line in raw.splitlines():
-        if line.startswith("能吃的（world_do") and line.endswith("："):
-            inside=True
-            continue
-        if inside and line.startswith("· "):
-            head,sep,detail=line[2:].partition(" —— ")
-            if sep and "带在身上" in detail:
-                m=re.fullmatch(r"(.+?)\s+(eat-dish-\d+(?:、eat-dish-\d+)*)",head)
-                if m:items.setdefault(m[1],set()).update(m[2].split("、"))
-        else:inside=False
-    return {meal:len(ids) for meal,ids in items.items()}
-
-
 class Orders:
     def __init__(self,path,scope):
         self.path,self.scope=path,scope

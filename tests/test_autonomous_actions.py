@@ -96,8 +96,8 @@ class Actions(IsolatedAsyncioTestCase):
                 "在这里能做（world_do）：\n· 看书 read\n· 自习 study\n· 洗碗 dishes —— 5 分钟\n"
                 "· 吃米粉 eat-noodles —— 13 贝\n\n"+extra)
 
-    async def call(self,e,req,name,**args):
-        tool=req.func_tool.get_tool(name)
+    async def call(self,e,req,tool_name,**args):
+        tool=req.func_tool.get_tool(tool_name)
         ctx=ContextWrapper(context=NS(event=e),tool_call_timeout=5)
         rows=[x async for x in FunctionToolExecutor.execute(tool,ctx,**args)]
         self.assertEqual(len(rows),1)
