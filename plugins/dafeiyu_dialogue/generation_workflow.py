@@ -17,7 +17,7 @@ from dafeiyu.dialogue.generation import parse_generation, claim_sources, validat
 from dafeiyu.dialogue.learning import LearningStore, proposals
 
 from . import world_prefetch
-from .world_observation import SHANGHAI, binding_scope, place_record, visit_actions
+from .world_observation import SHANGHAI, asks_body_status, binding_scope, place_record, visit_actions
 from .purchase_evidence import CHECK as PURCHASE_CHECK, calibrate, prepare_purchase
 from .world_receipts import asks_fridge_status, ledger_for, unsupported_world_spans
 from .route_receipts import ROUTE, refresh_if_due, route_wording
@@ -177,11 +177,12 @@ class GenerationWorkflow:
 
     async def prefetch_world_now(self, event, request):
         """Read the configured native overview once and expose a bounded receipt on the first model call."""
-        food=(not event.get_extra("fishworld_wake_id") and event.is_private_chat()
-              and asks_fridge_status(getattr(event,'message_str','') or ''))
-        detailed=event.get_extra("dafeiyu_current_world_detail",False) and not food
+        direct = not event.get_extra("fishworld_wake_id") and event.is_private_chat()
+        human = getattr(event, "message_str", "") or ""
+        needs_overview = direct and (asks_fridge_status(human) or asks_body_status(human))
+        detailed=event.get_extra("dafeiyu_current_world_detail",False) and not needs_overview
         heartbeat = event.get_extra(world_prefetch.HEARTBEAT)
-        if not (heartbeat is not None or event.get_extra("fishworld_prefetch_world_now",False) or detailed or food):return
+        if not (heartbeat is not None or event.get_extra("fishworld_prefetch_world_now",False) or detailed or needs_overview):return
         from astrbot.core.agent.mcp_client import MCPTool
         from astrbot.core.agent.run_context import ContextWrapper
 

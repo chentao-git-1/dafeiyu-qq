@@ -38,6 +38,7 @@ from .core import (
     wake_prompt,
 )
 from . import growth_actions, heartbeat_scheduler
+from . import board
 from .instant_activity import InstantActivities
 from .followthrough import Followthrough
 from .heartbeat_tasks import HeartbeatTasks
@@ -68,7 +69,7 @@ def duration_label(seconds: int) -> str:
     return f"{seconds // 60} 分钟" if seconds % 60 == 0 else f"{seconds} 秒"
 
 
-def settings(config) -> dict:
+def settings(config, binding=None) -> dict:
     def number(name, default, low, high):
         value = int(config.get(name, default))
         return max(low, min(high, value))
@@ -106,6 +107,11 @@ def settings(config) -> dict:
         if not isinstance(value, list) or any(x not in KINDS for x in value):
             raise ValueError(f"{name} 应为已知事件类型列表")
         result[name] = set(value)
+    # Existing installs may have saved both lists before FishWorld introduced board.
+    if (mode == "agent" and result["heartbeat_enabled"] and config.get("board_wakes", True)
+            and binding and binding.get("message_type") == "FriendMessage" and not binding.get("group_id")):
+        result["event_kinds"].add("board")
+        result["wake_kinds"].add("board")
     in_quiet_hours(result["quiet_start"], result["quiet_end"], time.time())
     return result
 
@@ -134,6 +140,10 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
         self._active_plan_offer = None
         self.mcp_recovery = FishWorldMCPRecovery()
         self.instant_activities = InstantActivities(self)
+        self.board_game = board.BoardGame(self)
+
+    def _settings(self):
+        return settings(self.config, self.store.data.get("binding") if self.store else None)
 
     async def public_outfit_at(self, day, at, *, scene_row=None):
         """Read the resident's confirmed clothing at a dated public event."""
@@ -212,7 +222,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             if self.storage_error or self.store is None:
                 self.mcp_recovery.tick(self.context, None)
                 return
-            cfg = settings(self.config)
+            cfg = self._settings()
             state = self.store.data
             now = time.time()
             busy = state["busy"]
@@ -427,6 +437,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             self.heartbeat_prepare(event, result, now, cfg, tasks=tasks)
             event.set_extra("fishworld_heartbeat_input", (deferred, rows, (*due, *missed)))
             event.set_extra("fishworld_heartbeat_count_only", record.get("count_only", False))
+            event.set_extra("fishworld_heartbeat_pending_count", record.get("pending_count", False))
             event.set_extra("fishworld_heartbeat_idle_budget", idle)
         previous = copy.deepcopy(self.store.data)
         state = self.store.data
@@ -618,6 +629,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
         snapshot = event.get_extra("fishworld_heartbeat_snapshot")
         if snapshot is None:
             self.instant_activities.attach(event, request)
+            self.board_game.attach(event, request)
             return
         growth = ""
         try:
@@ -659,9 +671,17 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
         from .heartbeat_travel import attach_travel_guard
         attach_travel_guard(self, event, request)
         self.instant_activities.attach(event, request)
+        self.board_game.attach(event, request)
         previous = getattr(request, "_fishworld_personal_context", "")
         if previous:
             request.system_prompt = request.system_prompt.replace(previous, "", 1)
+        position = board.current_turn(heartbeat_scheduler.overview_text(snapshot["result"]))
+        if position and (position.invitation or position.stones):
+            if event.get_extra(board.VIEW) is None:
+                event.set_extra(board.VIEW, position.key)
+            event.set_extra("fishworld_board_offered", position.key)
+            if any(line not in request.system_prompt for line in (position.signal, *position.stones)):
+                personal_context += "\n本轮 world_now 的棋局记录\n" + position.text
         request.system_prompt += personal_context
         request._fishworld_personal_context = personal_context
         record = self.store.data["heartbeat"]
@@ -671,22 +691,41 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
         self._save()
         event.set_extra("fishworld_heartbeat_admitted", True)
 
-    def _acknowledge_heartbeat(self, event, snapshot):
+    def _acknowledge_heartbeat(self, event, snapshot, *, board_decided=False):
         inputs = event.get_extra("fishworld_heartbeat_input")
         if inputs is None:
             return
         received, rows, plans = inputs
         record = self.store.data["heartbeat"]
+        offered = event.get_extra("fishworld_board_offered")
+        if offered and board_decided:
+            record["board_handled"] = offered
+        held = [row for row in rows if offered and not board_decided and row["item"]["kind"] == "board"]
         record["inbox"] = [item for item in record["inbox"] if item not in received]
         heartbeat_scheduler.mark_delivered(record, received)
         if event.get_extra("fishworld_heartbeat_count_only"):
             record["count_seen"] = True
-        record["pending_count"] = False
-        record.pop("unconfirmed_wake", None)
-        self._consume_wake_inputs(rows, plans)
+        if event.get_extra("fishworld_heartbeat_pending_count"):
+            record["pending_count"] = False
+        if not held:
+            record.pop("unconfirmed_wake", None)
+        self._consume_wake_inputs([row for row in rows if row not in held], plans)
         self._mark_talk(rows, snapshot["at"])
         self._save()
-        event.set_extra("fishworld_heartbeat_input", None)
+        event.set_extra("fishworld_heartbeat_input", ([], held, []) if held else None)
+
+    def remember_board_inbox(self, scope, result, observed):
+        state = self.store.data
+        if not heartbeat_scheduler.active(self._settings(), state):
+            return
+        record = state.get("heartbeat") or {}
+        if record.get("scope") != list(scope):
+            record = {"scope": list(scope), "inbox": []}
+        inbox, _, pending = heartbeat_scheduler.collect_unread(record, result, observed)
+        if inbox != record["inbox"] or pending and not inbox and not record.get("pending_count"):
+            record.update(inbox=inbox, pending_count=pending and not inbox)
+            state["heartbeat"] = record
+            self._save()
 
     def _heartbeat_running(self, event, snapshot):
         if not snapshot or not event.get_extra("fishworld_heartbeat_admitted") or not self.store:
@@ -715,6 +754,10 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
 
     @filter.on_llm_tool_respond()
     async def heartbeat_receipt(self, event, tool, arguments, result):
+        if (getattr(tool, "name", "") == "world_now" and getattr(tool, "mcp_server_name", None) == "fish-world"
+                and (raw := heartbeat_scheduler.overview_text(result))):
+            position = board.current_turn(raw)
+            event.set_extra(board.VIEW, position.key if position else "")
         snapshot = event.get_extra("fishworld_heartbeat_snapshot")
         if snapshot is None:
             return
@@ -722,7 +765,8 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             if self._heartbeat_running(event, snapshot):
                 self.heartbeat_observe(event, tool, arguments, result)
                 if heartbeat_scheduler.native_receipt(tool, result):
-                    self._acknowledge_heartbeat(event, snapshot)
+                    played = getattr(tool, "name", "") == "world_do" and board.PLAY.fullmatch(str((arguments or {}).get("id")))
+                    self._acknowledge_heartbeat(event, snapshot, board_decided=bool(played))
 
     @filter.on_agent_done()
     async def heartbeat_finished(self, event, run_context, response):
@@ -744,7 +788,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             valid = (event.get_extra("fishworld_heartbeat_standalone_valid") if event.get_extra("fishworld_heartbeat_standalone")
                      else event.get_extra("dafeiyu_generation_valid") and not event.get_extra("dafeiyu_generation_failure_kind"))
             if valid:
-                self._acknowledge_heartbeat(event, snapshot)
+                self._acknowledge_heartbeat(event, snapshot, board_decided=True)
             try:
                 self.heartbeat_finish(event, accepted=valid)
             finally:
@@ -971,7 +1015,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                 return f"{count} 次（不限）"
             return f"{count}/{limit}"
 
-        cfg = settings(self.config)
+        cfg = self._settings()
         state = self.store.data
         self.store.roll_day(time.time())
         total = count_label(state["wake_count"], cfg["max_wakes_per_day"])
@@ -1103,6 +1147,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                 else:
                     self.store.data.pop("heartbeat", None)
                     self.store.data.pop("recent_instant", None)
+                    self.store.data.pop("board_submission", None)
                     self.store.data.update(binding=None, world_plans=[], world_intention=None, world_active_day="", outfit_photo=None, world_shares=[], self_mood=None,mood_journal=None,growth_actions=None,sleep_wake=None)
                     self._save()
                     reply = "已解绑，停止轮询。已有待处理事件保留，重新绑定后可能投递到新会话。"
@@ -1119,9 +1164,9 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             elif action in ("间隔", "活动间隔", "通知间隔"):
                 reply = self._set_interval(value, notifications=action == "通知间隔")
             elif action == "查一次":
-                reply = await self._poll_once(settings(self.config))
+                reply = await self._poll_once(self._settings())
             elif action in ("试唤醒", "唤醒一次"):
-                reply = self._wake_now(event, settings(self.config), test=action == "试唤醒")
+                reply = self._wake_now(event, self._settings(), test=action == "试唤醒")
             else:
                 reply = (
                     "鱼世界轮询指令\n/轮询 状态　查看运行情况\n/轮询 暂停　暂停自动轮询与唤醒\n"

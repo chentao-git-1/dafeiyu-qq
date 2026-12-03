@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import test_fishworld_followthrough as native
-from data.plugins.astrbot_plugin_fishworld import heartbeat_pace as pace
+from data.plugins.astrbot_plugin_fishworld import board, heartbeat_pace as pace
 from data.plugins.astrbot_plugin_fishworld import heartbeat_world as heartbeat
 from data.plugins.dafeiyu_dialogue import provider_contract, turn_audit, world_prefetch
 
@@ -55,11 +55,41 @@ class NativeHeartbeat(unittest.IsolatedAsyncioTestCase):
         self.tool.call.assert_not_awaited()
 
     def test_sleep_is_only_a_current_activity(self):
-        for row in ("在做：睡觉（07:00 结束）", "同时：午睡（14:00 结束）"):
+        for row in ("在做：睡觉（07:00 结束）", "同时：午睡（14:00 结束）", "在做：打个盹（15:49 结束）"):
             self.assertTrue(heartbeat.sleeping(overview(row)))
         self.assertFalse(heartbeat.sleeping(overview("在做：看书", "", "在这里能做（world_do）：",
                                                      "· 上床睡觉 sleep", "上次看过之后：", "05:00 睡觉结束了")))
         self.assertFalse(heartbeat.sleeping(overview("身体：有点困", "", "栖墨#91（消息，今天 18:30）：", "> 在做：睡觉")))
+
+    def test_body_needs_only_from_the_native_personal_field(self):
+        self.assertIsNone(heartbeat.body_needs(overview("在做：读书", "", "上次看过之后：", "身体：很冷")))
+        self.assertIsNone(heartbeat.body_needs(overview("栖墨#91（消息，今天 18:30）：", "> 身体：很饿")))
+        self.assertEqual(heartbeat.body_needs(overview("身体：没感到饿 · 精力充沛 · 体感正合适（外面 -5°C）")), [])
+        needs = heartbeat.body_needs(overview("身体：吃撑了 · 有点累 · 体感很热（屋里 22°C） · 淋湿了"))
+        self.assertEqual(set(needs), {"吃撑了", "有点累", "体感很热", "淋湿了"})
+        self.assertTrue(heartbeat.body_needs_attention(["体感有点热"], ["体感很热"]))
+        self.assertFalse(heartbeat.body_needs_attention(["体感很热"], ["体感热"]))
+        self.assertTrue(heartbeat.body_needs_attention(["体感热"], ["体感冷"]))
+        self.assertFalse(heartbeat.body_needs_attention(["很累", "很饿"], ["有点累", "肚子饿了"]))
+
+    def test_board_reads_only_an_actionable_header_and_both_colours(self):
+        move = "五子棋轮到你落子（15:13 前）"
+        native_board = ["和主人下五子棋（你执白，主人执黑）", "黑（主人）：h8、h9", "白（你）：a15"]
+        position = board.current_turn(heartbeat.overview_text(overview(move, "", *native_board)))
+        self.assertEqual(position.stones, tuple(native_board[1:]))
+        self.assertFalse(position.invitation)
+        self.assertIsNone(board.current_turn(heartbeat.overview_text(overview("在做：等主人落子", "", move, *native_board))))
+        self.assertIsNone(board.current_turn(heartbeat.overview_text(overview("栖墨#91（消息，今天 15:09）：", "> "+move))))
+        partial = board.current_turn(heartbeat.overview_text(overview(move, "", "> "+native_board[0], *native_board[1:])))
+        self.assertFalse(partial.stones)
+
+    def test_a_board_turn_crossing_midnight_keeps_its_identity(self):
+        invite = "主人约你下五子棋（00:08 前答复：gomoku-yes 下、gomoku-no 不下）"
+        before = board.current_turn("12-31 周四 23:59\n你在：家\n" + invite)
+        after = board.current_turn("01-01 周五 00:00\n你在：家\n" + invite)
+        tomorrow = board.current_turn("01-02 周六 00:00\n你在：家\n" + invite)
+        self.assertEqual(before.key, after.key)
+        self.assertNotEqual(after.key, tomorrow.key)
 
     def test_native_deadlines_across_midnight_ignore_menus_and_speech(self):
         at = datetime(2026, 11, 30, 23, 55, tzinfo=heartbeat.BEIJING).timestamp()

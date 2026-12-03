@@ -146,6 +146,27 @@ class NativePrefetch(unittest.IsolatedAsyncioTestCase):
         await self.app.collect_tool_evidence(self.event,tool,{},native.result(later))
         self.assertEqual(pre.latest(self.app,self.event)["result"],later)
 
+    async def test_direct_questions_about_her_body_get_one_native_read(self):
+        self.world.now = lambda: overview().replace("有点饱", "有点累 · 体感很热（屋里 22°C）")
+        for text in ("听澜，冷不冷？", "你现在肚子饿吗？", "你身体还好吗", "你有没有哪里不舒服？"):
+            self.world.log.clear()
+            self.event = native.Event(text)
+            self.req = NS(func_tool=native.toolset(self.world), system_prompt="")
+            await self.prefetch()
+            await self.prefetch()
+            self.assertEqual(self.world.log, [("world_now", {})], text)
+            self.assertIn("身体：有点累 · 体感很热", self.req.system_prompt)
+        for text in ("我有点累了", "你觉得我冷不冷？", "她饿了吗", "你昨天冷不冷？", "如果你累了呢"):
+            self.world.log.clear()
+            self.event = native.Event(text)
+            self.req = NS(func_tool=native.toolset(self.world), system_prompt="")
+            await self.prefetch()
+            self.assertFalse(self.world.log, text)
+        self.event = native.Event("累不累？")
+        self.event.unified_msg_origin = "another:FriendMessage:123"
+        await self.prefetch()
+        self.assertFalse(self.world.log)
+
     async def test_direct_inventory_read_without_state_header_preserves_its_evidence(self):
         tool=self.req.func_tool.get_tool("world_now")
         inventory="冰箱（放了 3 格，最多 25 格）：番茄炒蛋 dish-21。"
