@@ -8,7 +8,9 @@ def default_character(character):
     growth=dict(value.get('growth') or {})
     if 'global' in growth:
         state=growth['global'] or {}
-        growth['global']=dict(version=state.get('version',0),tendencies=[],details_available=bool(state.get('tendencies')))
+        habits = [{k:row[k] for k in ('kind', 'tendency', 'when', 'counterweight')}
+                  for row in state.get('tendencies', []) if row.get('kind') == 'expression']
+        growth['global']=dict(version=state.get('version',0),tendencies=habits,details_available=bool(state.get('tendencies')))
         value['growth']=growth
     value['details_available_on_request']=True
     return value

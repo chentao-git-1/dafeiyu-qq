@@ -98,6 +98,31 @@ class WorldGrowth(unittest.IsolatedAsyncioTestCase):
         self.snapshot = dict(scope=identity('third fish'), actions=self.actions)
         self.assertEqual((await self.app.growth_profile())['global']['tendencies'], [])
 
+    async def test_public_wording_cannot_count_reposts_or_unrelated_visits_as_style_lessons(self):
+        quotes = ["弯月像谁偷咬过的一块饼。", "落叶像一群赶末班车的小鱼。", "这阵雨下得像打翻了一锅豆子。"]
+        self.snapshot['wording'] = [dict(id=identity('post'+str(i)), at=row['at'], quote=quote)
+                                    for i, (row, quote) in enumerate(zip(self.actions, quotes))]
+        await self.app.sync_growth()
+        claim = self.store.claim(GLOBAL)
+        experiences = claim['packet']['experiences']
+        public = [r['id'] for r in experiences if r['details']['nature'] == 'noticed_public_wording']
+        visits = [r['id'] for r in experiences if r['id'] not in public]
+        value = dict(fixtures.proposal(claim), kind='expression', evidence_ids=[public[0], *visits[:2]])
+        with self.assertRaises(ValueError):
+            fixtures.parse_proposal(json.dumps(value), claim['packet'])
+        value.update(evidence_ids=public, tendency='聊景色时爱顺手打个比方')
+        with self.assertRaises(ValueError):
+            fixtures.parse_proposal(json.dumps(dict(value, kind='disposition')), claim['packet'])
+        with self.assertRaises(ValueError):
+            fixtures.parse_proposal(json.dumps(dict(value, tendency='每次都说'+quotes[0])), claim['packet'])
+        self.assertTrue(self.store.finish(claim, value, True))
+        duplicate = [dict(row, quote=quotes[0].rstrip('。')+'！') for row in self.snapshot['wording']]
+        self.snapshot.update(wording=duplicate)
+        result = await self.app.sync_growth()
+        self.assertFalse(result['tendencies'])
+        self.assertEqual(sum(r['payload']['nature']=='noticed_public_wording'
+                             for r in world_experiences(self.snapshot, self.now)), 1)
+
     async def test_unavailable_world_hides_its_tendency_and_unbinding_preserves_independent_life_growth(self):
         await self.app.sync_growth()
         self.commit('慢慢养成阅读习惯')

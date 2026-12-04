@@ -17,6 +17,8 @@ from astrbot_plugin_tieba_reader.heartbeat import SESSION
 from astrbot_plugin_tieba_reader.main import TiebaReader
 from astrbot_plugin_tieba_reader.pages import TiebaError
 from dafeiyu.dialogue.generation import claim_sources
+from dafeiyu.dialogue.growth import GLOBAL, GrowthStore
+from dafeiyu.dialogue.self_context import default_character
 
 
 LISTING = ('<div class="threadlist_title"><a href="/p/1234">月面速写</a></div>'
@@ -58,6 +60,89 @@ class HeartbeatTieba(unittest.IsolatedAsyncioTestCase):
         tool = self.request.func_tool.get_tool(tool_name)
         result, = [value async for value in FunctionToolExecutor.execute(tool, context, **args)]
         return json.loads(result.content[0].text)
+
+    async def test_noticed_public_wording_can_change_later_chat_across_days(self):
+        self.dialogue.config["personality_growth_v1"] = True
+        self.dialogue._growth = GrowthStore(self.directory / "growth.db", clock=lambda: self.now)
+        self.dialogue.growth_lock = asyncio.Lock()
+        self.registry["dafeiyu_natural_chat"].star_cls.actor_owner = lambda: "11"
+        quotes = ["把弯月当成刚咬过的饼。", "这片云简直是一团没揉开的棉花。", "月光像一层撒歪的糖霜。"]
+        await self.bind()
+        for i, quote in enumerate(quotes):
+            tid = str(8100 + i)
+            self.fetch.side_effect = [LISTING.replace("1234", tid), pages.MODERN.replace("阴影画得很清楚。", quote)]
+            await self.plugin.check()
+            event = self.events[-1]
+            req = await self.start_request(event)
+            self.assertIn("heartbeat.noticed_wording", req.system_prompt)
+            topics = await self.call_reader(event, "tieba_forum", forum="天文")
+            post = await self.call_reader(event, "tieba_thread", thread=topics["threads"][0]["url"])
+            await self.finish(event, {"noticed_wording": {"post": post["url"], "quote": quote}})
+            await self.dialogue.sync_growth()
+            if i < 2:
+                self.assertIsNone(self.dialogue._growth.claim(GLOBAL))
+                self.now += 86400
+                self.plugin = self.load()
+        habit = "和熟人开玩笑时喜欢拿眼前的小物件作个比方"
+        async def assess(**request):
+            packet = json.loads(request["prompt"])
+            if "proposal" in packet:
+                value = {"accepted": True, "reason": "借用打趣的办法，同时保留认真场合的分寸。"}
+            else:
+                self.assertCountEqual([r["details"]["excerpt"] for r in packet["experiences"]], quotes)
+                value = dict(decision="update", kind="expression", target_id="", tendency=habit,
+                             when="对方也在开玩笑", counterweight="遇到正经问题直接说清",
+                             evidence_ids=packet["new_evidence_ids"], reason="几次读帖都留意到生活化的比法。")
+            return SimpleNamespace(completion_text=json.dumps(value, ensure_ascii=False))
+        provider = SimpleNamespace(text_chat=AsyncMock(side_effect=assess))
+        self.context.get_using_provider_async = AsyncMock(return_value=provider)
+        self.dialogue.metered_provider = lambda model, purpose: model
+        self.assertEqual(await self.dialogue.review_growth(), 1)
+        self.assertEqual(provider.text_chat.await_count, 2)
+        self.dialogue._growth = GrowthStore(self.directory / "growth.db", clock=lambda: self.now)
+        voice = default_character({"growth": await self.dialogue.growth_profile()})["growth"]["global"]
+        self.assertEqual(voice["tendencies"][0]["tendency"], habit)
+        self.assertTrue(all(q not in str(voice) for q in quotes))
+        self.plugin.store.data["binding"] = None
+        self.assertFalse((await self.dialogue.growth_profile())["global"]["tendencies"])
+        self.qq_send.assert_not_awaited()
+
+    async def test_only_selected_actual_passages_can_become_wording_evidence(self):
+        self.dialogue.config["personality_growth_v1"] = True
+        event = await self.wake()
+        check = event.get_extra("fishworld_witnessed_wording")
+        quote = {"post": pages.POST, "quote": "阴影画得很清楚。"}
+        await self.call_reader(event, "tieba_forum", forum="天文")
+        self.assertIsNone(check(quote))
+        await self.call_reader(event, "tieba_thread", thread="1234")
+        self.assertIsNone(check(dict(quote, quote="月面速写")))
+        self.assertIsNone(check(dict(quote, post=pages.POST + "9")))
+        self.assertIsNone(check(dict(quote, quote="我读到的另一句话")))
+        self.assertEqual(check(quote), ("1234", quote["quote"]))
+        self.dialogue.config["personality_growth_v1"] = False
+        self.assertIsNone(check(quote))
+        await self.finish(event, {"noticed_wording": quote})
+        self.assertNotIn("wording", self.plugin.growth_world_actions())
+        self.assertIsNone(check(quote))
+
+    async def test_reading_without_noticing_a_phrase_never_collects_it(self):
+        self.dialogue.config["personality_growth_v1"] = True
+        event = await self.wake()
+        await self.call_reader(event, "tieba_forum", forum="天文")
+        await self.call_reader(event, "tieba_thread", thread="1234")
+        await self.finish(event, {})
+        self.assertNotIn("wording", self.plugin.growth_world_actions())
+
+    async def test_public_post_contact_details_are_not_saved_as_speech(self):
+        self.dialogue.config["personality_growth_v1"] = True
+        quote = "来找我玩，QQ号1234567"
+        self.fetch.side_effect = [LISTING, pages.MODERN.replace("阴影画得很清楚。", quote)]
+        event = await self.wake()
+        await self.call_reader(event, "tieba_forum", forum="天文")
+        await self.call_reader(event, "tieba_thread", thread="1234")
+        await self.finish(event, {"noticed_wording": {"post": pages.POST, "quote": quote}})
+        self.assertNotIn("wording", self.plugin.growth_world_actions())
+        self.assertNotIn(quote, self.plugin.path.read_text(encoding="utf-8"))
 
     async def test_real_read_optional_quiet_and_seen_after_restart(self):
         event = await self.wake()

@@ -7,7 +7,7 @@ import time
 
 from astrbot.api import logger
 
-from . import board, heartbeat_pace
+from . import board, growth_actions, heartbeat_pace
 from .core import BEIJING, heartbeat_prompt, in_quiet_hours
 from .heartbeat_notes import HeartbeatNotes
 from .heartbeat_world import leisure_time, overview_text
@@ -333,7 +333,6 @@ class HeartbeatTasks:
         turn = self._heartbeat_turn(event)
         if not turn:
             return
-        turn.finished = True
         valid = event.get_extra("dafeiyu_generation_valid") or event.get_extra("fishworld_heartbeat_standalone_valid")
         choice = event.get_extra(CHOICE, {}) if valid else {}
         if accepted and not event.get_extra("dafeiyu_generation_framing_recovered"):
@@ -342,6 +341,10 @@ class HeartbeatTasks:
             record = self.store.data["heartbeat"]
             record.update(p0_seen=turn.p0_keys, p0_seen_at=at)
             heartbeat_pace.choose(record, choice or {}, snapshot["result"], at, turn.last_action)
+            witness = event.get_extra("fishworld_witnessed_wording")
+            if callable(witness) and (sample := witness((choice or {}).get("noticed_wording"))):
+                growth_actions.remember_wording(self.store.data, *sample, at)
+        turn.finished = True
         if event.get_extra("fishworld_heartbeat_standalone_valid"):
             self._remember_standalone_feelings(event, turn, choice.get("feelings"))
         completed = None

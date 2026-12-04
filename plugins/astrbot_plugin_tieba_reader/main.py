@@ -7,7 +7,7 @@ from astrbot.api.star import Context, Star
 
 from .pages import TiebaError
 from .reader import Reader
-from .heartbeat import ABOUT_POST, HeartbeatBrowse, OPTION, SESSION, TOOLS
+from .heartbeat import ABOUT_POST, HeartbeatBrowse, OPTION, SESSION, TOOLS, WORDING_OPTION
 
 
 class TiebaReader(Star):
@@ -27,6 +27,9 @@ class TiebaReader(Star):
             event.set_extra("fishworld_tieba_share_text", session.share_text)
         session.enabled = {t.name for t in selected if t.active} == set(TOOLS)
         if session.history() is not None:
+            if session.learns_wording():
+                event.set_extra("fishworld_witnessed_wording", session.witnessed_wording)
+                return OPTION + WORDING_OPTION
             return OPTION
         session.enabled = False
         if selected:
