@@ -261,6 +261,8 @@ def compact(view, focus):
     result = {k:view[k] for k in ("time", "kind", "text") if view.get(k)}
     if view.get("waiting_for"):
         result["当前行程"] = transit_scene.waiting_text(view)
+    elif view.get("leg"):
+        result["当前行程"] = view["leg"]
     if focus in ("trip_time","home_time") and progress.arrival_time(view,focus) is not None:
         result["arrive"] = view["arrive"]
     if focus not in ("place", "trip_time", "home_time"):
@@ -315,10 +317,17 @@ async def past_ride(plugin, event, check, text):
 
 
 async def wording(plugin, event, text):
+    from . import photo_reply, world_observation, world_prefetch
     checked = await _verified_wording(plugin, event, text)
     checked = action_continuity.companion_wording(plugin, event, checked)
     checked = action_continuity.speech_wording(plugin, event, checked)
-    return await action_continuity.order_wording(plugin,event,checked)
+    checked = await action_continuity.order_wording(plugin,event,checked)
+    question = getattr(event, "message_str", "")
+    if (event.is_private_chat() and not event.get_extra("fishworld_wake_id")
+            and world_observation.asks_body_status(question)):
+        row = world_prefetch.latest(plugin, event) or {}
+        return world_observation.body_wording(question, checked, row.get("result"))
+    return photo_reply.shot_wording(event, checked)
 
 
 async def _verified_wording(plugin, event, text):

@@ -51,7 +51,7 @@ python scripts/install_plugins.py --target /path/to/AstrBot/data/plugins --ident
 
 ### 导出诊断日志
 
-采集器写完 ZIP 后，在交付前运行以下命令，分享生成的第二个文件。脚本会遮盖 NapCat WebUI 令牌和面板链接中的同一凭据，保留图片原始字节，并更新包内清单的日志摘要与遮盖计数。
+将以下命令接在采集器写完原始 ZIP 之后，成功后再交付第二个文件。脚本会遮盖 NapCat WebUI 启动行、面板链接及其他日志里的同一凭据，保留图片原始字节，并同步更新新版「日志清单.json」或旧版「打包清单.json」中的字节数、SHA-256 和遮盖计数。
 
 ```bash
 python3 scripts/redact_log_bundle.py "听澜-诊断.zip" "听澜-诊断-已遮盖.zip"

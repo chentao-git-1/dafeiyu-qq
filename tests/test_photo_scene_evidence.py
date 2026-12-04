@@ -1,12 +1,15 @@
 """A work photo should receive a real activity without requiring another lookup or a selfie."""
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, main
 from unittest.mock import AsyncMock, patch
+from PIL import Image
 
 import test_fishworld_followthrough as native
-from data.plugins.dafeiyu_dialogue import fact_check
+from data.plugins.dafeiyu_dialogue import fact_check, photo_reply, transit_scene
+from data.plugins.astrbot_plugin_dafeiyu_draw.scene_check import compare_frame
 from data.plugins.dafeiyu_dialogue.wardrobe import photo_intent, portrait_prompt
 from data.plugins.dafeiyu_dialogue.world_observation import SHANGHAI
 from data.plugins.dafeiyu_dialogue.world_receipts import ledger_for
@@ -35,6 +38,99 @@ class PhotoSceneEvidence(IsolatedAsyncioTestCase):
         self.enterContext(patch.object(world, "view", side_effect=lambda: dict(snapshot, where=where,
             time=datetime.fromtimestamp(clock.return_value, SHANGHAI).isoformat())))
         return app, world, clock, where
+
+    async def test_walk_transfer_and_new_taxi_share_one_grounded_scene(self):
+        app, _, world = native.app(self.root)
+        app.root = self.root
+        def at(h, m):
+            return datetime(2026, 12, 4, h, m, tzinfo=SHANGHAI)
+        clock = self.enterContext(patch("time.time", return_value=at(18, 48).timestamp()))
+        tool = native.NS(name="world_go", mcp_server_name="fish-world")
+        receipt = ("好的。18:49 出发：步行到西街站（9 分钟，走西街） → 19:02 坐 12 路到东街站 → "
+                   "步行到小区（15 分钟，走公园路），19:27 到家。车费 2 贝，还剩 80 贝。")
+        ledger = ledger_for(app)
+        ledger.observe(app.context, native.Event("回家"), tool, {"place":"home","by":"bus"}, receipt, False, clock.return_value)
+        where = {"kind":"trip", "text":"去家的路上，19:27 到", "to":{"id":"home","name":"家"}}
+        snapshot = world.view()
+        self.enterContext(patch.object(world, "view", side_effect=lambda: dict(snapshot, where=where,
+            time=datetime.fromtimestamp(clock.return_value, SHANGHAI).isoformat())))
+        clock.return_value = at(18, 50).timestamp()
+        event, req = await native.prepare(app, world, "看看你")
+        await fact_check.prepare(app, event, req, {"text":"看看你"})
+        corrected = await fact_check.wording(app, event, "我骑车回家啦。公交上拍的。")
+        self.assertIn("步行", corrected)
+        self.assertNotIn("公交上", corrected)
+        self.assertNotIn("骑车", corrected)
+        worn, _ = await app.photo_before_draw(event)
+        prompt = portrait_prompt("公交车里，车厢灯下，床上的书", worn)
+        self.assertIn("步行", prompt)
+        self.assertNotIn("车厢", prompt)
+        await app.photo_after_draw(event, False)
+        clock.return_value = at(18, 58).timestamp()
+        event, req = await native.prepare(app, world, "你下车了吗？")
+        await fact_check.prepare(app, event, req, {"text":"你下车了吗？"})
+        self.assertIn("等公交车", await fact_check.wording(app, event, "我刚下了公交车。"))
+        ledger.observe(app.context, event, tool, {"place":"home","by":"taxi"},
+            "好的。19:05 出发：打车到家（8 分钟），19:13 到家。车费 8 贝，还剩 72 贝。", False, at(18,59).timestamp())
+        clock.return_value = at(19, 1).timestamp()
+        state = transit_scene.with_departure(app, event, {"kind":"trip","text":"去家的路上，19:13 到","to":"home"}, clock.return_value)
+        self.assertEqual(state["waiting_for"], "出租车")
+        self.assertNotIn("before_boarding", state)
+
+    async def test_spontaneous_shot_uses_native_outfit_and_mismatched_pixels_never_send(self):
+        app, _, world = native.app(self.root)
+        app.root = self.root
+        world.now = lambda: (datetime.now(SHANGHAI).strftime("%m-%d 周五 %H:%M")
+                             + " · 晴 3°C\n你在：便利店\n穿着：格子棉布睡衣和拖鞋")
+        event, _ = await native.prepare(app, world, "自动", auto=True)
+        drawer = native.draw_fixture(app, self.root)
+        gen = AsyncMock(return_value=(b"generated data", ".jpg", (32,32)))
+        verifier = AsyncMock(return_value="mismatch")
+        with patch.object(native.drawing, "generate", gen), patch.object(native.drawing, "compare_frame", verifier):
+            result = await native.drawing.DafeiyuDraw.draw_tool(drawer, event, "便利店里，这里换成雾蓝色薄毛衣配米色阔腿裤")
+            self.assertIn("没发", result)
+            self.assertFalse(event.sent)
+            self.assertFalse(app.active_portraits)
+            self.assertIn("格子棉布睡衣", gen.await_args.args[1])
+            self.assertIn("便利店", gen.await_args.args[1])
+            self.assertNotIn("雾蓝色薄毛衣", gen.await_args.args[1])
+            self.assertEqual(verifier.await_args.args[2], b"generated data")
+            self.assertIn("没发", photo_reply.shot_wording(event, "图发过去啦！公交上拍的。"))
+            await native.drawing.DafeiyuDraw.draw_tool(drawer, event, "再拍")
+            gen.assert_awaited_once()
+        event.set_extra("dafeiyu_photo_withheld", False)
+        event.set_extra("dafeiyu_image_result", {"delivery":"sent"})
+        self.assertEqual(photo_reply.shot_wording(event, "公交上拍的。到家再聊。"), "到家再聊。")
+
+    async def test_in_transit_photo_needs_a_visible_match_before_delivery(self):
+        app, world, _, _ = self.booked_trip()
+        drawer = native.draw_fixture(app, self.root)
+        generated = AsyncMock(return_value=(b"fixture frame", ".jpg", (16, 16)))
+        with patch.object(native.drawing, "generate", generated), patch.object(native.drawing, "compare_frame",
+                AsyncMock(side_effect=["unknown", "match"])):
+            first, _ = await native.prepare(app, world, "看看你")
+            held = await native.drawing.DafeiyuDraw.draw_tool(drawer, first, "此刻的近景")
+            self.assertIn("先不发", held)
+            self.assertFalse(first.sent)
+            self.assertFalse(first.get_extra("dafeiyu_image_result"))
+            second, _ = await native.prepare(app, world, "看看你")
+            await native.drawing.DafeiyuDraw.draw_tool(drawer, second, "此刻的近景")
+            self.assertEqual(second.get_extra("dafeiyu_image_result")["delivery"], "sent")
+            self.assertEqual(len(second.sent), 1)
+            self.assertEqual(generated.await_count, 2)
+
+    async def test_frame_verifier_uses_only_the_configured_provider_and_actual_pixels(self):
+        image = BytesIO()
+        Image.new("RGB", (32, 32)).save(image, format="PNG")
+        provider = native.NS(text_chat=AsyncMock(return_value=native.NS(completion_text="mismatch")))
+        cfg = {"provider_settings":{"default_image_caption_provider_id":"vision"}}
+        context = native.NS(get_config=lambda origin:cfg, get_provider_by_id=lambda name:provider)
+        outcome = await compare_frame(context, "private", image.getvalue(), {"photo_place":"路上（步行）"})
+        self.assertEqual(outcome, "mismatch")
+        self.assertTrue(provider.text_chat.await_args.kwargs["image_urls"][0].startswith("data:image/jpeg;base64,"))
+        cfg.clear()
+        self.assertEqual(await compare_frame(context, "private", image.getvalue(), {"photo_place":"家"}), "unknown")
+        provider.text_chat.assert_awaited_once()
 
     async def test_departure_receipt_grounds_both_actual_camera_prompt_and_qq_wording(self):
         app, world, _, _ = self.booked_trip()

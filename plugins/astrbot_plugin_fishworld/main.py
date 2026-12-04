@@ -626,8 +626,10 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
 
     @filter.on_llm_request(priority=-sys.maxsize - 101)
     async def heartbeat_admit(self, event, request):
+        from .heartbeat_travel import attach_departure_check
         snapshot = event.get_extra("fishworld_heartbeat_snapshot")
         if snapshot is None:
+            attach_departure_check(self, event, request)
             self.instant_activities.attach(event, request)
             self.board_game.attach(event, request)
             return
@@ -668,8 +670,9 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
         elif not attached:
             self._stop_heartbeat(event, snapshot)
             return
-        from .heartbeat_travel import attach_travel_guard
+        from .heartbeat_travel import attach_departure_check, attach_travel_guard
         attach_travel_guard(self, event, request)
+        attach_departure_check(self, event, request)
         self.instant_activities.attach(event, request)
         self.board_game.attach(event, request)
         previous = getattr(request, "_fishworld_personal_context", "")
@@ -754,10 +757,14 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
 
     @filter.on_llm_tool_respond()
     async def heartbeat_receipt(self, event, tool, arguments, result):
-        if (getattr(tool, "name", "") == "world_now" and getattr(tool, "mcp_server_name", None) == "fish-world"
-                and (raw := heartbeat_scheduler.overview_text(result))):
-            position = board.current_turn(raw)
-            event.set_extra(board.VIEW, position.key if position else "")
+        if getattr(tool, "mcp_server_name", None) == "fish-world":
+            name = getattr(tool, "name", "")
+            if name == "world_now" and (raw := heartbeat_scheduler.overview_text(result)):
+                position = board.current_turn(raw)
+                event.set_extra(board.VIEW, position.key if position else "")
+                event.set_extra("fishworld_departure_overview", (self.follow_scope(event), raw.partition("\n\n")[0][:1800]))
+            elif (name == "world_update" and arguments.get("outfit") or name == "world_go" and arguments.get("by")):
+                event.set_extra("fishworld_departure_overview", (self.follow_scope(event), ""))
         snapshot = event.get_extra("fishworld_heartbeat_snapshot")
         if snapshot is None:
             return

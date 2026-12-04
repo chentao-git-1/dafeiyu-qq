@@ -14,14 +14,51 @@ BODY_QUESTION = re.compile(
     r"(?:(?P<feeling>[饿累困冷热])不(?P=feeling)|[饿累困冷热](?:了)?[吗么嘛]|是不是(?:有点|很)?[饿累困冷热]|"
     r"身体(?:怎么样|怎样|咋样|还?好[吗么]|舒服吗)|体感(?:如何|怎么样)|精力(?:如何|怎么样)|"
     r"有没有(?:哪里)?不舒服|(?:生病|不舒服|淋湿)(?:了)?吗)")
+BELLY = re.compile(r"(?:肚子|肠胃|胃)(?:还|又|有点|是不是|不是|有没有|现在|好像|一点|没|不)*"
+                   r"(?:舒服|难受|疼|痛|闹|没事|好点|好些|好了|怎么样|咋样)")
+OTHER_BODY = re.compile(r"(?:我|[他她]|爸爸|别人)(?:的|自己|现在|这会儿|有点|是不是|还|也|觉得|感觉)*(?:肚子|肠胃|胃|身体|[饿累困冷热])")
 VISIT_QUERY = re.compile(r"[?？]|什么|啥|怎么|怎样|多少|哪|谁|几次|有没|了吗|了没|是吗|真的|说清楚|记错")
 DAY_QUERY = re.compile(r"(?:今天|今早|刚才|刚刚|上午|下午|中午).{0,12}(?:买|做|去)|"
                        r"(?:买|做|去)(?:了|过|的)?(?:什么|啥|哪)")
 
 
 def asks_body_status(text):
-    return (isinstance(text, str) and not any(word in text for word in ("昨天", "那天", "上次", "之前", "明天", "要是", "如果"))
-            and bool(BODY_QUESTION.search(text)))
+    if not isinstance(text, str) or any(w in text for w in ("昨天", "那天", "上次", "之前", "明天", "要是", "如果")):
+        return False
+    for clause in re.split(r"[，,。！？!?；;\n]", re.sub(r'“[^”]*”|「[^」]*」|"[^"]*"', "", text)):
+        if OTHER_BODY.search(clause) or re.search(r"他问|她问|转述|小说|台词", clause):
+            continue
+        if BODY_QUESTION.search(clause) or (BELLY.search(clause) and re.search(
+                r"吗|么|嘛|呢|不疼|不痛|好点|好些|是不是|有没有|怎么样|咋样|检查", clause)):
+            return True
+    return False
+
+
+def personal_fields(raw):
+    lines = (raw or "").splitlines()
+    if not lines or not WORLD_TIME.fullmatch(lines[0].partition(" · ")[0].strip()):
+        return {}
+    fields = {}
+    for line in lines[1:32]:
+        if not line or line.startswith((">", "·")) or line.endswith(("：", ":")):
+            break
+        key, sep, value = line.partition("：")
+        if sep and key in ("你在", "在做", "同时", "穿着", "自行车", "身体"):
+            fields.setdefault(key, value.strip()[:900])
+    return fields if fields.get("你在") else {}
+
+
+def body_wording(question, draft, overview):
+    """Only the fish's own current body field can answer a disputed symptom."""
+    body = personal_fields(overview).get("身体")
+    if not body:
+        return "我这会儿还没查到自己的身体状态。"
+    if BELLY.search(question) and not OTHER_BODY.search(question):
+        symptoms = [part.strip() for part in body.split("·") if BELLY.search(part)]
+        if symptoms:
+            return "现在的感觉是" + "、".join(symptoms) + "。"
+        return "现在只看到" + body.replace(" · ", "、") + "。肚子还舒不舒服，我这会儿说不准。"
+    return draft
 
 
 def asks_current_detail(text):

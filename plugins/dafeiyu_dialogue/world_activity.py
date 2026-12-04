@@ -7,7 +7,7 @@ from dataclasses import replace
 
 from dafeiyu.dialogue.generation import _generation_object, parse_generation
 from .self_mood import PROPOSAL as MOOD_PROPOSAL, TURN as MOOD_TURN
-from .world_observation import binding_scope
+from .world_observation import binding_scope, personal_fields
 
 
 FLOW = "dafeiyu_world_activity"
@@ -39,7 +39,7 @@ def raw_text(result):
 
 
 def now_facts(text):
-    fields, wardrobe = {}, {}
+    fields, wardrobe = personal_fields(text), {}
     in_closet=False
     for line in str(text or "").splitlines():
         line=line.strip()
@@ -55,7 +55,7 @@ def now_facts(text):
                 continue
             in_closet=False
         label,sep,value=line.partition("：")
-        if sep and label in ("你在","在做","同时","穿着","自行车","今天到现在") and label not in fields:
+        if sep and label == "今天到现在" and label not in fields:
             fields[label]=value[:900]
     fields["wardrobe"]=wardrobe
     summary=fields.pop("今天到现在","")

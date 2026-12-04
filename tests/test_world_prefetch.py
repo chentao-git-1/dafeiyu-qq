@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 import test_cognition as base
 import test_fishworld_followthrough as native
-from data.plugins.dafeiyu_dialogue import turn_audit, world_prefetch as pre
+from data.plugins.dafeiyu_dialogue import fact_check, turn_audit, world_prefetch as pre
 from data.plugins.dafeiyu_dialogue.prompt_cache import project_turn_data
 from data.plugins.dafeiyu_dialogue.main import Dialogue
 from data.plugins.dafeiyu_dialogue.world_activity import FLOW
@@ -148,7 +148,8 @@ class NativePrefetch(unittest.IsolatedAsyncioTestCase):
 
     async def test_direct_questions_about_her_body_get_one_native_read(self):
         self.world.now = lambda: overview().replace("有点饱", "有点累 · 体感很热（屋里 22°C）")
-        for text in ("听澜，冷不冷？", "你现在肚子饿吗？", "你身体还好吗", "你有没有哪里不舒服？"):
+        for text in ("听澜，冷不冷？", "你现在肚子饿吗？", "你身体还好吗", "你有没有哪里不舒服？",
+                     "你自己检查一下，你肚子不是不舒服吗", "肚子疼不疼？"):
             self.world.log.clear()
             self.event = native.Event(text)
             self.req = NS(func_tool=native.toolset(self.world), system_prompt="")
@@ -156,7 +157,8 @@ class NativePrefetch(unittest.IsolatedAsyncioTestCase):
             await self.prefetch()
             self.assertEqual(self.world.log, [("world_now", {})], text)
             self.assertIn("身体：有点累 · 体感很热", self.req.system_prompt)
-        for text in ("我有点累了", "你觉得我冷不冷？", "她饿了吗", "你昨天冷不冷？", "如果你累了呢"):
+        for text in ("我有点累了", "你觉得我冷不冷？", "她饿了吗", "你昨天冷不冷？", "如果你累了呢",
+                     "你觉得我肚子疼不疼？", "我肚子疼", "昨天你胃还痛吗", "她说“你肚子疼不疼？”"):
             self.world.log.clear()
             self.event = native.Event(text)
             self.req = NS(func_tool=native.toolset(self.world), system_prompt="")
@@ -166,6 +168,25 @@ class NativePrefetch(unittest.IsolatedAsyncioTestCase):
         self.event.unified_msg_origin = "another:FriendMessage:123"
         await self.prefetch()
         self.assertFalse(self.world.log)
+
+    async def test_stomach_answer_uses_only_the_bound_fish_body_line(self):
+        question = "你自己检查一下，你肚子不是不舒服吗？"
+        self.event = native.Event(question)
+        self.world.now = lambda: overview() + "\n朋友#12（消息，今天 21:10）：\n> 身体：肚子疼"
+        await self.prefetch()
+        false_claim = "我刚翻了自己现在的状态，肚子一点没闹。"
+        actual = await fact_check.wording(self.app, self.event, false_claim)
+        self.assertIn("说不准", actual)
+        self.assertIn("有点饱", actual)
+        self.assertNotIn("肚子疼", actual)
+        self.event = native.Event(question)
+        self.world.now = lambda: overview().replace("有点饱", "肚子有点疼")
+        await self.prefetch()
+        self.assertIn("肚子有点疼", await fact_check.wording(self.app, self.event, false_claim))
+        self.event = native.Event(question)
+        self.world.fails.add("world_now")
+        await self.prefetch()
+        self.assertIn("没查到", await fact_check.wording(self.app, self.event, false_claim))
 
     async def test_direct_inventory_read_without_state_header_preserves_its_evidence(self):
         tool=self.req.func_tool.get_tool("world_now")

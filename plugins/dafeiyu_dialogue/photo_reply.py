@@ -212,6 +212,27 @@ def confirmed_image(event):
             and not any(r.get("text") for r in replies))
 
 
+def shot_wording(event, text):
+    if not event.get_extra("dafeiyu_shutter_scene") or not text:
+        return text
+    withheld = event.get_extra("dafeiyu_photo_withheld")
+    if not withheld and (event.get_extra("dafeiyu_image_result") or {}).get("delivery") != "sent":
+        return text
+    # The receipt proves delivery. Even a matching frame doesn't prove every
+    # detail in the generation prompt or turn the drawing into a camera receipt.
+    caption = re.compile(r"(?:这张|图里|照片里|画面里|镜头里).{0,32}(?:拍|照|有|能看|是|穿|坐|躺)|"
+                         r"(?:公交车?|车厢|出租车|地铁|床|店|家|路|窗|站)(?:里|上|边|内|外|旁)?(?:[刚随现]手?)?拍的")
+    parts = re.findall(r"[^。！？!?\n]+[。！？!?\n]*", text)
+    kept = [part for part in parts if not caption.search(part) and not (withheld and
+            re.search(r"(?:照[片照]|相片|图).{0,8}发|发.{0,5}(?:图|照片)|发(?:给你|过去|出去|好)[了啦]", part)
+            and not re.search(r"没|先不|别|等", part))]
+    if len(kept) == len(parts):
+        return text
+    if withheld:
+        return "刚弄的那张没核实好，我先没发。" + "".join(kept).strip()
+    return "".join(kept).strip() or "图发过去啦。"
+
+
 def save_image(event, run_context):
     if not confirmed_image(event) or not event.get_extra("dafeiyu_generation_delivery_only"):return
     from astrbot.core.agent.message import Message

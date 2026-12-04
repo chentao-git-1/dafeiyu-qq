@@ -25,6 +25,7 @@ from dafeiyu.media.drawing.framing import PHOTO_POLICY, image_facts
 from dafeiyu.dialogue.action_facts import record_action
 from .photo_reference import FACE_SHEET, candid_scene, choose_view, face_in_frame, free_view, photo_input
 from .photo_output import SQUARE, output_size, space_image
+from .scene_check import compare_frame
 
 
 class DafeiyuDraw(Star):
@@ -263,6 +264,13 @@ class DafeiyuDraw(Star):
                     **({"size": size} if size != SQUARE else {}),
                 )
                 phase = 'image_ready'
+                scene = event.get_extra("dafeiyu_shutter_scene")
+                if scene:
+                    verdict = await compare_frame(self.context, event.unified_msg_origin, raw, scene)
+                    if verdict == "mismatch" or (scene.get("travel") and verdict != "match"):
+                        event.set_extra("dafeiyu_photo_withheld", True)
+                        return ("这张图和现在的取景不符，没发出去。" if verdict == "mismatch"
+                                else "这张路上的照片没能核实画面，先不发了。")
                 path = self.image_dir / ("drawing-" + tag + uuid.uuid4().hex + suffix)
                 descriptor = os.open(
                     str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
@@ -284,8 +292,12 @@ class DafeiyuDraw(Star):
                     if not check:
                         path.unlink(missing_ok=True)
                         return "这张照片发送前未能核实约定。"
-                    _,reason=await check(event,sending=True)
+                    latest,reason=await check(event,sending=True)
+                    if scene and latest and (latest.get("look") != scene.get("look") or
+                            (scene.get("travel") or latest.get("travel")) and latest.get("photo_place") != scene.get("photo_place")):
+                        reason = "取景时的穿着或行程已经变化，这张先不发了。"
                     if reason:
+                        event.set_extra("dafeiyu_photo_withheld", True)
                         path.unlink(missing_ok=True)
                         return reason
                 phase = 'sending'
@@ -377,7 +389,12 @@ class DafeiyuDraw(Star):
         flow=event.get_extra("dafeiyu_world_activity") or {}
         wardrobe=None;controller=None
         unrelated_artwork=(flow.get("auto") and presentation=="artwork")
-        if not unrelated_artwork and (flow.get("intent") or flow.get("resume") or flow.get("cancelled")):
+        current_shot = (flow and not (flow.get("intent") or flow.get("resume")) and presentation != "artwork"
+                        and (flow.get("auto") or not re.search(r"想象|假设|假如|如果|梦里|画成|插画|昨[天晚]|以前|回忆|上次",
+                                                            event.message_str or "")))
+        if current_shot:
+            event.set_extra("dafeiyu_current_life_shot", True)
+        if not unrelated_artwork and (flow.get("intent") or flow.get("resume") or flow.get("cancelled") or current_shot):
             entry=self.context.get_registered_star("dafeiyu_dialogue")
             controller=getattr(entry,"star_cls",None) if getattr(entry,"activated",False) else None
             if not controller or not hasattr(controller,"photo_before_draw"):
@@ -385,6 +402,7 @@ class DafeiyuDraw(Star):
             wardrobe,reason=await controller.photo_before_draw(event)
             if reason:return reason
             event.set_extra("dafeiyu_verified_photo",True)
+            event.set_extra("dafeiyu_shutter_scene",wardrobe)
         event.set_extra("dafeiyu_draw_tool_called", True)
         result = "这次画图没有完成，先停在这里，没有自动重画。"
         try:
