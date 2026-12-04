@@ -129,6 +129,27 @@ def sleeping(result):
     return False
 
 
+def leisure_time(result):
+    """Use only the fish's own live fields to decide if her hands are free."""
+    raw = overview_text(result)
+    if not raw or sleeping(result) or unread(result):
+        return False
+    for line in raw.splitlines()[1:32]:
+        if not line or line.endswith(("：", ":")) or line.startswith(("· ", "> ")):
+            break
+        name, _, value = line.partition("：")
+        if name == "你在" and re.search(r"的路上|赴约|刚(?:睡?醒|起床)", value):
+            return False
+        if name in ("在做", "同时"):
+            for task in value.split("、"):
+                label = re.split(r"[（(]", task, 1)[0].strip()
+                if not re.fullmatch(r"(?:无事?|没有|没在做什么|空闲|闲着|休息|发呆|等(?:饭|餐|外卖)|等饭煮好|晒太阳|"
+                                    r"(?:电饭[锅煲])?(?:煮|焖)(?:白?米)?饭|洗衣机洗衣(?:服)?)?", label):
+                    return False
+    return not any(re.search(r"(?:很|非常)[冷热饿困累冻]|[冻热饿困累][死坏]了?|肚子疼|身体不舒服", need)
+                   for need in body_needs(result) or ())
+
+
 def unread_rows(result):
     """Keep attributed speech together with its native timestamp and channel."""
     lines = overview_text(result).splitlines()

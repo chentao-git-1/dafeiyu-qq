@@ -1,5 +1,5 @@
 name: astrbot_plugin_tieba_reader
 display_name: 听澜逛贴吧
 desc: 浏览指定贴吧的公开帖子，读取楼主正文、可见回复和原帖链接。
-version: 1.0.1
+version: 1.1.0
 author: Local

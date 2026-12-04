@@ -7,10 +7,10 @@ import time
 
 from astrbot.api import logger
 
-from . import heartbeat_pace
-from .core import BEIJING, heartbeat_prompt
+from . import board, heartbeat_pace
+from .core import BEIJING, heartbeat_prompt, in_quiet_hours
 from .heartbeat_notes import HeartbeatNotes
-from .heartbeat_world import overview_text
+from .heartbeat_world import leisure_time, overview_text
 from .self_mood import MAX_TURN_FEELINGS, TONES, audience, mood_view, number
 
 
@@ -51,6 +51,7 @@ class HeartbeatTurn:
     receipts: list = field(default_factory=list)
     finished: bool = False
     mood_sources: dict = field(default_factory=dict)
+    free_to_browse: bool = False
 
 
 def tool_receipt(tool, arguments, result):
@@ -193,7 +194,8 @@ class HeartbeatTasks:
         binding = self.store.data["binding"]
         turn = HeartbeatTurn(self._heartbeat_notes(binding), (binding["umo"], self.store.data["key_hash"]),
                              event.get_extra("fishworld_wake_id"), {r["id"]: r["text"] for r in tasks},
-                             p0_keys=[r["p0_key"] for r in tasks if "p0_key" in r])
+                             p0_keys=[r["p0_key"] for r in tasks if "p0_key" in r],
+                             free_to_browse=leisure_time(result))
         for signal in event.get_extra("fishworld_completion_signals", []) or ():
             if signal.get("kind") in ("done", "arrive") and isinstance(signal.get("text"), str):
                 turn.receipts.append(Receipt(signal["text"], signal["kind"]))
@@ -217,6 +219,25 @@ class HeartbeatTasks:
                 or self.store.data.get("paused") or event.get_extra("dafeiyu_semantic_forgetting")):
             return None
         return turn
+
+    def heartbeat_browse_history(self, event, *, opened=None):
+        """Recent public thread IDs for this binding, while this idle turn is still eligible."""
+        snapshot = event.get_extra("fishworld_heartbeat_snapshot")
+        turn = self._heartbeat_turn(event)
+        if (not snapshot or not turn or not turn.free_to_browse or turn.last_action
+                or not event.get_extra("fishworld_idle_turn") or event.get_extra("fishworld_board_offered") or event.get_extra(board.VIEW)
+                or not self._heartbeat_current(event, snapshot)):
+            return None
+        record = self.store.data["heartbeat"]
+        now = time.time()
+        if (any(due is None or due <= now + heartbeat_pace.INTERVAL for due in record.get("p0", {}).values())
+                or in_quiet_hours(self.config.get("quiet_start", ""), self.config.get("quiet_end", ""), now)):
+            return None
+        history = record.get("tieba_seen", [])
+        if opened and opened not in history:
+            record["tieba_seen"] = [*history[-31:], opened]
+            self._save()
+        return tuple(record.get("tieba_seen", ()))
 
     def standalone_mood_section(self, event):
         turn = self._heartbeat_turn(event)
@@ -267,6 +288,12 @@ class HeartbeatTasks:
     def heartbeat_observe(self, event, tool, arguments, result):
         turn = self._heartbeat_turn(event)
         if turn:
+            if getattr(tool, "mcp_server_name", None) == "fish-world":
+                if tool.name == "world_now" and (not arguments or overview_text(result)):
+                    turn.free_to_browse = leisure_time(result)
+                elif ((tool.name == "world_go" and arguments.get("by"))
+                      or (tool.name == "world_do" and arguments.get("id"))):
+                    turn.free_to_browse = False
             receipt = tool_receipt(tool, arguments, result)
             if receipt and receipt.kind in ("progress", "arrive", "done"):
                 turn.last_action = receipt.kind
@@ -294,6 +321,11 @@ class HeartbeatTasks:
         event.set_extra("fishworld_heartbeat_standalone_valid", True)
         reply = obj.get("owner_reply")
         if isinstance(reply, str) and 0 < len(reply.strip()) <= 600 and not event.get_extra("dafeiyu_confirmed_delivery"):
+            prepare = event.get_extra("fishworld_tieba_share_text")
+            if prepare:
+                reply = prepare(reply)
+                if not reply or len(reply) > 600:
+                    return
             response.completion_text = reply.strip()
             event.set_extra("dafeiyu_world_share_final", True)
 
@@ -326,6 +358,8 @@ class HeartbeatTasks:
                     and len(add["text"].splitlines()) == 1 and "<!--" not in add["text"]):
                 turn.notes.add(add["priority"], add["text"], occasion=turn.wake)
             summary = " ".join(r.text[:160] for r in turn.receipts[-2:])
+            if url := event.get_extra("fishworld_tieba_last_read"):
+                summary = (summary + " 读了贴吧原帖 " + url + "。").strip()
             if not summary:
                 rest = (choice or {}).get("summary") == "不动" or (valid and event.get_extra("fishworld_heartbeat_resting"))
                 summary = "不动。" if rest else "查看了世界，本轮没有新的行动回执。"
