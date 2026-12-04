@@ -156,7 +156,12 @@ def begin(plugin,event,source):
     if mem is None or mem.identity != identity:
         mem = plugin.world_action_memory = ActionMemory(plugin,identity)
     order = owner_orders.capture(plugin,event,source.get("text"))
-    mem.recent_activity.signals(recent_activity.genuine_signals(event),time.time())
+    signals = recent_activity.genuine_signals(event)
+    now = time.time()
+    mem.recent_activity.signals(signals, now)
+    if signals:
+        from .world_receipts import ledger_for
+        ledger_for(plugin).meal_signals(plugin.context, event, signals, now)
     event.set_extra(KEY,dict(memory=mem, revision=mem.revision, order=order, human=str(source.get("text") or ""),
                              previous=str(source.get("previous_text") or ""), auto=bool(event.get_extra("fishworld_wake_id")),
                              said={}, checked=None))
@@ -184,6 +189,7 @@ def observe(plugin,event,tool,result,arguments=None):
         text=raw_text(result)
         now=time.time()
         if not failed(result) and mem.see_now(text,now):
+            owner_orders.finish_cancelled_trip(event, turn, mem.view, now)
             menu=NativeMenu(text,full=(arguments or {}).get("full") is True)
             record_body(turn,menu,mem.view)
             turn["menu"]=(mem.revision,now,menu,set())
@@ -430,6 +436,12 @@ async def dispatch(plugin, event, turn, tool, context, args):
     mark = turn.get("order")
     if owner_orders.blocked(mark,kind) and not (turn.get("managed",{}).get("context") is context and mark[2] == kind):
         return local_note("本人刚叫停了这件事，这次没有发出新动作。之前已开始的活动要看现状。")
+    if kind == "travel" and mark and args.get("by"):
+        replacement = turn.get("travel_mode") or mark[0].replacement
+        if replacement:
+            turn["travel_mode"] = replacement
+            if args["by"] != replacement:
+                return local_note("本人已经改选了出行方式，这次没有按另一种方式下单。")
     managed = turn.get("managed")
     if managed and tool.name == "world_do":
         if managed.get("context") is not context or managed.get("action") != action or managed.get("rev") != mem.revision:
@@ -652,6 +664,9 @@ async def execute(plugin,event,turn,tool,context,/,**args):
             raw=raw_text(reply)
             if tool.name=="world_go" and args.get("by") and re.match(r"^好的[。，].{0,25}出发",raw):
                 mem.recent_activity.save(None)
+                mark = turn.get("order")
+                if mark and mark[1] >= mark[0].stopped.get("travel", -1) and mark[0].replacement == args["by"]:
+                    mark[0].replacement = ""
             mem.view.footer(raw,time.time())
             if tool.name=="world_do" and isinstance(args.get("id"),str) and not ADDITIVE.match(args["id"]):
                 known=re.match(r"^\[E_RULE\]\s*你已经在(.{1,60}?)了[，,。]",raw)

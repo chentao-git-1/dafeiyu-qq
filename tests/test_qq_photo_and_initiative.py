@@ -5,11 +5,12 @@ import json
 from pathlib import Path
 import unittest
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import test_cognition as base
 from data.plugins.astrbot_plugin_fishworld.core import wake_prompt
 from data.plugins.dafeiyu_companion import conversation_evidence as speakers
+from data.plugins.dafeiyu_companion import spontaneous
 from data.plugins.dafeiyu_dialogue import photo_reply
 from data.plugins.dafeiyu_dialogue.provider_contract import ProviderContracts
 from astrbot.core.agent.message import Message,AssistantMessageSegment,ToolCallMessageSegment
@@ -175,6 +176,29 @@ class NativeQueue(unittest.IsolatedAsyncioTestCase):
 
 
 class ConversationOwner(unittest.IsolatedAsyncioTestCase):
+    async def test_bad_reviewer_results_fall_back_then_recover_without_bypassing_review(self):
+        engine = spontaneous.InitiativeEngine(NS(context=None), None)
+        engine.review_provider = "dedicated"
+        controller = NS(metered_provider=lambda provider, kind: provider)
+        responses = iter([ValueError(), ValueError(), False, True])
+        async def review(provider, *args):
+            if provider == "session":
+                return False
+            result = next(responses)
+            if isinstance(result, Exception):
+                raise result
+            return result
+        with (patch.object(spontaneous, "review_initiative", side_effect=review) as judge,
+              patch.object(spontaneous, "time", Mock(monotonic=Mock(return_value=1000))) as clock):
+            for _ in range(3):
+                self.assertFalse(await engine.review("session", {}, "一条草稿", [], [], controller))
+            self.assertEqual([call.args[0] for call in judge.await_args_list],
+                             ["dedicated", "session", "dedicated", "session", "session"])
+            clock.monotonic.return_value += 601
+            self.assertFalse(await engine.review("session", {}, "另一条草稿", [], [], controller))
+            self.assertTrue(await engine.review("session", {}, "再一条草稿", [], [], controller))
+            self.assertEqual([call.args[0] for call in judge.await_args_list[-2:]], ["dedicated", "dedicated"])
+
     def source(self,human,reply):
         return dict(kind="conversation",id="conversation:abc",day="2026-11-25",evidence=human,
                     evidence_speaker="主人，对听澜说",tinglan_reply=reply)

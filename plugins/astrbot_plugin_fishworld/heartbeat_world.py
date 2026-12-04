@@ -17,6 +17,7 @@ MESSAGE = re.compile(r"[^#\s（）]{1,20}#\d{1,12}（(?:消息|当面|留言)[�
 MENU = re.compile(r"^[^>·（：\n]{1,50}（world_(?:do|go|update|find)\b[^）\n]*）[：:]$")
 EXCERPT_NOTICE = "〔本轮 world_now 节选，未列出的菜单与消息仍可按需查看。〕"
 EXCERPT_LIMIT = 3800
+OVERVIEW_TIMEOUT = 10
 COMFORTABLE = {"没感到饿", "不饿", "饱了", "有点饱", "精神不错", "精力充沛", "体感正合适"}
 DISCOMFORT = re.compile(r"(?:体感|肚子)?(有点|很|非常)?([冷热饿累困冻])(?:([死坏])了?|了)?")
 
@@ -206,7 +207,9 @@ async def read_overview(plugin, binding, *, full=False):
         if not isinstance(tool, MCPTool) or tool.mcp_server_name != "fish-world" or not tool.active:
             return None
         arguments = {"full": True} if full else {}
-        result = await asyncio.wait_for(tool.call(ContextWrapper(context=None, tool_call_timeout=5), **arguments), 5)
+        result = await asyncio.wait_for(
+            tool.call(ContextWrapper(context=None, tool_call_timeout=OVERVIEW_TIMEOUT), **arguments),
+            timeout=OVERVIEW_TIMEOUT)
     except Exception as exc:
         logger.warning("[鱼世界] 心跳读取 world_now 失败（%s）", type(exc).__name__)
         return None

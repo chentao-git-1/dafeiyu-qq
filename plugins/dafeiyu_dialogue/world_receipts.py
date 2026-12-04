@@ -10,7 +10,7 @@ import sqlite3
 from astrbot.api import logger
 
 from .world_observation import SHANGHAI, binding_scope
-from . import world_expenses
+from . import meal_receipts, world_expenses
 
 TTL = 30 * 60
 ITEM = r'[\w·（）() -]{1,36}?'
@@ -29,7 +29,7 @@ OUTCOMES = (
     ('cancel', re.compile(r'(?:已取消订单|订单已取消)[：:]\s*[「“]?(?P<item>'+ITEM+r')[」”]?(?=[。，；！]|$)')),
 )
 COMMANDS = (('fridge-', 'store'), ('throw-', 'discard'), ('order-', 'order'))
-LABELS = {'store':'放进冰箱','discard':'扔掉','remove':'取出','order':'下单','cancel':'取消订单','operation':'世界操作','sleep':'开始睡觉'}
+LABELS = {'store':'放进冰箱','discard':'扔掉','remove':'取出','order':'下单','cancel':'取消订单','operation':'世界操作','sleep':'开始睡觉', **meal_receipts.LABELS}
 NATIVE_SLEEP_START = re.compile(r"(?:好的[，,]\s*)?你开始睡觉了[。！!]?$")
 SLEEP_FOOTER = re.compile(r"^—— 现在 ((?:[01]\d|2[0-3]):[0-5]\d) · [^\n]*在做：睡觉(?:$|[ ·（(])", re.M)
 CLAUSE = re.compile(r'[^，,。！？!?；;\n]+[，,。！？!?；;\n]*|[，,。！？!?；;\n]+')
@@ -384,6 +384,21 @@ class WorldReceipts:
         return [dict(时间=r.when,操作=r.command,实际结果=LABELS[r.action]+r.item)
                 for r in list(self.completed)[-6:]]
 
+    def meal_signals(self, context, event, signals, now):
+        if not self._bound(context, event, now):
+            return
+        for row in signals:
+            if not isinstance(row, dict) or row.get("kind") != "done" or type(row.get("t")) is not int:
+                continue
+            if not (now - TTL) * 1000 <= row["t"] <= now * 1000 or not isinstance(row.get("text"), str):
+                continue
+            result = meal_receipts.outcome(row["text"].strip())
+            if result:
+                at = row["t"] / 1000
+                when = datetime.fromtimestamp(at, SHANGHAI).isoformat(timespec="seconds")[:19]
+                if when[:10] == self.day:
+                    self._add(*result, "confirmed", at, when)
+
     def last_takeaway(self,context,event,now,command=None,place=None):
         """A payment identifies the dish and purchase time, never its present location."""
         if not self._bound(context,event,now):return None
@@ -424,7 +439,8 @@ class WorldReceipts:
         if self.rows and self.rows[-1] == entry:
             return self.rows[-1]
         self.rows.append(entry)
-        if status=='confirmed' and action in ('store','remove','discard','sleep') and command and when[:10]==self.day:
+        if status=='confirmed' and when[:10]==self.day and (action in meal_receipts.LABELS or
+                command and action in ('store','remove','discard','sleep')):
             if not any((r.action,r.item,r.when)==(action,item,when) for r in self.completed):
                 self.completed.append(entry)
                 self._journal(entry)
@@ -483,6 +499,8 @@ class WorldReceipts:
         day = str((args or {}).get('date') or local.date().isoformat()) if name=='world_history' else local.date().isoformat()
         if day != local.date().isoformat():
             return
+        if command and (started := meal_receipts.START.match(text.partition("\n")[0])):
+            self._add("meal_started", started[1], "confirmed", now, local.isoformat(timespec="seconds")[:19], command)
         if command:
             scope,acks=event.get_extra(TURN_ACKS,(None,{}))
             if scope!=self.scope:acks={}
@@ -625,6 +643,9 @@ class WorldReceipts:
             return text
         if CREATIVE.search(human):
             return text
+        if "吃" in text:
+            text = meal_receipts.wording(text, (r for r in self.completed
+                if r.action in meal_receipts.LABELS and 0 <= now - r.observed <= TTL))
         masked=QUOTED.sub(lambda m:' ' * len(m[0]),text)
         edits=[]
         unresolved=set()

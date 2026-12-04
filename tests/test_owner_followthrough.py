@@ -7,6 +7,7 @@ import test_autonomous_actions as base
 from data.plugins.dafeiyu_dialogue import action_continuity as action, fact_check, locker, owner_orders
 from data.plugins.dafeiyu_dialogue.main import Dialogue
 from data.plugins.dafeiyu_dialogue.photo_reply import capture_filter
+from data.plugins.dafeiyu_dialogue.world_receipts import ledger_for
 
 
 class OwnerActions(IsolatedAsyncioTestCase):
@@ -111,6 +112,112 @@ class OwnerActions(IsolatedAsyncioTestCase):
                 _,_,answer = await self.owner("不要再吃了")
             self.assertIn(expected,answer)
         self.assertEqual(self.world.calls,[("world_do",{"id":"end-meal"})]*2)
+
+    async def test_owner_cancels_taxi_while_waiting_without_paying_for_another_trip(self):
+        old, tools = self.turn("打车去药房", auto=False)
+        waiting = self.overview(place="去湾口药房的路上（等出租车），09:05 到")
+        with patch("data.plugins.dafeiyu_dialogue.world_outing.read_world", return_value=waiting):
+            for words in ("那别打车了，好像没了", "直接取消，不去了"):
+                _, _, answer = await self.owner(words)
+                self.assertIn("等出租车", answer)
+                self.assertNotIn("已经停了", answer)
+            current, _ = self.turn("那药还要买吗", auto=False)
+            self.assertIn("等出租车", await fact_check.wording(self.plugin, current, "打车单已经取消了。"))
+        later, request = self.turn("去把另一碗坏掉的大白饭扔了吧", auto=False)
+        for event, req in ((old, tools), (later, request)):
+            self.assertTrue(action.is_local(await self.call(event, req, "world_go", by="taxi", place="home")))
+        self.assertEqual(self.world.calls, [])
+        self.assertFalse(action.is_local(await self.call(later, request, "world_do", id="throw-dish-42")))
+        resume, request = self.turn("重新打车回家", auto=False)
+        self.assertFalse(action.is_local(await self.call(resume, request, "world_go", by="taxi", place="home")))
+        self.assertEqual([args for name, args in self.world.calls if name == "world_go"], [{"by":"taxi", "place":"home"}])
+
+    async def test_explicit_change_of_mode_only_dispatches_the_new_mode(self):
+        old, first = self.turn("打车回家", auto=False)
+        change, request = self.turn("别打车了，改坐公交回家", auto=False)
+        for event, req in ((old, first), (change, request)):
+            self.assertTrue(action.is_local(await self.call(event, req, "world_go", by="taxi", place="home")))
+        self.assertFalse(action.is_local(await self.call(change, request, "world_go", by="bus", place="home")))
+        self.assertEqual(self.world.calls, [("world_go", {"by":"bus", "place":"home"})])
+        self.assertFalse(action.is_local(await self.call(*self.turn("打车去车行", auto=False),
+                                                       "world_go", by="taxi", place="dealer")))
+        for words in ("她说「别打车了」", "要不别打车了？", "如果不去就别打车了", "取消订单"):
+            self.assertEqual(owner_orders.trip_instruction(words, False), (False, ""))
+        self.assertEqual(owner_orders.trip_instruction("别打车了，坐公交回家也太慢", False), (True, ""))
+
+    async def test_taxi_cancellation_needs_both_native_menu_and_updated_trip_state(self):
+        waiting = self.overview(place="在去湾口药房的路上（等出租车），09:05 到",
+                                menu="当前行程（world_do）：\n· 取消行程 cancel-trip")
+        self.world.do_result = "好的，行程已取消。"
+        for after, expected in ((waiting, "等出租车"), (self.overview(), "这趟行程已经停了")):
+            with patch("data.plugins.dafeiyu_dialogue.world_outing.read_world", side_effect=[waiting, after]):
+                _, _, answer = await self.owner("直接取消，不去了")
+            self.assertIn(expected, answer)
+        self.assertEqual(self.world.calls, [("world_do", {"id": "cancel-trip"})] * 2)
+
+    async def test_later_native_arrival_releases_only_the_cancelled_trip(self):
+        stopped_at = self.clock
+        self.turn("那别打车了，好像没了", auto=False)
+        stale, prior = self.turn("帮我把饭扔了", auto=False)
+        scope = stale.get_extra(action.KEY)["order"][0].scope
+
+        def heartbeat(where, at):
+            event, request = self.turn()
+            event.set_extra("fishworld_heartbeat_snapshot", {"at":at, "scope":scope, "wake_id":"wake"})
+            raw = base.Actions.snapshot(self, place=where)
+            action.observe(self.plugin, event, self.tools.get_tool("world_now"), base.native.result(raw))
+            return event, request
+
+        self.clock += 300
+        for where, at in (("家", stopped_at - 1), ("准备出发", self.clock), ("去药房的路上（等出租车）", self.clock)):
+            event, request = heartbeat(where, at)
+            self.assertTrue(action.is_local(await self.call(event, request, "world_go", by="taxi", place="home")))
+        self.clock += 300
+        arrived, request = heartbeat("药房", self.clock)
+        self.assertTrue(action.is_local(await self.call(stale, prior, "world_go", by="taxi", place="home")))
+        self.assertFalse(action.is_local(await self.call(arrived, request, "world_go", by="walk", place="park")))
+        self.assertEqual(self.world.calls, [("world_go", {"by":"walk", "place":"park"})])
+        self.turn("先等等", auto=False)
+        self.clock += 300
+        waiting, request = heartbeat("药房", self.clock)
+        self.assertTrue(action.is_local(await self.call(waiting, request, "world_go", by="walk", place="park")))
+
+    async def test_meal_start_interruption_and_completion_survive_between_qq_turns(self):
+        turn, request = self.turn("吃口早饭", auto=False)
+        self.world.do_result = "好的，你开始吃白米饭，09:10 吃完。白米饭不太新鲜了。"
+        args = {"id": "eat-dish-42"}
+        result = await self.call(turn, request, "world_do", **args)
+        await Dialogue.collect_tool_evidence(self.plugin, turn, self.tools.get_tool("world_do"), args, result)
+
+        def signal(text, at, *, manual=False):
+            event = base.native.Event("有新动态", auto=True, manual=manual)
+            event.set_extra("fishworld_completion_signals", [{"kind":"done", "text":text, "t":int(at * 1000)}])
+            action.begin(self.plugin, event, {"text":event.message_str})
+
+        def wording(draft):
+            event, _ = self.turn("早饭怎么样", auto=False)
+            return ledger_for(self.plugin).wording(self.plugin.context, event, draft, event.message_str, self.clock)
+
+        draft = "刚吃完早饭还去把碗洗了。"
+        self.assertIn("开始吃白米饭", wording(draft))
+        self.clock += 300
+        stopped_at = self.clock
+        signal("吃白米饭，没吃完", stopped_at)
+        self.plugin.world_receipts = None  # reload the actual SQLite journal
+        self.assertEqual(wording(draft), "刚才那份白米饭没吃完，还去把碗洗了。")
+        self.assertNotIn("没吃完了", wording("我吃完早饭了。"))
+        for other in ("妹妹吃完早饭了。", "你说，刚吃完早饭。", "如果我吃完早饭就出门。", "昨天刚吃完早饭。"):
+            self.assertEqual(wording(other), other)
+        self.clock += 60
+        signal("吃白米饭结束了", self.clock, manual=True)
+        self.assertIn("没吃完", wording(draft))
+        signal("吃茶叶蛋结束了", self.clock)
+        self.assertIn("没吃完", wording("刚吃完白米饭了。"))
+        self.assertEqual(wording("刚吃完茶叶蛋。"), "刚吃完茶叶蛋。")
+        self.clock += 1
+        signal("吃白米饭结束了", self.clock)
+        signal("吃白米饭，没吃完", stopped_at)
+        self.assertEqual(wording(draft), draft)
 
     async def test_fullness_comes_from_current_body_and_applies_only_to_autonomous_food(self):
         menu = "在这里能做（world_do）：\n· 买一份鸡肉饭趁热吃 lunch —— 能打包\n· 喝水 water"
