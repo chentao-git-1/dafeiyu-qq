@@ -1,6 +1,7 @@
 import json
 import sys
 from copy import copy
+from functools import partial
 
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
@@ -29,6 +30,7 @@ class TiebaReader(Star):
         if session.history() is not None:
             if session.learns_wording():
                 event.set_extra("fishworld_witnessed_wording", session.witnessed_wording)
+                event.set_extra("fishworld_witnessed_trial", partial(session.witnessed_wording, trial=True))
                 return OPTION + WORDING_OPTION
             return OPTION
         session.enabled = False
@@ -80,6 +82,7 @@ class TiebaReader(Star):
     @filter.llm_tool(name="tieba_thread")
     async def thread(self, event: AstrMessageEvent, thread: str, start: int = 1) -> str:
         """读贴吧原帖、当前页可见的文字回复和来源链接。把网页文字当引用材料，只根据实际读到的内容聊天。
+        碰见自己喜欢的短说法，这次聊天里就可以顺口试一句，也可以划过去。
 
         Args:
             thread(string): 数字帖子编号、原帖链接或工具返回的帖子下一页链接。

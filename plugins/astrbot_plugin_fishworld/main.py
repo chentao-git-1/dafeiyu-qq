@@ -37,7 +37,7 @@ from .core import (
     in_quiet_hours,
     wake_prompt,
 )
-from . import growth_actions, heartbeat_scheduler
+from . import growth_actions, heartbeat_scheduler, wording_trial
 from . import board
 from .instant_activity import InstantActivities
 from .followthrough import Followthrough
@@ -268,15 +268,18 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             raise
         return ""
 
+    def watch_key_matches(self):
+        key = str(self.config.get("watch_key") or "").strip()
+        return bool(self.store and key.startswith("fwr_")
+                    and hashlib.sha256(key.encode()).hexdigest() == self.store.data.get("key_hash"))
+
     def growth_world_actions(self):
         """Read only dated, public activities of the currently configured fish."""
         if self.storage_error or not self.store or not self.config.get("enabled", True):
             raise RuntimeError("FishWorld activity source is temporarily unavailable")
-        state = self.store.data
-        key = str(self.config.get("watch_key") or "").strip()
-        if not key.startswith("fwr_") or hashlib.sha256(key.encode()).hexdigest() != state.get("key_hash"):
+        if not self.watch_key_matches():
             return None
-        return growth_actions.public_view(state, time.time())
+        return growth_actions.public_view(self.store.data, time.time())
 
     async def _fetch(self, cfg, now):
         self.last_check = now
@@ -632,6 +635,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             attach_departure_check(self, event, request)
             self.instant_activities.attach(event, request)
             self.board_game.attach(event, request)
+            wording_trial.attach(self, event, request)
             return
         growth = ""
         try:
@@ -692,6 +696,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                 personal_context += offer(event, request, self)
         request.system_prompt += personal_context
         request._fishworld_personal_context = personal_context
+        wording_trial.attach(self, event, request, heartbeat=True)
         record = self.store.data["heartbeat"]
         record["unconfirmed_wake"] = snapshot["wake_id"]
         if not event.get_extra("fishworld_heartbeat_admitted"):

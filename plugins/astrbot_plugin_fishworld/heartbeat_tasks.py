@@ -7,7 +7,7 @@ import time
 
 from astrbot.api import logger
 
-from . import board, growth_actions, heartbeat_pace
+from . import board, growth_actions, heartbeat_pace, wording_trial
 from .core import BEIJING, heartbeat_prompt, in_quiet_hours
 from .heartbeat_notes import HeartbeatNotes
 from .heartbeat_world import leisure_time, overview_text
@@ -344,6 +344,9 @@ class HeartbeatTasks:
             witness = event.get_extra("fishworld_witnessed_wording")
             if callable(witness) and (sample := witness((choice or {}).get("noticed_wording"))):
                 growth_actions.remember_wording(self.store.data, *sample, at)
+            trial = (choice or {}).get("try_wording")
+            if trial is not None and self._heartbeat_current(event, snapshot) and self.watch_key_matches():
+                wording_trial.apply_choice(self.store.data, event, trial, at)
         turn.finished = True
         if event.get_extra("fishworld_heartbeat_standalone_valid"):
             self._remember_standalone_feelings(event, turn, choice.get("feelings"))
