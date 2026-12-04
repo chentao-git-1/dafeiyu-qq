@@ -1,5 +1,6 @@
 """Bound private instructions that can supersede an in-flight FishWorld action."""
 import re
+import time
 from dataclasses import dataclass, field
 
 from .world_observation import binding_scope
@@ -8,6 +9,7 @@ from .world_observation import binding_scope
 MARK = "dafeiyu_owner_action_order"
 WAIT = re.compile(r"(?:你)?(?:先)?(?:等等(?:我)?|等一下|等一等|等会儿?|别动|别走(?:了)?|别出发(?:了)?|停一下|停下来|停下|暂停(?:行程)?)")
 STOP_TRIP = re.compile(r"(?:那(?:就)?|你|还是|先|直接|现在)*(?:(?:别|不要|不用|不)(?:再)?(?:打车|叫车|坐出租车|出发|去)|取消(?:打车|叫车|这趟(?:车|行程)|行程|车程))(?:了|吧)?")
+TRIP_IN_PROGRESS = re.compile(r"路上(?:[（(，,。]|$)|准备出发|等(?:候)?(?:出租车|公交车?|地铁|车)(?:中|[），,。]|$)")
 DROP = re.compile(r"(?:那(?:就)?|先|直接|还是)*取消(?:了|吧)?")
 TRAVEL_MODES = {"走路": "walk", "步行": "walk", "骑车": "bike", "骑自行车": "bike", "骑电动车": "ebike",
                 "坐公交": "bus", "坐地铁": "subway", "打车": "taxi", "叫车": "taxi", "坐出租车": "taxi"}
@@ -32,6 +34,7 @@ class Control:
     holding: set = field(default_factory=set)
     received: dict = field(default_factory=dict)
     replacement: str = ""
+    cancelled_trip_at: float | None = None
 
 
 def clean(text):
@@ -80,14 +83,17 @@ def capture(plugin, event, words=None):
         words = clean(words if isinstance(words, str) else getattr(event, "message_str", "") or "")
         control.sequence += 1
         stop_trip, mode = trip_instruction(words, "travel" in control.holding)
+        pause_travel = WAIT.fullmatch(words)
         if stop_trip and mode:
             # Supersede earlier calls even if they finish resolving a destination later.
             control.stopped["travel"] = control.sequence
             control.holding.discard("travel")
             control.replacement = mode
-        elif WAIT.fullmatch(words) or stop_trip:
+            control.cancelled_trip_at = None
+        elif pause_travel or stop_trip:
             kind = "travel"
             control.replacement = ""
+            control.cancelled_trip_at = time.time() if stop_trip and not pause_travel else None
         elif STOP_MEAL.fullmatch(words):
             kind = "meal"
         if kind:
@@ -103,6 +109,7 @@ def capture(plugin, event, words=None):
                     control.holding.discard(name)
                     if name == "travel":
                         control.replacement = mode
+                        control.cancelled_trip_at = None
         if mid:
             control.received[mid] = (control.sequence, kind)
             if len(control.received) > 64:
@@ -131,6 +138,26 @@ def blocked(mark, kind):
     return seq < control.stopped.get(kind, -1) or kind in control.holding
 
 
+def finish_cancelled_trip(event, turn, view, now):
+    """A later bound heartbeat at a place can plan a new trip. Keep earlier turns invalid."""
+    snapshot = event.get_extra("fishworld_heartbeat_snapshot")
+    mark = turn.get("order")
+    if not turn["auto"] or not mark or not snapshot or not view.place or active("travel", view):
+        return
+    control, seq, _ = mark
+    at = snapshot.get("at")
+    if (control.cancelled_trip_at is None or seq != control.sequence or "travel" not in control.holding
+            or snapshot.get("scope") != control.scope or snapshot.get("wake_id") != event.get_extra("fishworld_wake_id")
+            or not isinstance(at, (float, int)) or not control.cancelled_trip_at < at <= now):
+        return
+    control.sequence += 1
+    control.stopped["travel"] = control.sequence
+    control.holding.remove("travel")
+    control.cancelled_trip_at = None
+    turn["order"] = (control, control.sequence, "")
+    event.set_extra(MARK, turn["order"])
+
+
 def cancelled_draft(turn, draft):
     mark = turn.get("order")
     if not mark:
@@ -154,7 +181,7 @@ STOP_CLAIM = {
 
 def active(kind, view):
     if kind == "travel":
-        return "路上" in view.place
+        return bool(TRIP_IN_PROGRESS.search(view.place))
     return any(re.search(r"吃|用餐|进食", label) for label in view.running)
 
 
@@ -162,7 +189,7 @@ def stop_answer(kind, view, confirmed=False):
     if confirmed:
         return "这趟行程已经停了。" if kind == "travel" else "这顿已经停了，我不再点了。"
     if kind == "travel":
-        if view and "路上" in view.place:
+        if view and active(kind, view):
             return "嗯，我先不改道。鱼世界还显示我在" + view.place.removeprefix("在").rstrip("。") + "。"
         return "嗯，我先不出发了。" if view else "我先不改道，路上有没有停下来还没查到。"
     if view and active(kind,view):

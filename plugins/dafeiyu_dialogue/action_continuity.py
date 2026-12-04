@@ -189,6 +189,7 @@ def observe(plugin,event,tool,result,arguments=None):
         text=raw_text(result)
         now=time.time()
         if not failed(result) and mem.see_now(text,now):
+            owner_orders.finish_cancelled_trip(event, turn, mem.view, now)
             menu=NativeMenu(text,full=(arguments or {}).get("full") is True)
             record_body(turn,menu,mem.view)
             turn["menu"]=(mem.revision,now,menu,set())

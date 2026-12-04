@@ -155,6 +155,33 @@ class OwnerActions(IsolatedAsyncioTestCase):
             self.assertIn(expected, answer)
         self.assertEqual(self.world.calls, [("world_do", {"id": "cancel-trip"})] * 2)
 
+    async def test_later_native_arrival_releases_only_the_cancelled_trip(self):
+        stopped_at = self.clock
+        self.turn("那别打车了，好像没了", auto=False)
+        stale, prior = self.turn("帮我把饭扔了", auto=False)
+        scope = stale.get_extra(action.KEY)["order"][0].scope
+
+        def heartbeat(where, at):
+            event, request = self.turn()
+            event.set_extra("fishworld_heartbeat_snapshot", {"at":at, "scope":scope, "wake_id":"wake"})
+            raw = base.Actions.snapshot(self, place=where)
+            action.observe(self.plugin, event, self.tools.get_tool("world_now"), base.native.result(raw))
+            return event, request
+
+        self.clock += 300
+        for where, at in (("家", stopped_at - 1), ("准备出发", self.clock), ("去药房的路上（等出租车）", self.clock)):
+            event, request = heartbeat(where, at)
+            self.assertTrue(action.is_local(await self.call(event, request, "world_go", by="taxi", place="home")))
+        self.clock += 300
+        arrived, request = heartbeat("药房", self.clock)
+        self.assertTrue(action.is_local(await self.call(stale, prior, "world_go", by="taxi", place="home")))
+        self.assertFalse(action.is_local(await self.call(arrived, request, "world_go", by="walk", place="park")))
+        self.assertEqual(self.world.calls, [("world_go", {"by":"walk", "place":"park"})])
+        self.turn("先等等", auto=False)
+        self.clock += 300
+        waiting, request = heartbeat("药房", self.clock)
+        self.assertTrue(action.is_local(await self.call(waiting, request, "world_go", by="walk", place="park")))
+
     async def test_meal_start_interruption_and_completion_survive_between_qq_turns(self):
         turn, request = self.turn("吃口早饭", auto=False)
         self.world.do_result = "好的，你开始吃白米饭，09:10 吃完。白米饭不太新鲜了。"
