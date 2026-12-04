@@ -544,6 +544,9 @@ class GenerationWorkflow:
                         body=closing or '嗯。'
             f=event.get_extra(FLOW)
             if f and f["auto"]:
+                prepare_share = event.get_extra("fishworld_tieba_share_text")
+                if prepare_share:
+                    body = prepare_share(body)
                 share=not sent and followthrough.final_share(event,body)
                 event.set_extra("dafeiyu_world_share_final",bool(share))
                 self.review_stats["world_owner_shares" if share else "world_quiet_turns"]+=1

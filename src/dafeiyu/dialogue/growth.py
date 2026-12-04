@@ -33,7 +33,7 @@ def supported_state(state, rows):
 
 
 def world_experiences(snapshot, now=None):
-    """Only locally verified action codes cross from FishWorld into global growth."""
+    """Import native action receipts and separately attributed, witnessed public expressions."""
     now = time.time() if now is None else now
     if snapshot is None:
         return []
@@ -64,7 +64,25 @@ def world_experiences(snapshot, now=None):
             at=at, day=date, reference=dict(world_scope=scope, action_id=key, version=1, completed_at=at),
             payload=dict(activity=activity, outcome='completed', nature='verified_fishworld_action',
                          activity_context=WORLD_ACTIONS[activity])))
-    return list(days.values())
+    wording = []
+    seen_sources, seen_quotes = set(), set()
+    for row in snapshot.get('wording', []):
+        if not isinstance(row, dict):
+            continue
+        source, quote, at = row.get('id'), row.get('quote'), row.get('at')
+        if (not isinstance(source, str) or not WORLD_ID.fullmatch(source)
+                or not isinstance(quote, str) or not 4 <= len(quote) <= 48 or not quote.isprintable()
+                or type(at) not in (int, float) or not 0 < at <= now + 5):
+            continue
+        words = re.sub(r'[\W_]+', '', quote).casefold()
+        if len(words) < 3 or source in seen_sources or words in seen_quotes:
+            continue
+        seen_sources.add(source)
+        seen_quotes.add(words)
+        wording.append(dict(scope=GLOBAL, owner='', origin='', episode='fishworld:wording:'+digest([scope, source])[:32],
+            at=at, day=day(at), reference=dict(world_scope=scope, public_read=source, version=1),
+            payload=dict(nature='noticed_public_wording', excerpt=quote)))
+    return [*days.values(), *wording]
 
 
 def own_experiences(store,now=None,retained=()):
@@ -295,6 +313,8 @@ class GrowthStore:
                 if target and target not in {t['id'] for t in traits}:raise ValueError('Personality target changed')
                 if not target and len(traits)>=4:raise ValueError('Personality disposition budget exceeded')
                 trait={k:proposal[k] for k in ('tendency','when','counterweight','evidence_ids')}
+                if proposal.get('kind') == 'expression':
+                    trait['kind'] = 'expression'
                 trait['id']=target or 'disposition:'+digest([scope,claim['id']])[:20]
                 traits=[t for t in traits if t['id']!=target]+[trait]
                 sources=sorted({i for t in traits for i in t['evidence_ids']})
@@ -353,4 +373,5 @@ class GrowthStore:
 
 
 def perspective(state):
-    return dict(version=state['version'],tendencies=[{k:t[k] for k in ('tendency','when','counterweight')} for t in state['tendencies']])
+    return dict(version=state['version'],tendencies=[{k:t[k] for k in ('tendency','when','counterweight','kind') if k in t}
+        for t in state['tendencies']])

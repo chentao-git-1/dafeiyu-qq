@@ -685,6 +685,11 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             event.set_extra("fishworld_board_offered", position.key)
             if any(line not in request.system_prompt for line in (position.signal, *position.stones)):
                 personal_context += "\n本轮 world_now 的棋局记录\n" + position.text
+        reader = self.context.get_registered_star("astrbot_plugin_tieba_reader")
+        if getattr(reader, "activated", False):
+            offer = getattr(reader.star_cls, "heartbeat_option", None)
+            if callable(offer):
+                personal_context += offer(event, request, self)
         request.system_prompt += personal_context
         request._fishworld_personal_context = personal_context
         record = self.store.data["heartbeat"]

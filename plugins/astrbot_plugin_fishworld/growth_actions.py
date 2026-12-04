@@ -12,6 +12,7 @@ KINDS = frozenset((*ACTIVITIES.values(), *PLACES.values()))
 DONE = re.compile(r"(看书|读《[^《》#\r\n]{1,64}》|自习|洗碗|做运动)(?:结束了|完成了)[。]?")
 ARRIVED = re.compile(r"(?:到达[：:][ \t]*|(?:你)?(?:已经|已)?(?:到达了?|到了))(图书馆|书店)[。]?")
 NOTIFY_FIELDS = {"kind", "text", "t", "time", "from"}
+PRIVATE_MARKS = re.compile(r"https?[:：]|www\.|[@＠#＃<>]|[\r\n]|[0-9０-９]{5,}|(?:微信|QQ|扣扣)号|手机号|验证码|密码|密钥", re.I)
 
 
 def digest(parts):
@@ -81,13 +82,53 @@ def collect(state, items, now):
     return ledger if days is ledger["days"] else dict(ledger, days=days)
 
 
+def wording_sample(quote):
+    if (not isinstance(quote, str) or not 4 <= len(quote) <= 48
+            or not quote.isprintable() or PRIVATE_MARKS.search(quote)):
+        return None
+    words = re.sub(r"[\W_]+", "", quote).casefold()
+    return digest(words) if len(words) >= 3 else None
+
+
+def wording_rows(state, now):
+    book = state.get("heartbeat") or {}
+    binding = state.get("binding") or {}
+    if book.get("scope") != [binding.get("umo"), state.get("key_hash")]:
+        return []
+    rows = book.get("noticed_wording")
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows[-96:] if isinstance(row, dict) and isinstance(row.get("id"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", row["id"]) and type(row.get("at")) in (int, float)
+            and 0 < row["at"] <= now + 5 and row.get("sample") and row["sample"] == wording_sample(row.get("quote"))]
+
+
+def remember_wording(state, post, quote, now):
+    """One deliberately noticed, verified public excerpt per thread and per wording."""
+    scope = scope_for(state)
+    book = state.get("heartbeat") or {}
+    sample = wording_sample(quote)
+    if (not scope or book.get("scope") != [state["binding"]["umo"], state["key_hash"]]
+            or not isinstance(post, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", post) or not sample):
+        return
+    source = digest([scope, "tieba", post])
+    rows = wording_rows(state, now)
+    if any(row["id"] == source or row["sample"] == sample for row in rows):
+        return
+    book["noticed_wording"] = [*rows[-95:], dict(id=source, sample=sample, quote=quote, at=now)]
+
+
 def public_view(state, now):
     scope = scope_for(state)
     if scope is None:
         return None
+    result = {"scope": scope, "actions": []}
+    samples = wording_rows(state, now)
+    if samples:
+        result["wording"] = [{k:row[k] for k in ("id", "quote", "at")} for row in samples]
     ledger = state.get("growth_actions")
     if ledger is None:
-        return {"scope": scope, "actions": []}
+        return result
     if (not isinstance(ledger, dict) or ledger.get("scope") != scope or type(ledger.get("since")) is not int
             or ledger["since"] <= 0 or not isinstance(ledger.get("days"), dict)):
         raise RuntimeError("FishWorld activity journal is unavailable")
@@ -101,4 +142,5 @@ def public_view(state, now):
                 raise RuntimeError("Invalid FishWorld activity journal entry")
             rows.append({"id": digest([scope, action, stamp]), "version": 1,
                          "at": stamp / 1000, "activity": action})
-    return {"scope": scope, "actions": sorted(rows, key=lambda row: (row["at"], row["activity"]))}
+    result["actions"] = sorted(rows, key=lambda row: (row["at"], row["activity"]))
+    return result

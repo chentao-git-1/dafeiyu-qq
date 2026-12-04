@@ -791,6 +791,20 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
             elif isinstance(result,dict):text=json.dumps(result,ensure_ascii=False)
         failed = (action_continuity.failed(result) if getattr(tool,'mcp_server_name',None)=='fish-world'
                   else getattr(result,'isError',False))
+        # The local Tieba tools return JSON even for unreadable or unavailable pages.
+        module = (getattr(tool, "handler_module_path", None) or "").split(".")
+        if (getattr(tool, "name", "") in ("tieba_forum", "tieba_thread")
+                and module[-2:] == ["astrbot_plugin_tieba_reader", "main"]):
+            try:
+                page = json.loads(text or "")
+            except ValueError:
+                page = None
+            if not isinstance(page, dict) or page.get("ok") is not True:
+                return
+            if tool.name == "tieba_thread" and not page.get("body"):
+                replies = page.get("replies")
+                if not isinstance(replies, list) or not any(isinstance(r, dict) and r.get("text") for r in replies):
+                    return
         ledger_for(self).observe(self.context,event,tool,arguments,text,failed,time.time())
         if failed:
             return

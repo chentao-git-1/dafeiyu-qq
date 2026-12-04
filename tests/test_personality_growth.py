@@ -163,6 +163,26 @@ class Integration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.completion_text,'嗯，听着呢。');self.assertEqual(call.await_count,1)
         self.assertTrue(event.get_extra('dafeiyu_dialogue_v2'));event.send.assert_not_awaited()
 
+    async def test_ordinary_qq_generation_receives_an_expression_habit_until_rollback(self):
+        self.plugin.config.update(personality_growth_v1=True, all_allowed_private=True)
+        self.install_life()
+        await self.ready("随口聊聊", message_id="before-learning")
+        store = self.plugin.growth_store()
+        claim = store.claim(GLOBAL)
+        learned = dict(proposal(claim), kind="expression", tendency="熟人说笑时喜欢故意停半拍再接一句")
+        self.assertTrue(store.finish(claim, learned, True))
+        event, req = await self.ready("这场雨下得可真会挑时候", message_id="after-learning")
+        self.assertIn(learned["tendency"], req.system_prompt)
+        self.assertIn(learned["counterweight"], req.system_prompt)
+        self.assertNotIn(claim["packet"]["new_evidence_ids"][0], req.system_prompt)
+        response = NS(completion_text=base.envelope("是会挑……专挑你没带伞的时候。"), tools_call_name=[])
+        await self.plugin.review_response(event, response)
+        self.assertEqual(response.completion_text, "是会挑……专挑你没带伞的时候。")
+        self.context.get_using_provider_async.return_value.text_chat.assert_not_awaited()
+        store.rollback(GLOBAL, expected=1, target=0)
+        _, later = await self.ready("雨停啦", message_id="after-rollback")
+        self.assertNotIn(learned["tendency"], later.system_prompt)
+
     async def test_operator_rollback_requires_current_revision_and_can_restore_the_baseline(self):
         self.plugin.config.update(personality_growth_v1=True,generation_contract=True);self.install_life();await self.plugin.sync_growth()
         store=self.plugin.growth_store();claim=store.claim(GLOBAL);store.finish(claim,proposal(claim),True)
