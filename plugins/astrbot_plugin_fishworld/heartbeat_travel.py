@@ -1,4 +1,4 @@
-"""Keep a heartbeat from starting an already active journey to the same destination."""
+"""Preserve the active journey and foreground activity across heartbeat tool calls."""
 import asyncio
 import copy
 from datetime import datetime, timedelta
@@ -10,6 +10,7 @@ import aiohttp
 from astrbot.core.agent.mcp_client import MCPTool
 from mcp.types import CallToolResult, TextContent
 
+from . import heartbeat_activity
 from .core import BEIJING
 from .heartbeat_world import CLOCK, overview_text
 
@@ -129,6 +130,7 @@ class TravelGuard:
         self.event = event
         self.snapshot = snapshot
         self.trip = trip_from(snapshot["result"], snapshot["at"])
+        self.activity, self.compatible = heartbeat_activity.from_overview(overview_text(snapshot["result"]), snapshot["at"])
         self.lock = asyncio.Lock()
         self.names = None
 
@@ -174,6 +176,13 @@ class TravelGuard:
                 return notice("本轮心跳的会话或绑定已经变化。")
             now = time.time()
             trip = self.trip
+            intent = args.pop("interrupt_activity", None) if original.name in ("world_go", "world_do") else None
+            if (self.activity and now < self.activity[1] and intent != self.activity[0]
+                    and heartbeat_activity.interrupts(original.name, args, self.compatible)):
+                label, end = self.activity
+                until = datetime.fromtimestamp(end, BEIJING).strftime("%H:%M")
+                return notice(f"「{label}」还在进行，预计 {until} 结束。换做这件事可能会提前结束当前活动。"
+                              f"你可以继续做，也能回消息。决定提前结束时，再选新动作并填 interrupt_activity 为「{label}」。")
             same = (original.name == "world_go" and args.get("by") and trip and now < trip[1]
                     and await self.same_place(trip[0], args.get("place")))
             if not self.bound(context):
@@ -183,6 +192,14 @@ class TravelGuard:
             result = await original.call(context, **args)
             if original.name == "world_now" and overview_text(result):
                 self.trip = trip_from(result, time.time())
+                self.activity, self.compatible = heartbeat_activity.from_overview(overview_text(result), time.time())
+            if original.name in ("world_do", "world_go"):
+                from .heartbeat_scheduler import native_receipt_text
+                updated, activity = heartbeat_activity.from_footer(native_receipt_text(original, result), time.time())
+                if updated:
+                    self.activity = activity
+                    if original.name == "world_go":
+                        self.compatible.clear()
             if original.name == "world_go" and args.get("by") and not getattr(result, "isError", False):
                 meta = getattr(result, "meta", None) or {}
                 text = next((p.text for p in getattr(result, "content", ()) if getattr(p, "type", None) == "text"), "")
@@ -194,24 +211,29 @@ class TravelGuard:
 def attach_travel_guard(plugin, event, request):
     snapshot = event.get_extra("fishworld_heartbeat_snapshot")
     original = getattr(request, "func_tool", None)
-    move = original.get_tool("world_go") if original else None
-    if not snapshot or not isinstance(move, MCPTool) or move.mcp_server_name != "fish-world" or not move.active:
+    if not snapshot or not original:
+        return
+    if not any(isinstance(tool, MCPTool) and tool.mcp_server_name == "fish-world" and tool.active
+               and tool.name in ("world_go", "world_do") for tool in original.tools):
         return
     guard = event.get_extra(KEY)
     if not guard or guard.snapshot is not snapshot:
         guard = TravelGuard(plugin, event, snapshot)
         event.set_extra(KEY, guard)
-    if getattr(move, "_heartbeat_guard", None) is guard:
-        return
     tools = []
     for tool in original.tools:
         if (isinstance(tool, MCPTool) and tool.mcp_server_name == "fish-world" and tool.active
-                and tool.name in ("world_go", "world_now") and getattr(tool, "_heartbeat_guard", None) is not guard):
+                and tool.name in ("world_go", "world_do", "world_now") and getattr(tool, "_heartbeat_guard", None) is not guard):
             wrapped = copy.copy(tool)
+            if tool.name in ("world_go", "world_do"):
+                wrapped.parameters = copy.deepcopy(tool.parameters)
+                wrapped.parameters.setdefault("properties", {})["interrupt_activity"] = {
+                    "type": "string", "description": "仅在自己决定提前结束当前活动时，填本轮现状中的活动全名。"}
             wrapped.call = partial(guard.call, tool)
             wrapped._heartbeat_guard = guard
             tools.append(wrapped)
         else:
             tools.append(tool)
-    request.func_tool = copy.copy(original)
-    request.func_tool.tools = tools
+    if any(before is not after for before, after in zip(original.tools, tools)):
+        request.func_tool = copy.copy(original)
+        request.func_tool.tools = tools

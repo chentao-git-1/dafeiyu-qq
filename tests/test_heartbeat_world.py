@@ -33,6 +33,19 @@ class NativeHeartbeat(unittest.IsolatedAsyncioTestCase):
         self.assertIn("你在：家", heartbeat.overview_text(result))
         self.assertEqual(self.world.log, [("world_now", {})])
 
+    async def test_slow_read_has_one_bounded_budget_without_repeating_world_now(self):
+        async def simulated_read(context, **arguments):
+            self.assertGreater(context.tool_call_timeout, 5)
+            return overview("身体：精力充沛")
+        self.tool.call = AsyncMock(side_effect=simulated_read)
+        wait = heartbeat.asyncio.wait_for
+        with patch.object(heartbeat.asyncio, "wait_for", wraps=wait) as outer:
+            self.assertIsNotNone(await heartbeat.read_overview(self.fish, self.binding, full=True))
+        self.tool.call.assert_awaited_once()
+        self.assertEqual(self.tool.call.await_args.kwargs, {"full": True})
+        self.assertEqual(outer.call_args.kwargs["timeout"], self.tool.call.await_args.args[0].tool_call_timeout)
+        self.assertLessEqual(outer.call_args.kwargs["timeout"], 15)
+
     async def test_rejects_invalid_stale_and_rebound_results(self):
         for result in (native.result("没有位置"), native.result("错误", True), overview(minutes_ago=5)):
             self.tool.call = AsyncMock(return_value=result)

@@ -140,6 +140,53 @@ class HeartbeatTravel(unittest.IsolatedAsyncioTestCase):
         await self.execute(event, request, "world_go", place="library", by="walk")
         self.assertEqual(len(self.charges),1)
 
+    async def test_paid_shift_survives_a_heartbeat_and_allows_tasks_and_a_deliberate_exit(self):
+        await self.bind()
+        job = "在潮汐生活超市打零工"
+        self.location = f"潮汐生活超市\n在做：{job}（13:00 下班；处理了 1 件活，没顾上 0 件）"
+        event, request = await self.wake(unified=True)
+        client = self.action_client.call_tool_with_reconnect
+        client.return_value = CallToolResult(content=[TextContent(type="text", text="这件活处理好了。")])
+        for _ in range(2):
+            blocked = await self.execute(event, request, "world_do", id="stroll")
+            self.assertTrue(actions.is_local(blocked))
+            self.assertIn("13:00", blocked.content[0].text)
+        self.assertTrue(actions.is_local(await self.execute(event, request, "world_go", place="home", by="walk")))
+        client.assert_not_awaited()
+        self.assertFalse(self.charges)
+        self.assertFalse(actions.is_local(await self.execute(event, request, "world_do", id="task-1")))
+        self.assertFalse(actions.is_local(await self.execute(event, request, "world_go", place="home")))
+        self.assertFalse(actions.is_local(await self.execute(event, request, "world_do", id="stroll", interrupt_activity=job)))
+        self.assertEqual(client.await_args.kwargs["arguments"], {"id": "stroll"})
+        self.assertNotIn("interrupt_activity", self.tools.get_tool("world_do").parameters.get("properties", {}))
+
+    async def test_new_meal_or_test_ride_replaces_old_permission_and_expires_on_time(self):
+        await self.bind()
+        self.location = "家\n在做：吃白米饭（12:15 结束）\n同时：洗衣服（13:05 结束）"
+        event, request = await self.wake()
+        result = await self.execute(event, request, "world_do", id="fold-clothes")
+        self.assertTrue(actions.is_local(result))
+        self.location = ("车行\n在做：在门口试骑一辆新车（12:02 结束）\n\n在这里能做（world_do）："
+                         "\n· 看看车 look-bikes —— 一下子的事")
+        await self.execute(event, request, "world_now")
+        self.assertTrue(actions.is_local(await self.execute(event, request, "world_do", id="look-bikes",
+                                                           interrupt_activity="吃白米饭")))
+        client = self.action_client.call_tool_with_reconnect
+        client.assert_not_awaited()
+        self.now += 120
+        client.return_value = CallToolResult(content=[TextContent(type="text",
+            text="好的，你开始在门口试骑一辆新车，12:07 结束。\n—— 现在 12:02 · 在车行 · 在做：在门口试骑一辆新车（12:07 结束）")])
+        self.assertFalse(actions.is_local(await self.execute(event, request, "world_do", id="test-ride")))
+        self.assertTrue(actions.is_local(await self.execute(event, request, "world_do", id="look-bikes")))
+        client.assert_awaited_once()
+
+    async def test_background_chores_and_quoted_activities_do_not_pin_the_fish(self):
+        await self.bind()
+        self.location = "家\n在做：洗衣服（13:05 结束）\n\n小鱼#22（消息，今天 12:00）：\n> 在做：吃白米饭（12:15 结束）"
+        event, request = await self.wake()
+        self.assertFalse(actions.is_local(await self.execute(event, request, "world_go", place="library", by="walk")))
+        self.assertEqual(len(self.charges), 1)
+
     async def test_instant_action_completion_and_next_idle_do_not_repeat_after_reload(self):
         self.config.update(event_kinds=["done"], wake_kinds=["done"])
         self.location = "家"

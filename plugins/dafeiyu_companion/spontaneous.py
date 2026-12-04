@@ -22,6 +22,8 @@ class InitiativeEngine:
         self.plugin=plugin;self.context=plugin.context;self.store=store;self.clock=clock
         self.lock=asyncio.Lock();self.current=None
         self.review_provider = None
+        self.review_format_failures = 0
+        self.review_retry_after = 0.0
 
     def load_review_provider(self):
         path = self.plugin.path.with_name('review_provider.json')
@@ -189,13 +191,22 @@ class InitiativeEngine:
         await asyncio.to_thread(self.store.diagnose,'skip','semantic_controller_unavailable')
 
     async def review(self, provider, source, body, recent, previous, controller):
-
-        if self.review_provider is not None:
+        if self.review_provider is not None and time.monotonic() >= self.review_retry_after:
             try:
                 reviewer = controller.metered_provider(self.review_provider, 'initiative_review')
-                return await review_initiative(reviewer, source, body, recent, previous)
+                verdict = await review_initiative(reviewer, source, body, recent, previous)
+            except ValueError:
+                # The structured reviewer has already retried its schema once for this candidate.
+                self.review_format_failures += 1
+                if self.review_format_failures >= 2:
+                    self.review_retry_after = time.monotonic() + 600
+                logger.warning('[initiative-review] MiMo returned no usable verdict; using the session model')
             except Exception as error:
                 logger.warning('[initiative-review] MiMo failed (%s), using the session model', type(error).__name__)
+            else:
+                self.review_format_failures = 0
+                self.review_retry_after = 0.0
+                return verdict
         return await review_initiative(provider, source, body, recent, previous)
 
     async def question_receipt(self, body, since):

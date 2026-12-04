@@ -61,6 +61,10 @@ class PhotoSceneEvidence(IsolatedAsyncioTestCase):
         self.assertIn("步行", corrected)
         self.assertNotIn("公交上", corrected)
         self.assertNotIn("骑车", corrected)
+        actual = await fact_check.wording(app, event, "因为我收完工已经骑上车往家走了。钱包里还有零钱。")
+        self.assertIn("步行", actual)
+        self.assertNotIn("骑上车", actual)
+        self.assertIn("钱包里还有零钱", actual)
         worn, _ = await app.photo_before_draw(event)
         prompt = portrait_prompt("公交车里，车厢灯下，床上的书", worn)
         self.assertIn("步行", prompt)
@@ -76,6 +80,22 @@ class PhotoSceneEvidence(IsolatedAsyncioTestCase):
         state = transit_scene.with_departure(app, event, {"kind":"trip","text":"去家的路上，19:13 到","to":"home"}, clock.return_value)
         self.assertEqual(state["waiting_for"], "出租车")
         self.assertNotIn("before_boarding", state)
+
+    async def test_waiting_taxi_and_confirmed_bicycle_are_reported_in_the_correct_tense(self):
+        app, world, _, where = self.booked_trip()
+        event, req = await native.prepare(app, world, "那现在呢")
+        await fact_check.prepare(app, event, req, {"text":"那现在呢"})
+        reply = await fact_check.wording(app, event, "得嘞，车已经掉头回家了。药房的事晚点说。")
+        self.assertIn("等出租车", reply)
+        self.assertNotIn("掉头", reply)
+        self.assertIn("药房的事晚点说", reply)
+        for future in ("等车掉头我就给你说。", "你看见车掉头了吗？", "路口那辆车已经掉头开走了。"):
+            self.assertEqual(await fact_check.wording(app, event, future), future)
+        where.update(text="在去家的路上（自行车），14:35 到", to={"id":"home", "name":"家"})
+        event, req = await native.prepare(app, world, "那现在呢")
+        await fact_check.prepare(app, event, req, {"text":"那现在呢"})
+        riding = "已经骑上车往家走了。"
+        self.assertEqual(await fact_check.wording(app, event, riding), riding)
 
     async def test_spontaneous_shot_uses_native_outfit_and_mismatched_pixels_never_send(self):
         app, _, world = native.app(self.root)
