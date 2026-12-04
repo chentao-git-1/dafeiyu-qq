@@ -180,6 +180,17 @@ class Handover(unittest.IsolatedAsyncioTestCase):
         e,src=await self.turn("你还记得吗？","好");await self.prompt(e,src)
         self.assertIn("待澄清",e.get_extra(mem.KEY)["packet"])
 
+    async def test_going_home_does_not_turn_a_current_receipt_into_yesterdays_quote(self):
+        self.at = stamp(9, 0) - 86400
+        self.record("那回家歇歇吧", "我当时骑车回家。", 1)
+        self.at = stamp(10, 0)
+        for words in ("哦哦这样呀，那回家歇歇吧", "那回去吧", "那回头见", "路上回来的时候再说", "在车上回消息不方便"):
+            event, source = await self.turn(words)
+            await self.prompt(event, source)
+            self.assertIsNone(await mem.wording(self.p, event, "出租车已经叫好了。"), words)
+        for words in ("上回在车行聊了什么", "那回你说的车票还在吗", "那回家前你说的事", "上回去车行聊了什么"):
+            self.assertRegex(words, old_quotes.LOOK_BACK)
+
     async def test_photo_followup_after_focus_window(self):
         self.at=stamp(9,0)
         e,_=await self.turn("给她们拍个照我看看吧")

@@ -18,7 +18,7 @@ MENU = re.compile(r"^[^>·（：\n]{1,50}（world_(?:do|go|update|find)\b[^）\n
 EXCERPT_NOTICE = "〔本轮 world_now 节选，未列出的菜单与消息仍可按需查看。〕"
 EXCERPT_LIMIT = 3800
 COMFORTABLE = {"没感到饿", "不饿", "饱了", "有点饱", "精神不错", "精力充沛", "体感正合适"}
-DISCOMFORT = re.compile(r"(?:体感|肚子)?(有点|很)?([冷热饿累困])(?:了)?")
+DISCOMFORT = re.compile(r"(?:体感|肚子)?(有点|很|非常)?([冷热饿累困冻])(?:([死坏])了?|了)?")
 
 
 def body_needs(result):
@@ -39,8 +39,8 @@ def body_needs_attention(previous, current):
         for part in parts:
             key, level = part, 1
             if match := DISCOMFORT.fullmatch(part):
-                key = match[2]
-                level = {"有点": 1, None: 2, "很": 3}[match[1]]
+                key = "冷" if match[2] == "冻" else match[2]
+                level = 5 if match[3] else {"有点": 1, None: 2, "很": 3, "非常": 4}[match[1]]
             result[key] = max(level, result.get(key, 0))
         return result
 

@@ -81,7 +81,8 @@ def self_report(sentence, names):
 
 
 def claims_progress(text, names=()):
-    return any(factual(p,names) and not PAST.search(p) and (RIDE.search(p) or transit_scene.INTERIOR.search(p) or ARRIVED.search(p)
+    return any(factual(p,names) and not PAST.search(p) and (RIDE.search(p) or transit_scene.INTERIOR.search(p)
+               or transit_scene.ALIGHTED.search(p) or transit_scene.CYCLE.search(p) or ARRIVED.search(p)
                or END.search(p) or NOT_STARTED.search(p)) for s in parts(text)
                if self_report(s,names) for p in re.split(r"[，,]",s))
 
@@ -114,6 +115,8 @@ def state_summary(view, focus=""):
         return "我现在的状态还没核实清楚。"
     if view.get("waiting_for") and focus in ("", "place", "activity"):
         return transit_scene.waiting_text(view)
+    if view.get("leg") and focus in ("", "place", "activity"):
+        return "我这段还在" + view["leg"] + "。"
     place = view["text"].removeprefix("你现在").removeprefix("你")
     here = "我" + (place if place.startswith(("在", "正", "去")) else "在" + place)
     active = [a for a in view.get("activities", []) if a.get("name")]
@@ -167,6 +170,11 @@ def conflicts(text, view, names=()):
             if not factual(part,names) or PAST.search(part) or RETRACT.search(sentence):
                 continue
             negative = bool(re.search(r"没|尚未|还未|并未|不是|别|不在", part))
+            walking = view.get("leg") == "步行" or "（步行）" in view.get("text", "")
+            if not negative and (
+                    (view.get("before_boarding") or view.get("waiting_for")) and transit_scene.ALIGHTED.search(part)
+                    or walking and (transit_scene.INTERIOR.search(part) or transit_scene.CYCLE.search(part))):
+                return True
             if view.get("waiting_for") and not negative and (transit_scene.INTERIOR.search(part) or transit_scene.RIDE_DETAIL.search(part)):
                 return True
             if (RIDE.search(part) or transit_scene.INTERIOR.search(part)) and not re.search(r"没(?:有)?(?:在|坐|上|骑)|不在|不是(?:坐|在)|尚未上|还未上",part):

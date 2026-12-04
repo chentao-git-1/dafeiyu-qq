@@ -11,10 +11,11 @@ import tempfile
 from zipfile import ZipFile
 
 
-MANIFEST = "打包清单.json"
+MANIFESTS = {"打包清单.json": ("logs", "exported_bytes", "redactions"),
+             "日志清单.json": ("entries", "bytes", "masked")}
 SUMMARY = "先看这里.txt"
 MASK = b"[REDACTED]"
-ANSI = rb"(?:\x1b\[[0-9;]*m)*"
+ANSI = rb"(?:(?:\x1b|\\u001b|\\x1b)\[[0-9;]*m)*"
 TOKEN = re.compile(rb"(?:\bwebui\s+token\s*[:=]\s*" + ANSI +
                    rb"|[?&]token=)(?!\[REDACTED\])([^\s\x1b&\x23<>\"'\\]+)", re.I)
 TEXT = {".log", ".txt", ".json", ".jsonl", ".csv", ".yaml", ".yml", ".md"}
@@ -43,29 +44,33 @@ def redact_bundle(source, output):
             def scrub(data):
                 return literal.subn(lambda _: MASK, data) if literal else (data, 0)
 
-            manifest = None
-            manifest_bom = b""
-            if MANIFEST in names:
-                data, _ = scrub(original.read(MANIFEST))
-                manifest_bom = b'\xef\xbb\xbf' if data.startswith(b'\xef\xbb\xbf') else b""
-                manifest = json.loads(data.decode("utf-8-sig"))
-            logs = {r["entry"]: r for r in (manifest or {}).get("logs", [])}
-            if not logs.keys() <= set(names):
-                raise ValueError("清单中有缺失的日志")
             total = 0
+            manifests, logs = {}, {}
+            for name, (entries, size, masked) in MANIFESTS.items():
+                if name not in names:
+                    continue
+                raw, count = scrub(original.read(name))
+                total += count
+                manifest = json.loads(raw.decode("utf-8-sig"))
+                manifests[name] = manifest, raw
+                for row in manifest[entries]:
+                    if row["entry"] not in names:
+                        raise ValueError("清单中有缺失的日志")
+                    logs.setdefault(row["entry"], []).append((row, size, masked))
             with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".tinglan-log-", delete=False) as f:
                 temporary = Path(f.name)
             with ZipFile(temporary, "w") as target:
                 target.comment = scrub(original.comment)[0]
                 for info in original.infolist():
                     name = info.filename
-                    if name in (SUMMARY, MANIFEST):
+                    if name == SUMMARY or name in manifests:
                         continue
                     if is_text(name) or name in logs:
                         data, count = scrub(original.read(info))
-                        if name in logs:
-                            logs[name].update(sha256=hashlib.sha256(data).hexdigest(), exported_bytes=len(data),
-                                              redactions=logs[name].get("redactions", 0) + count)
+                        for row, size, masked in logs.get(name, ()):
+                            row.update(sha256=hashlib.sha256(data).hexdigest())
+                            row[size] = len(data)
+                            row[masked] = row.get(masked, 0) + count
                         total += count
                         target.writestr(copy.copy(info), data)
                     else:
@@ -74,13 +79,24 @@ def redact_bundle(source, output):
                 if SUMMARY in names:
                     summary, count = scrub(original.read(SUMMARY))
                     total += count
-                    marker = "识别并遮盖疑似凭据 ".encode()
+                    marker = "遮盖疑似凭据 ".encode()
                     summary = re.sub(re.escape(marker) + rb"(\d+)",
                                      lambda m: marker + str(int(m[1]) + total).encode(), summary)
                     target.writestr(copy.copy(original.getinfo(SUMMARY)), summary)
-                if manifest is not None:
-                    data = json.dumps(manifest, ensure_ascii=False, indent=2).encode()
-                    target.writestr(copy.copy(original.getinfo(MANIFEST)), manifest_bom + data)
+                for name, (manifest, raw) in manifests.items():
+                    if name == "日志清单.json":
+                        manifest["summary"]["masked"] += total
+                    if json.loads(raw.decode("utf-8-sig")) == manifest:
+                        data = raw
+                    else:
+                        data = json.dumps(manifest, ensure_ascii=False, indent=2).encode()
+                        if raw.rstrip(b"\r\n") != raw:
+                            data += b"\n"
+                        if b"\r\n" in raw:
+                            data = data.replace(b"\n", b"\r\n")
+                        if raw.startswith(b"\xef\xbb\xbf"):
+                            data = b"\xef\xbb\xbf" + data
+                    target.writestr(copy.copy(original.getinfo(name)), data)
         os.replace(temporary, output)
         return total
     finally:

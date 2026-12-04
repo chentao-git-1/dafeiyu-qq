@@ -76,6 +76,9 @@ def portrait_prompt(prompt, worn):
     place = worn.get("photo_place")
     waiting = worn.get("waiting_for")
     scenery = worn.get("scene_only")
+    if worn.get("travel") and (re.search(r"卧室|被窝|躺在床|床头|床上", prompt or "")
+            or not worn.get("in_vehicle") and re.search(r"公交车?里|车厢|车内|车窗|后排|后座|安全带", prompt or "")):
+        prompt = "从眼前的位置向外取景" if scenery else "听澜此刻的近景"
     if waiting and scenery:
         return "从听澜等" + waiting + "的地方向外取景，拍眼前的环境。"
     if waiting and (transit_scene.INTERIOR.search(prompt or "") or re.search(r"车里|车内|车窗|窗外|后座|后排|车上|安全带", prompt or "")):
@@ -100,13 +103,15 @@ def portrait_prompt(prompt, worn):
         part = part.strip()
         if not part or part in names or _BARE_GARMENT.fullmatch(part):
             continue
+        if re.search(r"换成|换了身|改穿|换穿|这里换|是家里的", part) and re.search(_GARMENT + r"|阔腿裤|拖鞋", part):
+            continue
         part = wearing.sub(r"\1", part)
         if not look:
             part = _FULL_FRAME.sub("", part)
         if part and part not in ("她", "我", "陈听澜", "听澜"):
             scene.append(part)
     wardrobe = ("听澜的实际穿着是" + look + "。" if look else "衣着细节留在画面外。")
-    brief = "陈听澜此刻的生活照。" + wardrobe
+    brief = "陈听澜此刻的生活照。" + ("取景地点：" + place + "。" if place else "") + wardrobe
     return (brief + ("动作与场景：" + "，".join(scene) if scene else ""))[:1500]
 
 
@@ -391,7 +396,8 @@ async def guard_draw(plugin,event,*,sending=False):
     f=event.get_extra(FLOW)
     if f and f.get("cancelled"):
         return None,"这次照片已取消。"
-    if not f or not (f.get("intent") or f.get("resume")):
+    current_shot = event.get_extra("dafeiyu_current_life_shot")
+    if not f or not (f.get("intent") or f.get("resume") or current_shot):
         return None, ""
     scope=f["scope"]
     fish=fish_for(plugin,event,scope)
@@ -403,15 +409,26 @@ async def guard_draw(plugin,event,*,sending=False):
     if not sending and active is not None:
         return None,"已有一张照片正在处理。"
     names=tuple((f.get("facts") or {}).get("wardrobe",{}).values())
-    if f.get("direct_photo"):
+    if f.get("direct_photo") or current_shot:
         if not sending:
             event.set_extra("dafeiyu_outfit_photo_id",photo_request_id(event,scope))
             plugin.active_portraits[scope]=event
-            if f.get("view") and not fresh(f["view"], time.time()):
+        now = time.time()
+        if not fresh(f.get("view"), now):
+            facts = f.get("facts") or {}
+            observed = f.get("observed", 0)
+            where = facts.get("你在")
+            if not f.get("view") and where and 0 <= now - observed < 90:
+                f["view"] = {"time": datetime.fromtimestamp(observed, SHANGHAI).isoformat(), "text": where,
+                             "kind": "trip" if "的路上" in where else "place"}
+            elif f.get("view") or now - f.get("photo_lookup_at", 0) >= 90:
                 f["view"] = await current_route(plugin.context, event, scope, details=True)
-            if not fish_for(plugin, event, scope) or f.get("cancelled"):
-                await finish_draw(plugin, event, False)
-                return None, "拍照请求已更新。"
+                f["photo_lookup_at"] = now
+                if not f["view"] and not (0 <= now - observed < 90):
+                    f["facts"] = {}
+        if not fish_for(plugin, event, scope) or f.get("cancelled"):
+            await finish_draw(plugin, event, False)
+            return None, "拍照请求已更新。"
         return camera_scene(plugin, event, f, current_look(f), names), ""
     row=f.get("offer")
     if not row:
@@ -436,7 +453,7 @@ async def guard_draw(plugin,event,*,sending=False):
             return None,"原来的照片约定已更新或过期，本图没有发送。"
         if row["change"] and (not worn or worn["id"]!=row["target"]):
             return None,"发送前未能确认约好的那套衣服，本图没有发送。"
-        return worn,""
+        return camera_scene(plugin, event, f, worn, names), ""
     if due_photo(row,view)!="draw":
         if row["wait"]=="meal" or time.time()<row["not_before"]:
             return None,"还没到约好的拍照时间。"
@@ -465,8 +482,12 @@ def camera_scene(plugin, event, flow, worn, names):
     view = transit_scene.with_departure(plugin, event, view, now) if fresh(view, now) else {}
     place = view.get("text", "")
     waiting = view.get("waiting_for", "")
-    return dict(worn, wardrobe_names=names, photo_place=place, waiting_for=waiting,
-                in_vehicle=bool(view.get("kind") == "trip" and not waiting and transit_scene.VEHICLE.search(place)),
+    leg = view.get("leg")
+    if leg or waiting:
+        place = re.sub(r"（[^（）]*）", "", place).partition("，")[0] + "（" + (leg or "等" + waiting) + "）"
+    travel = view.get("kind") == "trip"
+    return dict(worn, wardrobe_names=names, photo_place=place, waiting_for=waiting, travel=travel,
+                in_vehicle=bool(travel and not (leg or waiting) and transit_scene.VEHICLE.search(place)),
                 scene_only=flow.get("intent") == "scene")
 
 

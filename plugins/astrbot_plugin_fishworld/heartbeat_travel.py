@@ -50,6 +50,79 @@ def notice(text):
                           _meta={"dafeiyu_local_action_notice": True})
 
 
+def cold_departure(raw, now):
+    """The weather in the heading is outdoors; the body may still be warm indoors."""
+    lines = raw.partition("\n\n")[0].splitlines()
+    if not lines:
+        return False
+    header, _, weather = lines[0].partition(" · ")
+    at = datetime.fromtimestamp(now, BEIJING)
+    stamp = CLOCK.fullmatch(header)
+    if not stamp or not any((t.strftime("%m-%d"), t.strftime("%H:%M")) == stamp.groups()
+                            for t in (at - timedelta(minutes=1), at, at + timedelta(minutes=1))):
+        return False
+    temp = re.search(r"(-?\d+(?:\.\d+)?)\s*(?:°C|℃)", weather)
+    fields = {}
+    for line in lines[1:32]:
+        if line.startswith(("·", ">")) or line.endswith(("：", ":")):
+            break
+        key, _, value = line.partition("：")
+        fields.setdefault(key, value.strip())
+    return bool(temp and float(temp[1]) <= 10 and re.fullmatch(r"(?:在)?(?:自己)?家(?:里|中)?(?:（[^（）]{1,24}）)?", fields.get("你在", ""))
+                and re.search(r"睡衣|居家|拖鞋", fields.get("穿着", ""))
+                and not re.search(r"厚外套|棉服|羽绒|保暖外套", fields["穿着"]))
+
+
+def attach_departure_check(plugin, event, request):
+    original = getattr(request, "func_tool", None)
+    move = original.get_tool("world_go") if original else None
+    read = original.get_tool("world_now") if original else None
+    if not all(isinstance(t, MCPTool) and t.mcp_server_name == "fish-world" and t.active for t in (move, read)):
+        return
+    scope = plugin.follow_scope(event)
+    if not scope or getattr(move, "_departure_event", None) is event:
+        return
+
+    async def depart(context, **args):
+        def bound():
+            return (getattr(context.context, "event", event) is event and plugin.follow_scope(event) == scope
+                    and not event.get_extra("dafeiyu_semantic_forgetting"))
+
+        if not bound():
+            return notice("本次出行的会话绑定已经变化。")
+        keep_outfit = not event.get_extra("fishworld_wake_id") and re.search(
+            r"(?:别|不用|无需)换衣|就穿(?:这身|睡衣)(?:出去|出门)", event.message_str or "")
+        if (args.get("by") in ("walk", "bike", "ebike", "bus", "subway", "taxi") and not keep_outfit
+                and args.get("place") not in (None, "home", "家")
+                and not event.get_extra("fishworld_clothing_considered")):
+            snapshot = event.get_extra("fishworld_heartbeat_snapshot")
+            observed = event.get_extra("fishworld_departure_overview")
+            if observed is not None:
+                raw = observed[1] if observed[0] == scope else ""
+            elif snapshot:
+                raw = overview_text(snapshot["result"]) if snapshot.get("scope") == scope else ""
+            else:
+                latest = event.get_extra("dafeiyu_latest_world_observation")
+                raw = (latest[1].get("result") or "") if latest and latest[0] == scope else ""
+            if not raw:
+                try:
+                    raw = overview_text(await asyncio.wait_for(read.call(context), timeout=5))
+                except Exception:
+                    raw = ""
+            if not bound():
+                return notice("本次出行的会话绑定已经变化。")
+            if cold_departure(raw, time.time()):
+                event.set_extra("fishworld_clothing_considered", True)
+                return notice("还在家，外头冷，身上是居家穿着，这次没有出发。先看自己的衣柜，"
+                              "想换就用 world_update 的真实 outfit 并确认穿好。若决定照旧出门，可以再次选这趟行程。")
+        return await move.call(context, **args)
+
+    wrapped = copy.copy(move)
+    wrapped.call, wrapped._departure_event = depart, event
+    request.func_tool = copy.copy(original)
+    request.func_tool.tools = [wrapped if tool is move else tool for tool in original.tools]
+
+
 class TravelGuard:
     def __init__(self, plugin, event, snapshot):
         self.plugin = plugin

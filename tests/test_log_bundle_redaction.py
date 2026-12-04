@@ -57,6 +57,30 @@ class LogBundle(TestCase):
                 redact_bundle(source,destination)
             self.assertEqual(destination.read_bytes(),b"original")
 
+    def test_current_collector_manifest_matches_delivered_bytes_and_counts_once(self):
+        with TemporaryDirectory() as folder:
+            source, output, again = (Path(folder)/n for n in ("raw.zip", "safe.zip", "again.zip"))
+            log = b"WebUI Token: " + br"\u001b[32mfixture-only\u001b[0m" + b"\n?token=fixture-only\n"
+            name = "container/napcat.log"
+            doc = {"summary":{"masked":1}, "entries":[{"entry":name,"bytes":len(log),"masked":1,"lines":2}]}
+            with ZipFile(source, "w") as z:
+                z.writestr(name, log)
+                z.writestr("日志清单.json", json.dumps(doc).encode("utf-8-sig"))
+                z.writestr("先看这里.txt", "遮盖疑似凭据 1 处。\r\n")
+                z.writestr("图片清单.json", b'{"images":[]}')
+            self.assertEqual(redact_bundle(source, output), 2)
+            self.assertEqual(redact_bundle(output, again), 0)
+            for archive in (output, again):
+                with ZipFile(archive) as z:
+                    data = z.read(name)
+                    self.assertNotIn(b"fixture-only", data)
+                    manifest = json.loads(z.read("日志清单.json"))
+                    row = manifest["entries"][0]
+                    self.assertEqual((row["masked"], row["bytes"], row["sha256"], manifest["summary"]["masked"]),
+                                     (3, len(data), hashlib.sha256(data).hexdigest(), 3))
+                    self.assertEqual(z.read("先看这里.txt").decode(), "遮盖疑似凭据 3 处。\r\n")
+                    self.assertEqual(z.read("图片清单.json"), b'{"images":[]}')
+
 
 if __name__ == "__main__":
     main(argv=[__file__])

@@ -69,6 +69,9 @@ class NativeHeartbeat(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(needs), {"吃撑了", "有点累", "体感很热", "淋湿了"})
         self.assertTrue(heartbeat.body_needs_attention(["体感有点热"], ["体感很热"]))
         self.assertFalse(heartbeat.body_needs_attention(["体感很热"], ["体感热"]))
+        self.assertTrue(heartbeat.body_needs_attention(["体感非常冷"], ["体感冻死了"]))
+        self.assertFalse(heartbeat.body_needs_attention(["体感冻死了"], ["体感冷"]))
+        self.assertFalse(heartbeat.body_needs_attention(["体感热死了"], ["体感非常热"]))
         self.assertTrue(heartbeat.body_needs_attention(["体感热"], ["体感冷"]))
         self.assertFalse(heartbeat.body_needs_attention(["很累", "很饿"], ["有点累", "肚子饿了"]))
 

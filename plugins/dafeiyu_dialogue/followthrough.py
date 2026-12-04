@@ -69,9 +69,11 @@ async def attach(plugin,event,req):
         return
     if not f["facts"] and event.get_extra("dafeiyu_prefetched_world_now"):
         f["facts"]=now_facts(event.get_extra("dafeiyu_prefetched_world_now"))
+        f["observed"] = (event.get_extra("fishworld_heartbeat_snapshot") or {}).get("at", time.time())
     need_photo_view=(f["intent"] or f["resume"]) and not (f["direct_photo"] and current_look(f)["look"] and f["facts"].get("你在"))
     if f["outing"] or need_photo_view:
         f["view"]=await current_route(plugin.context,event,f["scope"],details=True)
+        f["photo_lookup_at"]=time.time()
     packet={}
     if f["direct_photo"]:
         now = time.time()
@@ -112,12 +114,22 @@ async def tool_result(plugin,event,tool,args,result):
         return
     err=result.get("isError",False) if isinstance(result,dict) else getattr(result,"isError",False)
     if tool.name=="world_update" and args.get("outfit"):
+        if not err and raw_text(result).startswith(("好的", "开始换", "换上", "你换", "已经换")):
+            f["view"] = None
+            f["facts"].pop("穿着", None)
+            f["facts"].pop("worn_id", None)
+            f["observed"] = 0
+            f.pop("photo_lookup_at", None)
         await update_receipt(plugin,event,f,args,result)
         return
     text=raw_text(result)
     if err or text.lstrip().startswith("[E_"):return
     if tool.name=="world_now" and text:
-        f["facts"]=now_facts(text)
+        facts = now_facts(text)
+        if facts.get("你在"):
+            f["facts"]=facts
+            f["observed"]=time.time()
+            f["view"]=None
     elif tool.name=="world_do" and args.get("id") and text:
         if not str(args["id"]).startswith(("look-","try-")) and not re.search(r"失败|不能|没有这个|无法|做不了",text[:120]):
             f["change"]=str(args["id"])
@@ -125,6 +137,12 @@ async def tool_result(plugin,event,tool,args,result):
         if re.search(r"(?:后胎|车胎|轮胎).{0,12}(?:补好|修好|补上|修复)了",text) and not re.search(r"还没|如果|需要|要是",text):
             f["repair_done"]=True
     elif tool.name=="world_go" and args.get("by") and text and not re.search(r"不能|失败|无法",text[:120]):
+        if text.startswith(("好的。","好的，")):
+            f["view"]=None
+            f["facts"].pop("你在",None)
+            f["facts"].pop("在做",None)
+            f["observed"]=0
+            f.pop("photo_lookup_at", None)
         f["change"]="出发 "+str(args.get("place",""))
         self_mood.record_action(event,tool.name,args,text)
     elif tool.name=="world_say" and args.get("text") and text and not re.search(r"失败|不能|无法|未发送",text[:100]):

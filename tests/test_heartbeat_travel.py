@@ -57,7 +57,9 @@ class HeartbeatTravel(unittest.IsolatedAsyncioTestCase):
                 text = "可以步行，也可以打车。"
         else:
             stamp = datetime.fromtimestamp(self.now, BEIJING).strftime("%m-%d 周一 %H:%M")
-            text = f"{stamp} · 晴\n你在：{self.location}"
+            text = f"{stamp} · {getattr(self, 'weather', '晴')}\n你在：{self.location}"
+            if getattr(self, "outfit", ""):
+                text += "\n身体：体感正合适（屋里 22°C）\n穿着：" + self.outfit
         return CallToolResult(content=[TextContent(type="text",text=text)])
 
     async def wake(self, *, unified=False):
@@ -85,6 +87,28 @@ class HeartbeatTravel(unittest.IsolatedAsyncioTestCase):
         results = [r async for r in FunctionToolExecutor.execute(tool, context, **args)]
         self.assertEqual(len(results),1)
         return results[0]
+
+    async def test_cold_departure_in_homewear_offers_one_real_decision_before_moving(self):
+        direct = await self.bind()
+        self.location, self.weather, self.outfit = "家", "晴 3°C", "格子睡衣和拖鞋（薄，居家）"
+        event, request = await self.wake()
+        read_count = len(self.calls)
+        first = await self.execute(event, request, "world_go", place="library", by="taxi")
+        self.assertIn("还在家", first.content[0].text)
+        self.assertEqual(len(self.calls), read_count)
+        self.assertFalse(self.charges)
+        await self.execute(event, request, "world_go", place="library", by="taxi")
+        self.assertEqual(len(self.charges), 1)
+        # Normal bound QQ turns use the authorized reader before the paid move too.
+        second = ProviderRequest(prompt="去图书馆", func_tool=self.tools, system_prompt="")
+        await self.plugin.heartbeat_admit(direct, second)
+        await self.execute(direct, second, "world_go", place="library", by="taxi")
+        self.assertEqual(len(self.charges), 1)
+        self.assertEqual(self.calls[-1], ("world_now", {}))
+        stamp = datetime.fromtimestamp(self.now, BEIJING).strftime("%m-%d 周一 %H:%M")
+        for warm in ("晴 20°C\n你在：家\n穿着：睡衣", "晴 3°C\n你在：家\n穿着：厚外套",
+                     "晴 3°C\n你在：去家的路上（步行）\n穿着：薄睡衣"):
+            self.assertFalse(travel.cold_departure(stamp + " · " + warm, self.now))
 
     async def test_restarted_plugin_continues_paid_journey_instead_of_departing_again(self):
         await self.bind()
