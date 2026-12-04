@@ -9,7 +9,7 @@ import time
 
 from astrbot.core.agent.mcp_client import MCPTool
 
-from . import board, heartbeat_pace
+from . import board, heartbeat_pace, wording_trial
 from .core import BEIJING, COMPLETION_KINDS, MAX_SEEN, day_at, has_wake_quota, in_quiet_hours
 from .heartbeat_pace import INTERVAL
 from .heartbeat_world import EXCERPT_LIMIT, overview_minute, overview_text, read_overview, sleeping, unread, unread_rows
@@ -188,6 +188,8 @@ async def tick(plugin, cfg, now):
     record = state.get("heartbeat") or {}
     if record.get("scope") != scope:
         record = {"scope": scope, "inbox": []}
+    elif wording_trial.KEY in record and not wording_trial.current(state, now):
+        record.pop(wording_trial.KEY)
     slot = int(now // INTERVAL)
     new_slot = slot != record.get("slot")
     plan_in_progress = plugin._active_plan_offer and time.monotonic() < plugin._active_plan_offer["deadline"]

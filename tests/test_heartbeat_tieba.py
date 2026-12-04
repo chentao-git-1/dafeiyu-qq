@@ -11,7 +11,8 @@ import test_tieba_reader as pages
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.agent.tool import FunctionTool
 from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
-from astrbot.core.provider.entities import LLMResponse
+from astrbot.core.provider.entities import LLMResponse, ProviderRequest
+from astrbot_plugin_fishworld import wording_trial
 from astrbot_plugin_tieba_reader import reader
 from astrbot_plugin_tieba_reader.heartbeat import SESSION
 from astrbot_plugin_tieba_reader.main import TiebaReader
@@ -19,6 +20,7 @@ from astrbot_plugin_tieba_reader.pages import TiebaError
 from dafeiyu.dialogue.generation import claim_sources
 from dafeiyu.dialogue.growth import GLOBAL, GrowthStore
 from dafeiyu.dialogue.self_context import default_character
+from dafeiyu_dialogue.prompt_cache import project_turn_data
 
 
 LISTING = ('<div class="threadlist_title"><a href="/p/1234">月面速写</a></div>'
@@ -60,6 +62,98 @@ class HeartbeatTieba(unittest.IsolatedAsyncioTestCase):
         tool = self.request.func_tool.get_tool(tool_name)
         result, = [value async for value in FunctionToolExecutor.execute(tool, context, **args)]
         return json.loads(result.content[0].text)
+
+    async def pick_wording(self):
+        self.dialogue.config["personality_growth_v1"] = True
+        self.fetch.side_effect = [LISTING, pages.MODERN.replace("阴影画得很清楚。", "这月亮也太会拿捏光线了。")]
+        event = await self.wake()
+        self.assertIn("heartbeat.try_wording", self.request.system_prompt)
+        await self.call_reader(event, "tieba_forum", forum="天文")
+        await self.call_reader(event, "tieba_thread", thread=pages.POST)
+        await self.finish(event, {"try_wording": {"post": pages.POST, "quote": "拿捏"}, "reconsider_after_minutes": 5})
+
+    async def ordinary_request(self):
+        direct = await self.bind()
+        direct.message_str = "我把拍月亮的角度找到了"
+        direct.message_obj.raw_message = {}
+        req = ProviderRequest(prompt=direct.message_str, system_prompt="contract", func_tool=self.tools)
+        await self.dialogue.choose_path(direct, req)
+        await self.plugin.heartbeat_admit(direct, req)
+        return direct, req
+
+    async def test_first_short_phrase_available_immediately_without_permanent_growth(self):
+        await self.pick_wording()
+        self.plugin = self.load()
+        direct, req = await self.ordinary_request()
+        await self.plugin.heartbeat_admit(direct, req)
+        self.assertEqual(req.system_prompt.count("拿捏"), 1)
+        self.assertNotIn("太会", req.system_prompt)
+        self.assertNotIn(pages.POST, req.system_prompt)
+        self.assertNotIn("wording", self.plugin.growth_world_actions())
+        for spoken, expect in ((direct.message_str, True), ("嗯嗯", False)):
+            wire = [{"role": "system", "content": req.system_prompt}, {"role": "assistant", "content": "这个角度挺好。"},
+                    {"role": "user", "content": spoken}]
+            project_turn_data(wire, "contract", private_chat=True, private_input=(spoken, None))
+            self.assertNotIn("拿捏", wire[0]["content"])
+            self.assertEqual("拿捏" in wire[-1]["content"], expect)
+            self.assertTrue(wire[-1]["content"].endswith(spoken))
+        self.assertEqual(self.fetch.await_count, 2)
+        self.qq_send.assert_not_awaited()
+
+    async def test_fish_can_release_the_offered_phrase_on_a_later_heartbeat(self):
+        await self.pick_wording()
+        self.now += 300
+        await self.plugin.check()
+        self.assertEqual(len(self.events), 2)
+        event = self.events[-1]
+        req = await self.start_request(event)
+        self.assertIn("拿捏", req.system_prompt)
+        self.assertIn("放下", req.system_prompt)
+        await self.finish(event, {"try_wording": "放下"})
+        self.assertNotIn(wording_trial.KEY, self.plugin.store.data["heartbeat"])
+        _, req = await self.ordinary_request()
+        self.assertNotIn("拿捏", req.system_prompt)
+        self.qq_send.assert_not_awaited()
+
+    async def test_new_chosen_phrase_replaces_the_old_one_only_after_a_verified_read(self):
+        await self.pick_wording()
+        self.now += 300
+        self.fetch.side_effect = [LISTING, pages.MODERN.replace("阴影画得很清楚。", "稳稳的🐟")]
+        await self.plugin.check()
+        event = self.events[-1]
+        await self.start_request(event)
+        await self.call_reader(event, "tieba_forum", forum="天文")
+        post = await self.call_reader(event, "tieba_thread", thread="5678")
+        await self.finish(event, {"try_wording": {"post": post["url"], "quote": "稳稳的🐟"}})
+        state = self.plugin.store.data
+        wording_trial.apply_choice(state, event, "放下", self.now)  # This event was offered the previous phrase.
+        _, req = await self.ordinary_request()
+        self.assertIn("稳稳的🐟", req.system_prompt)
+        self.assertNotIn("拿捏", req.system_prompt)
+        self.assertNotIn("wording", self.plugin.growth_world_actions())
+        self.qq_send.assert_not_awaited()
+
+    async def test_trial_follows_current_binding_opt_in_and_beijing_calendar(self):
+        await self.pick_wording()
+        direct, req = await self.ordinary_request()
+        for config, key, value in ((self.dialogue.config, "personality_growth_v1", False),
+                                   (self.config, "watch_key", "fwr_changed")):
+            original = config[key]
+            config[key] = value
+            await self.plugin.heartbeat_admit(direct, req)
+            self.assertNotIn("拿捏", req.system_prompt)
+            config[key] = original
+        direct.message_obj.self_id = "other-account"
+        await self.plugin.heartbeat_admit(direct, req)
+        self.assertNotIn("拿捏", req.system_prompt)
+        direct.message_obj.self_id = "22"
+        self.now += 36 * 3600 - 1  # One second before the end of the next Beijing day.
+        await self.plugin.heartbeat_admit(direct, req)
+        self.assertIn("拿捏", req.system_prompt)
+        self.now += 1
+        await self.plugin.heartbeat_admit(direct, req)
+        self.assertNotIn("拿捏", req.system_prompt)
+        self.qq_send.assert_not_awaited()
 
     async def test_noticed_public_wording_can_change_later_chat_across_days(self):
         self.dialogue.config["personality_growth_v1"] = True
@@ -111,17 +205,26 @@ class HeartbeatTieba(unittest.IsolatedAsyncioTestCase):
         self.dialogue.config["personality_growth_v1"] = True
         event = await self.wake()
         check = event.get_extra("fishworld_witnessed_wording")
+        trial = event.get_extra("fishworld_witnessed_trial")
         quote = {"post": pages.POST, "quote": "阴影画得很清楚。"}
         await self.call_reader(event, "tieba_forum", forum="天文")
         self.assertIsNone(check(quote))
+        self.assertIsNone(trial(quote))
         await self.call_reader(event, "tieba_thread", thread="1234")
         self.assertIsNone(check(dict(quote, quote="月面速写")))
         self.assertIsNone(check(dict(quote, post=pages.POST + "9")))
         self.assertIsNone(check(dict(quote, quote="我读到的另一句话")))
+        for invalid in (dict(quote, quote="月面速写"), dict(quote, post=pages.POST + "9"),
+                        dict(quote, quote="我读到的另一句话")):
+            self.assertIsNone(trial(invalid))
+        self.assertEqual(trial(dict(quote, quote="清楚")), ("1234", "清楚"))
+        self.assertIsNone(check(dict(quote, quote="清楚")))
         self.assertEqual(check(quote), ("1234", quote["quote"]))
         self.dialogue.config["personality_growth_v1"] = False
         self.assertIsNone(check(quote))
-        await self.finish(event, {"noticed_wording": quote})
+        self.assertIsNone(trial(quote))
+        await self.finish(event, {"noticed_wording": quote, "try_wording": quote})
+        self.assertNotIn(wording_trial.KEY, self.plugin.store.data["heartbeat"])
         self.assertNotIn("wording", self.plugin.growth_world_actions())
         self.assertIsNone(check(quote))
 
@@ -131,6 +234,7 @@ class HeartbeatTieba(unittest.IsolatedAsyncioTestCase):
         await self.call_reader(event, "tieba_forum", forum="天文")
         await self.call_reader(event, "tieba_thread", thread="1234")
         await self.finish(event, {})
+        self.assertNotIn(wording_trial.KEY, self.plugin.store.data["heartbeat"])
         self.assertNotIn("wording", self.plugin.growth_world_actions())
 
     async def test_public_post_contact_details_are_not_saved_as_speech(self):
@@ -140,7 +244,9 @@ class HeartbeatTieba(unittest.IsolatedAsyncioTestCase):
         event = await self.wake()
         await self.call_reader(event, "tieba_forum", forum="天文")
         await self.call_reader(event, "tieba_thread", thread="1234")
-        await self.finish(event, {"noticed_wording": {"post": pages.POST, "quote": quote}})
+        choice = {"post": pages.POST, "quote": quote}
+        await self.finish(event, {"noticed_wording": choice, "try_wording": choice})
+        self.assertNotIn(wording_trial.KEY, self.plugin.store.data["heartbeat"])
         self.assertNotIn("wording", self.plugin.growth_world_actions())
         self.assertNotIn(quote, self.plugin.path.read_text(encoding="utf-8"))
 

@@ -8,7 +8,7 @@ from dafeiyu.media.voice.transcription import EMOTIONS
 
 TURN_SECTION = re.compile(
     r"(?:^|\n)<!-- BEGIN_(?P<name>DAFEIYU_(?:"
-    r"DIALOGUE_V2|HISTORICAL_TOOLS|GROUP_DATA|LEARNING_DATA|RELATIONSHIP|ACTION_FACTS|"
+    r"DIALOGUE_V2|HISTORICAL_TOOLS|GROUP_DATA|LEARNING_DATA|RELATIONSHIP|ACTION_FACTS|WORDING_TRIAL|"
     r"REQUEST_DATA|DIARY|WORLD_SNAPSHOT|WORLD_PREFETCH|WORLD_FACT_CHECK|PLACE_HISTORY|WORLD_DETAIL|WORLD_PLAN|WORLD_FOLLOWUP|WORLD_CONTINUITY|WORLD_HANDOVER|CONFIRMED_MEETINGS|PEER_DIALOGUE|SELF_MOOD|MOOD_RECEIPTS|MOOD_CONNECTIONS|ROUTE_TURN|SPOKEN_QUOTE|RECENT_REPLIES|COMPANION_CLOCK)"
     r"|JINGJING_SCHEDULE) -->\n"
     r"(?P<body>.*?)\n<!-- END_(?P=name) -->",
@@ -30,7 +30,7 @@ PRIVATE_VOICE = (
 )
 BACKCHANNEL=re.compile(r'(?:(?:嗯+|哦+|噢+|好[的哒嘞啦呀啊]*|行[的啦呀]*|知道[啦了]|收到|ok)[，,、 ～~。！!]*)+',re.I)
 INVITATION=re.compile(r'[?？]|要不要|要不我|想不想|要是你愿意|等你(?:同意|点头|确认)|你(?:说好|点头)|要听吗|听不听|想看吗|可以吗|行吗|好不[好]|需要我')
-AMBIENT={'DAFEIYU_WORLD_SNAPSHOT','JINGJING_SCHEDULE','DAFEIYU_COMPANION_CLOCK','DAFEIYU_RECENT_REPLIES'}
+AMBIENT={'DAFEIYU_WORLD_SNAPSHOT','JINGJING_SCHEDULE','DAFEIYU_COMPANION_CLOCK','DAFEIYU_RECENT_REPLIES','DAFEIYU_WORDING_TRIAL'}
 TRAVEL_TOPIC=re.compile(r'到家|出门|出发|动身|走去|上楼|到[了家]给你|(?:早上|上午|下午|晚上|待会儿?)(?:再|就)?[去走回]|(?:\d{1,2}[:：]\d{2}|[一二两三四五六七八九十]点半?)(?:左右)?(?:到|走|去|出门)')
 CHOICE_INVITE = re.compile(
     r"你(?:自己|自个儿|本人|到底|最|更|比较|倒|本来|会|还|真|心里|平时|要是|现在|呢|，|、|\s){0,5}"
