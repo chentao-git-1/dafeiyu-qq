@@ -491,6 +491,10 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
 
 
 
+    @filter.on_llm_request(priority=-sys.maxsize - 102)
+    async def resume_promised_shift(self,event,req):
+        await action_continuity.resume_shift(self,event,req)
+
     @filter.on_llm_response(priority=-sys.maxsize + 1)
     async def review_response(self, event, response):
         if event.get_extra("fishworld_heartbeat_standalone"):
@@ -783,6 +787,9 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         fact_check.observe(self,event,tool,arguments,result)
         text = result if isinstance(result,str) else None
         if observation is not None:text=observation.raw
+        elif (getattr(tool,'mcp_server_name',None)=='fish-world' and isinstance(result,dict)
+              and isinstance(result.get('content'),list)):
+            text=raw_text(result)
         if text is None:
             parts=getattr(result,'content',None)
             if isinstance(parts,list):

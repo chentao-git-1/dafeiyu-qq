@@ -122,6 +122,35 @@ class PhotoSceneEvidence(IsolatedAsyncioTestCase):
         event.set_extra("dafeiyu_image_result", {"delivery":"sent"})
         self.assertEqual(photo_reply.shot_wording(event, "公交上拍的。到家再聊。"), "到家再聊。")
 
+    async def test_booking_footer_and_stale_watch_never_release_an_unlocated_bus_photo(self):
+        from data.plugins.dafeiyu_dialogue import wardrobe
+        from data.plugins.dafeiyu_dialogue.world_activity import FLOW
+        app, _, world = native.app(self.root)
+        app.root = self.root
+        stamp = datetime(2026,12,4,18,48,37,tzinfo=SHANGHAI).timestamp()
+        clock = self.enterContext(patch("time.time",return_value=stamp))
+        receipt = ("好的。18:49 出发：步行到老城站（9 分钟，走老街） → 19:02 坐 37 路到住宅区站 → "
+                   "步行到松园小区（15 分钟，走公园路），19:27 到家。路上经过社区公园。车费 2 贝，还剩 805 贝。\n"
+                   "—— 现在 18:48 · 在去家的路上（准备出发），19:27 到")
+        tool = native.NS(name="world_go",mcp_server_name="fish-world")
+        ledger_for(app).observe(app.context,native.Event("回家"),tool,{"place":"home","by":"bus"},receipt,False,stamp)
+        del app.world_receipts
+        with patch.object(wardrobe,"current_route",AsyncMock(return_value=None)):
+            event, _ = await native.prepare(app,world,"看看你")
+            flow = event.get_extra(FLOW)
+            flow.update(view=None,facts={},observed=0)
+            scene, reason = await app.photo_before_draw(event)
+            self.assertFalse(reason)
+            self.assertIn("准备步行",scene["photo_place"])
+            self.assertNotIn("公交车里",portrait_prompt("公交车里坐着看书",scene))
+            # The watcher has lost its current position while the image was rendering.
+            clock.return_value += 180
+            latest, reason = await app.photo_before_draw(event,sending=True)
+            self.assertIsNone(latest)
+            self.assertIn("还没核实",reason)
+            self.assertFalse(app.active_portraits)
+            self.assertNotIn("公交上拍的",photo_reply.shot_wording(event,"图发过去啦！公交上拍的。"))
+
     async def test_in_transit_photo_needs_a_visible_match_before_delivery(self):
         app, world, _, _ = self.booked_trip()
         drawer = native.draw_fixture(app, self.root)

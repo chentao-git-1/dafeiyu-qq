@@ -47,6 +47,29 @@ class LogBundle(TestCase):
                 redact_bundle(source,source)
             self.assertEqual(source_hash,hashlib.sha256(source.read_bytes()).digest())
 
+    def test_login_link_qr_and_repeated_key_preserve_line_anchors(self):
+        with TemporaryDirectory() as temp:
+            source, output, again = [Path(temp)/n for n in ("in.zip","out.zip","again.zip")]
+            stamp = b"2026-12-04T18:00:00.123456Z "
+            qr = stamp + "\x1b[32m  ▄▀█ ▄█ \x1b[0m\r\n".encode()
+            login = b"https://txz.qq.com/p?f=1&k=fixture*qr-2026"
+            other = b"https://example.org/p?k=ordinary"
+            with ZipFile(source,"w") as z:
+                z.writestr("logs/napcat.log",qr + stamp + login + b"\n" + other)
+                z.writestr("notes.txt",b"ref=fixture*qr-2026")
+                z.writestr("images/unchanged.png",login)
+            self.assertEqual(redact_bundle(source,output),3)
+            self.assertEqual(redact_bundle(output,again),0)
+            with ZipFile(again) as z:
+                raw = z.read("logs/napcat.log")
+                self.assertEqual(raw.count(stamp),2)
+                self.assertIn(b"\r\n",raw)
+                self.assertNotIn("▀".encode(),raw)
+                self.assertNotIn(b"fixture*qr",raw)
+                self.assertIn(other,raw)
+                self.assertEqual(z.read("notes.txt"),b"ref="+MASK)
+                self.assertEqual(z.read("images/unchanged.png"),login)
+
     def test_bad_manifest_preserves_existing_destination(self):
         with TemporaryDirectory() as temp:
             source, destination=Path(temp)/"bad.zip",Path(temp)/"old.zip"

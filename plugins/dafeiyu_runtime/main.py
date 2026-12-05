@@ -31,6 +31,7 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 from astrbot.core.utils.session_lock import session_lock_manager
 
 from dafeiyu.runtime.flow import ChatFlow
+from dafeiyu.runtime.provenance import build
 from .ops import load_state, problem, result
 from .reliability import LoopWatchdog, ReplyReliability
 from .text_pacing import continuation_handled
@@ -78,6 +79,7 @@ class DafeiyuRuntime(Star):
         self.context.register_web_api('/dafeiyu_runtime/diagnostics', self.diagnostic_status, ['GET'], '回复耗时与服务商实际报告的用量（无正文）')
 
     async def initialize(self):
+        logger.info("[tinglan-runtime] %s", build())
         original_execute = self.original_execute
         await self.outbound.observe_bot()
         await self.outbound.seed_balance(Path(get_astrbot_data_path()))

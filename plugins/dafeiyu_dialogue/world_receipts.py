@@ -11,6 +11,8 @@ from astrbot.api import logger
 
 from .world_observation import SHANGHAI, binding_scope
 from . import meal_receipts, world_expenses
+from .trade_memory import TradeMemory
+from dafeiyu.life import vehicle_trades
 
 TTL = 30 * 60
 ITEM = r'[\w·（）() -]{1,36}?'
@@ -277,7 +279,7 @@ class WorldReceipts:
 
     def _bound(self, context, event, now):
         scope = binding_scope(context, event)
-        if not scope:
+        if not scope or event.get_extra("dafeiyu_semantic_forgetting"):
             return False
         identity = (*scope,event.get_extra('dafeiyu_context_epoch',None))
         if event.get_extra('dafeiyu_world_action_scope',identity)!=identity:
@@ -287,6 +289,7 @@ class WorldReceipts:
                 and isinstance(identity[2],int) and identity[2]<self.scope[2]):
             return False
         if self.scope != identity:
+            self.trades = TradeMemory(self.path, sha256(repr(identity).encode()).hexdigest())
             self.rows.clear()
             self.stock,self.stock_at=(),None
         if self.scope!=identity or self.day!=day:
@@ -331,6 +334,8 @@ class WorldReceipts:
                                (scope,expense.when,expense.place,expense.command,expense.amount,expense.note,expense.fingerprint))
                 elif entry is None:
                     db.execute('DELETE FROM expenses WHERE scope!=?',(scope,))
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='vehicle_trades'").fetchone():
+                        db.execute('DELETE FROM vehicle_trades WHERE scope!=?',(scope,))
                     self.expenses.extend(reversed(self._expense_query(db,self.day)))
                     rows=db.execute('SELECT action,item,at,occurred,command FROM actions ORDER BY at DESC LIMIT 24').fetchall()
                     self.completed.extend(Receipt(a,i,'confirmed',t,w,c) for a,i,t,w,c in reversed(rows))
@@ -482,6 +487,8 @@ class WorldReceipts:
         command = str((args or {}).get('id') or '')[:80] if name=='world_do' else ''
         local = datetime.fromtimestamp(now,SHANGHAI)
         when_now=local.isoformat(timespec='minutes')[:16]
+        if not failed and (trade := vehicle_trades.receipt(command, text)):
+            self.trades.finish(command, str(event.message_obj.message_id), now, trade)
         if not failed:
             for payment in world_expenses.read(name,args or {},text,now):
                 self._remember_expense(payment)
@@ -550,7 +557,7 @@ class WorldReceipts:
     def facts(self, context, event, now):
         if not self._bound(context,event,now):
             return []
-        facts=[]
+        facts=self.trade_facts()
         human=getattr(event,'message_str','') or ''
         rows=list(self.rows)
         if FOOD_RECALL.search(human):
@@ -565,6 +572,9 @@ class WorldReceipts:
         for day in event.get_extra('dafeiyu_expense_days',()):
             facts.extend(self.expense_day(context,event,day,now))
         return list({row['id']:row for row in facts}.values())
+
+    def trade_facts(self):
+        return self.trades.facts(lambda t: datetime.fromtimestamp(t, SHANGHAI).isoformat(timespec="minutes"))
 
     def current_acks(self,context,event,now):
         scope,acks=event.get_extra(TURN_ACKS,(None,{}))
@@ -643,6 +653,8 @@ class WorldReceipts:
             return text
         if CREATIVE.search(human):
             return text
+        if any(word in text for word in ("自行车","旧车","单车")):
+            text = self.trades.wording(text)
         if "吃" in text:
             text = meal_receipts.wording(text, (r for r in self.completed
                 if r.action in meal_receipts.LABELS and 0 <= now - r.observed <= TTL))

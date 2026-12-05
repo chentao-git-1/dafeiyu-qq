@@ -293,7 +293,9 @@ class DafeiyuDraw(Star):
                         path.unlink(missing_ok=True)
                         return "这张照片发送前未能核实约定。"
                     latest,reason=await check(event,sending=True)
-                    if scene and latest and (latest.get("look") != scene.get("look") or
+                    if scene and scene.get("travel") and (not latest or not latest.get("photo_place") or latest.get("boarding_unverified")):
+                        reason = "发送时没有核实这段行程，这张先不发了。"
+                    elif scene and latest and (latest.get("look") != scene.get("look") or
                             (scene.get("travel") or latest.get("travel")) and latest.get("photo_place") != scene.get("photo_place")):
                         reason = "取景时的穿着或行程已经变化，这张先不发了。"
                     if reason:

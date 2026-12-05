@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tempfile
 
 
@@ -57,6 +58,20 @@ def installation_plan(target, core_target=None, repository=REPOSITORY):
     return plan
 
 
+def source_revision(repository):
+    try:
+        def git(*args):
+            return subprocess.check_output(["git","-C",str(repository),*args],
+                                           stderr=subprocess.DEVNULL,text=True,timeout=3).strip()
+        if Path(git("rev-parse","--show-toplevel")).resolve() == Path(repository).resolve():
+            sha = git("rev-parse","HEAD")
+            if re.fullmatch(r"[0-9a-f]{40}",sha):
+                return sha + ("-dirty" if git("status","--porcelain","--","plugins","src","scripts/install_plugins.py") else "")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
+
+
 def install(target, identities, core_target=None, repository=REPOSITORY):
     if (not isinstance(identities, dict)
             or not all(str(key).isdigit() and str(value).isdigit() for key, value in identities.items())):
@@ -70,6 +85,8 @@ def install(target, identities, core_target=None, repository=REPOSITORY):
             prepared = staged / str(index)
             shutil.copytree(source, prepared, ignore=IGNORE)
             render_tree(prepared, identities)
+            if index == 0:
+                (prepared / "source-revision").write_text(source_revision(repository) + "\n", encoding="ascii")
         for index, (_, destination) in enumerate(plan):
             # Refuse existing paths, including changes since preflight.
             destination.parent.mkdir(parents=True, exist_ok=True)

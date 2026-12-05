@@ -559,7 +559,7 @@ class GenerationWorkflow:
             change=generated.fishworld_plan
             if not change and f and not recover:
                 change=accepted_plan(event,f,body)
-            if (event.get_extra('fishworld_plan_scope') and not recover
+            if ((event.get_extra('fishworld_plan_scope') or event.get_extra('fishworld_intent_offer')) and not recover
                     and privacy.get('action','none') == 'none'):
                 from dafeiyu.memory.interaction import SENSITIVE
 

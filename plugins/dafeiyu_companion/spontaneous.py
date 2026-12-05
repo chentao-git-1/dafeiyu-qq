@@ -9,6 +9,7 @@ import json
 import time
 
 from astrbot.api import logger
+from dafeiyu.runtime.provenance import build
 from astrbot.api.event import MessageChain
 from astrbot.core.message.components import Plain
 from dafeiyu.dialogue.growth import WORLD_ACTIONS
@@ -300,7 +301,7 @@ class InitiativeEngine:
                     await asyncio.to_thread(self.store.finish_evaluation,day,slot,'filtered',minutes)
                     await asyncio.to_thread(self.store.diagnose,'skip','semantic_review_declined');return
                 since = self.clock()
-                previous_receipt = await self.question_receipt(body, since) if wants_answer or casual_share else None
+                previous_receipt = await self.question_receipt(body, since)
                 async with self.plugin.lock:
                     if (not self.allowed() or not await self.source_valid(source)
                             or not await asyncio.to_thread(self.store.reserve,day,slot,source['id'],source['kind'],epoch,
@@ -316,12 +317,15 @@ class InitiativeEngine:
                 await asyncio.to_thread(self.store.finish,day,slot,'sent' if sent else 'unknown','' if sent else 'send_not_confirmed')
                 if sent and previous_receipt is not None:
                     receipt = await self.question_receipt(body, since)
-                    if (message_id({'message_id': receipt}) and receipt != previous_receipt
-                            and OWNER not in self.plugin.state.get('care_disabled', [])):
+                    if message_id({'message_id': receipt}) and receipt != previous_receipt:
+                        category = "daily_chat" if source["kind"] in SELF_SHARE_KINDS else "initiative_other"
+                        logger.info("[owner-delivery] source=%s %s",category,build())
+                        if OWNER in self.plugin.state.get("care_disabled", []):
+                            return
                         try:
                             if wants_answer:
                                 await asyncio.to_thread(self.store.arm_reply_wait, 'qq:' + receipt, sent_at, epoch)
-                            elif not sharing_again:
+                            elif casual_share and not sharing_again:
                                 await asyncio.to_thread(self.store.confirm_share_pause, day, slot, epoch, minutes)
                         except Exception as error:
                             logger.warning('[initiative] Could not record confirmed share timing (%s)', type(error).__name__)

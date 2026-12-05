@@ -213,7 +213,7 @@ def confirmed_image(event):
 
 
 def shot_wording(event, text):
-    if not event.get_extra("dafeiyu_shutter_scene") or not text:
+    if not text or not (event.get_extra("dafeiyu_shutter_scene") or event.get_extra("dafeiyu_photo_withheld")):
         return text
     withheld = event.get_extra("dafeiyu_photo_withheld")
     if not withheld and (event.get_extra("dafeiyu_image_result") or {}).get("delivery") != "sent":

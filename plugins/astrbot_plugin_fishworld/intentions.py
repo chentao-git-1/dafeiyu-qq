@@ -84,7 +84,40 @@ def explicit_clause(sentence,next_step):
     return False
 
 
+WORK_TARGET = {"tool":"world_do", "id":"work"}
+SHIFT_PROMISE = re.compile(r"^(?:那|我|等我|等|好[啊呀的]?[，,]\s*)*吃完(?:了|饭|面|这碗面)?[，,]?\s*"
+                           r"(?:我)?(?:就|再)(?P<next>(?:去|在[\w·]{1,12}?)?(?:打(?:打|个|份)?零工|上(?:一|个)?班))"
+                           r"(?=$|[，,。！!])")
+STOP_SHIFT = re.compile(r"^(?:(?:那|今天|先|你|吃完(?:饭|面)?)[，, ]*)*(?:别|不用|不要|不必|不去|别再)"
+                        r"(?:再|去|在[\w·]{1,12})?(?:上(?:一|个)?班|打(?:打|个|份)?零工)(?:了|啦|吧|哈)?[。！! ]*$")
+
+
+def spoken_meal_shift(row):
+    return (isinstance(row,dict) and row.get("source") == "私聊已说出口" and row.get("target") == WORK_TARGET
+            and isinstance(row.get("after"),dict) and str(row["after"].get("label","")).startswith("吃"))
+
+
+def meal_shift(event, step):
+    if (event.get_extra("fishworld_shift_retracted") or not step or step["finished"]
+            or not step["label"].startswith("吃") or not step.get("place")):
+        return None
+    for row in event.get_extra("dafeiyu_confirmed_delivery", []) or ():
+        if row.get("kind") != "reply" or not isinstance(row.get("text"),str):
+            continue
+        for sentence in re.split(r"[。！!\n]", row["text"]):
+            if REPORTED.search(sentence) or re.search(r"[?？]|也许|可能|如果|要是|再说|开玩笑",sentence):
+                continue
+            match = SHIFT_PROMISE.match(sentence.strip())
+            if match:
+                venue = re.match(r"在(.+?)(?:上(?:一|个)?班|打(?:打|个|份)?零工)",match["next"])
+                if venue and venue[1] not in ("这儿","这里","这家店") and venue[1] not in step["place"]:
+                    continue
+                return match["next"], "私聊已说出口", step, WORK_TARGET, row.get("at")
+
+
 def proposed(event,change,step,auto):
+    if not auto and (promise := meal_shift(event, event.get_extra("fishworld_meal_step") or step)):
+        return promise
     if isinstance(change,dict) and change.get("op")!="intend":return None
     next_step=change.get("next") if change else None
     target=target_of(change.get("target")) if change else None
@@ -124,6 +157,8 @@ def native_started(target,name,args,text):
     if not all(args.get(k)==v for k,v in target.items() if k!="tool"):return False
     head=text.partition("\n")[0]
     if re.search(r"失败|不能|无法|没有这|取消|找不到|未开始",head):return False
+    if name=="world_do" and target.get("id")=="work":
+        return bool(re.match(r"^好的[，。]\s*你在[^。，]{1,35}上了一班[（(]",head))
     if name=="world_go":return bool(args.get("by") and re.match(r"^好的[，。].{0,35}出发",head))
     if name=="world_update":return bool(re.match(r"^(?:好的[，。]\s*)?(?:你|已|开始|正在).{0,16}(?:换上|换衣|换成|开始换|正在换|换好)",head))
     return bool(re.match(r"^好的[，。]\s*你(?:又)?(?:开始|打包了|买了|吃了|把|完成了)",head))
@@ -136,8 +171,37 @@ class Intentions:
 
     def current_intention(self,event):
         scope=self.follow_scope(event)
-        if not scope or not self.config.get("plan_wakes",False) or self.store.data.get("paused"):return None
-        return visible(self.store.data.get("world_intention"),scope,event.get_extra("dafeiyu_context_epoch"),time.time())
+        if not scope or self.store.data.get("paused"):
+            return None
+        row = visible(self.store.data.get("world_intention"),scope,event.get_extra("dafeiyu_context_epoch"),time.time())
+        if self.config.get("plan_wakes",False) or self.config.get("heartbeat_enabled",True) and spoken_meal_shift(row):
+            return row
+
+    async def offer_intention(self,event,now,*,meal_only=False):
+        if any(event.get_extra(k) for k in ("cron_job","cron_payload","fishworld_manual_wake","dafeiyu_semantic_forgetting")):
+            return
+        state = self.store.data
+        offer = dict(binding=state["binding"],key_hash=state["key_hash"],epoch=event.get_extra("dafeiyu_context_epoch"),
+                     observed_at=now,previous=state.get("world_intention"),meal_only=meal_only)
+        if not event.get_extra("fishworld_wake_id") and STOP_SHIFT.fullmatch((getattr(event,"message_str","") or "").strip()):
+            event.set_extra("fishworld_shift_retracted",True)
+            current = self.current_intention(event)
+            if spoken_meal_shift(current):
+                if origin_time(event,offer,now) >= current.get("source_at",current["at"]):
+                    await self.change_meal_shift(event,current)
+            elif event.get_extra("fishworld_meal_step"):
+                # A previous owner's turn may still be delivering its promise.
+                # Advance the snapshot so its late receipt cannot revive this shift.
+                scope = scope_key(self.follow_scope(event),offer["epoch"])
+                previous = offer["previous"] or {}
+                fence = dict(previous) if previous.get("scope")==scope else {"scope":scope}
+                fence["shift_cancelled_at"] = origin_time(event,offer,now)
+                offer["meal_retraction"] = True
+                await self.swap_intention(event,offer,fence)
+        else:
+            await self.remember_finished_step(event,offer)
+        offer["previous"] = state.get("world_intention")
+        event.set_extra("fishworld_intent_offer",offer)
 
     async def remember_next(self,event):
         offer=event.get_extra("fishworld_intent_offer")
@@ -145,22 +209,30 @@ class Intentions:
                 or event.get_extra("dafeiyu_semantic_forgetting") or event.get_extra("fishworld_manual_test")
                 or event.get_extra("fishworld_manual_wake") or event.get_extra("cron_job") or event.get_extra("cron_payload")):return
         scope=self.follow_scope(event)
-        if not scope or not self.config.get("plan_wakes",False):return
+        if not scope:return
         auto=bool(event.get_extra("fishworld_wake_id"))
         change=event.get_extra("fishworld_plan_change")
         step=event.get_extra("fishworld_local_step")
         row=offer["previous"]
         now=time.time()
         old=visible(row,scope,offer["epoch"],now)
+        if auto and spoken_meal_shift(old):
+            return
         if old and isinstance(change,dict) and change.get("op")=="clear" and change.get("id")==old["id"]:
             new=retired(old,event,offer,now)
         else:
-            item=proposed(event,change,step,auto)
+            if offer.get("meal_only"):
+                item = None if auto else meal_shift(event,event.get_extra("fishworld_meal_step"))
+            else:
+                item=proposed(event,change,step,auto)
             if not item:return
             next_step,source,anchor,target,sent_at=item
             from dafeiyu.memory.interaction import SENSITIVE
             if SENSITIVE.search(next_step) or (old and old["next"]==next_step and old.get("target")==target):return
             source_at=origin_time(event,offer,now)
+            if (target == WORK_TARGET and isinstance(row,dict) and row.get("scope")==scope_key(scope,offer["epoch"])
+                    and source_at < row.get("shift_cancelled_at",0)):
+                return
             if (isinstance(row,dict) and row.get("scope")==scope_key(scope,offer["epoch"])
                     and type(row.get("source_at")) in (int,float) and source_at<row["source_at"]):return
             at=sent_at if type(sent_at) in (int,float) and offer["observed_at"]-1<=sent_at<=now+1 else offer["observed_at"]
@@ -171,11 +243,28 @@ class Intentions:
             if isinstance(row,dict) and row.get("id")==new["id"]:return
         await self.swap_intention(event,offer,new)
 
+    async def change_meal_shift(self, event, row, *, reserve=False, rejected=False):
+        if not row or self.current_intention(event) != row or row.get("target") != WORK_TARGET:
+            return False
+        now = time.time()
+        state = self.store.data
+        offer = dict(previous=row, binding=state["binding"], key_hash=state["key_hash"],
+                     epoch=event.get_extra("dafeiyu_context_epoch"), observed_at=now)
+        new = dict(row, attempted=True) if reserve else retired(row,event,offer,now)
+        if reserve and row.get("attempted"):
+            return False
+        if rejected:
+            new = dict(row,attempted=False)
+        return await self.swap_intention(event,offer,new)
+
     async def swap_intention(self,event,offer,new):
         async with self.lock:
             state=self.store.data
+            meal_enabled = self.config.get("heartbeat_enabled",True) and (
+                offer.get("meal_retraction") or spoken_meal_shift(new)
+                or spoken_meal_shift(offer["previous"]) and new.get("id") == offer["previous"]["id"])
             if (not self.follow_scope(event) or state["binding"] is not offer["binding"] or state["key_hash"]!=offer["key_hash"]
-                    or state.get("paused") or not self.config.get("plan_wakes",False)
+                    or state.get("paused") or not (self.config.get("plan_wakes",False) or meal_enabled)
                     or event.get_extra("dafeiyu_context_epoch")!=offer["epoch"]
                     or state.get("world_intention")!=offer["previous"]):return
             state["world_intention"]=new

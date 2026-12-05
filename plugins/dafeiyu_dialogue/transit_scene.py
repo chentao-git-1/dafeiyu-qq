@@ -49,18 +49,12 @@ def bus_leg(schedule, recorded, now, view, waiting):
         return dict(result, leg="步行", departure=(station if now < station.timestamp() else end).timestamp())
     if before:
         return dict(result, waiting_for="公交车", departure=board.timestamp())
-    # A timetable alone doesn't confirm boarding.
-    return result
+    # A generic “公交” travel mode does not attest that she boarded this service.
+    onboard = re.search(r"(?:正(?:在)?(?:乘坐|坐)|已(?:经)?上了|公交车(?:上|内)|车厢内)",view["text"])
+    return dict(result, boarding_unverified=not bool(onboard), departure=alight.timestamp())
 
 
-def with_departure(plugin, event, view, now):
-    if not view or view.get("kind") != "trip":
-        return view
-    view = {k: v for k, v in view.items() if k not in ("departure", "waiting_for", "before_boarding", "leg")}
-    where = view.get("text", "")
-    waiting = WAIT.search(where)
-    # A paid trip's dated native receipt survives a restart. Only the latest
-    # paid departure can describe this leg, and its destination must match.
+def latest_route(plugin, event, now):
     ledger = ledger_for(plugin)
     rows = ledger.expense_day(plugin.context, event, None, now)
     local = datetime.fromtimestamp(now, SHANGHAI)
@@ -69,14 +63,37 @@ def with_departure(plugin, event, view, now):
         try:
             rows += ledger.expense_day(plugin.context, event, yesterday, now)
         except (OSError, sqlite3.Error):
-            pass  # The live location can still establish that she is waiting.
-    for row in rows:
+            pass
+    return next((row for row in rows if re.match(r"^(?:\d\d:\d\d )?出发[：:]", row["receipt"])), None)
+
+
+def departure_fallback(plugin, event, now):
+    row = latest_route(plugin,event,now)
+    if not row or not (schedule := BUS_ROUTE.match(row["receipt"])):
+        return None
+    recorded = datetime.fromisoformat(row["at"]).replace(tzinfo=SHANGHAI)
+    end = clock_at(schedule[5],recorded.timestamp())
+    if end and recorded.timestamp() <= now < end.timestamp():
+        # The booking establishes a trip. Only a recent native location footer
+        # can establish the camera position if the live viewer is unavailable.
+        return {"time":recorded.isoformat() if "的路上" in row["place"] else None,
+                "kind":"trip", "text":row["place"], "to":row["command"]}
+
+
+def with_departure(plugin, event, view, now):
+    if not view or view.get("kind") != "trip":
+        return view
+    view = {k: v for k, v in view.items() if k not in ("departure", "waiting_for", "before_boarding", "leg", "boarding_unverified")}
+    where = view.get("text", "")
+    waiting = WAIT.search(where)
+    # A paid trip's dated native receipt survives a restart. Only the latest
+    # paid departure can describe this leg, and its destination must match.
+    row = latest_route(plugin, event, now)
+    if row:
         bus = BUS_ROUTE.match(row["receipt"])
         schedule = bus or DEPARTURE.match(row["receipt"])
         if not schedule:
-            if re.match(r"^(?:\d\d:\d\d )?出发[：:]", row["receipt"]):
-                break
-            continue
+            return dict(view, waiting_for=waiting[1]) if waiting else view
         dest = schedule[6 if bus else 3].strip()
         if row["command"] and view.get("to"):
             same_trip = row["command"] == view["to"]
@@ -84,20 +101,19 @@ def with_departure(plugin, event, view, now):
             same_trip = (dest == view.get("to_name") or f"去{dest}的路上" in where
                          or dest == "家" and "回家的路上" in where)
         if not same_trip:
-            break
+            return dict(view, waiting_for=waiting[1]) if waiting else view
         try:
             recorded = datetime.fromisoformat(row["at"]).replace(tzinfo=SHANGHAI).timestamp()
         except (TypeError, ValueError):
-            break
+            return dict(view, waiting_for=waiting[1]) if waiting else view
         if bus:
             return bus_leg(bus, recorded, now, view, waiting)
         departs = clock_at(schedule[1], recorded)
         vehicle = VEHICLE_NAME[schedule[2]]
         if "（步行）" in where or waiting and waiting[1] not in (vehicle, "车"):
-            break
+            return dict(view, waiting_for=waiting[1]) if waiting else view
         if departs and recorded <= now < departs.timestamp():
             return dict(view, waiting_for=waiting[1] if waiting else vehicle, departure=departs.timestamp())
-        break
     return dict(view, waiting_for=waiting[1]) if waiting else view
 
 
