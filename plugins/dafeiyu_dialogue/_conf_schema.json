@@ -1,4 +1,14 @@
 {
+  "interim_min_expected_seconds": {
+    "type": "int",
+    "default": 5,
+    "description": "预计工具耗时严格超过该秒数才允许模型自选过渡语。负数关闭。"
+  },
+  "format_recovery_retries": {
+    "type": "int",
+    "default": 1,
+    "description": "主回复结构失败时用同一上下文重试的次数，0 使用旧恢复策略。"
+  },
   "relationship_memory_v1": {
     "type": "bool",
     "description": "在正常聊天生成中形成可修正的关系看法，确认送达后保存；无分数、等级或额外模型调用",
@@ -37,7 +47,7 @@
   },
   "chat_model_verification": {
     "type": "bool",
-    "description": "额外聊天核对总开关，默认关闭。关闭时不调用回复审稿、改写复验、记忆二次判定、周期性事项复查或模型格式恢复；本地权限、来源与送达检查保留。旧 response_review 配置不会自行开启此开关。",
+    "description": "额外聊天核对总开关，默认关闭。关闭时不调用回复审稿、改写复验、记忆二次判定、周期性事项复查或额外审稿式恢复。主回复同上下文重试由 format_recovery_retries 单独控制；本地权限、来源与送达检查保留。旧 response_review 配置不会自行开启此开关。",
     "default": false
   },
   "response_review": {

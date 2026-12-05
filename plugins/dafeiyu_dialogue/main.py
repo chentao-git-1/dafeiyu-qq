@@ -30,6 +30,7 @@ from dafeiyu.dialogue.self_state import self_state
 from dafeiyu.dialogue.generation import parse_generation, claim_sources, validate_claim_sources, request_contract
 from dafeiyu.dialogue.learning import LearningStore, proposals
 from dafeiyu.dialogue.indexes import SourceIndex
+from . import turn_progress
 from .provider_contract import ProviderContracts,arm_contract
 from .metering import MeteredProvider
 from dafeiyu.dialogue.growth import GrowthStore,GLOBAL,own_experiences,preference_experiences,relation,perspective
@@ -56,7 +57,7 @@ from . import speech_receipt
 from .wardrobe import guard_draw, finish_draw, portrait_prompt, reserve_change
 
 
-@register('dafeiyu_dialogue', 'Local', '自主表达、真实相处记忆与送达后学习', '0.8.0')
+@register('dafeiyu_dialogue', 'Local', '自主表达、真实相处记忆与送达后学习', '0.9.0')
 class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicSharing, RelationshipContext, Star):
     optional_world_share=True
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -470,6 +471,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                 photo_reply.restrict_redraw(event,req,source['text'])
                 action_continuity.attach(self,event,req)
                 await action_continuity.prepare_owner_order(self,event,req)
+                turn_progress.prepare(event, req, self.config.get('interim_min_expected_seconds', 5))
                 # Final fact/receipt guards and confirmed-delivery recording remain active.
         except asyncio.CancelledError:
             raise
@@ -539,6 +541,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
             last=run_context.messages[-1]
             if getattr(last,'role',None)=='assistant' and not getattr(last,'tool_calls',None):last._no_save=True
             photo_reply.save_image(event,run_context)
+        turn_progress.save(event, run_context)
         if not self.feature('learning_v2'):return
         epoch=await asyncio.to_thread(self.learning_store().context_epoch)
         action=event.get_extra('dafeiyu_privacy_action','none')
@@ -682,6 +685,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
 
     @filter.on_using_llm_tool(priority=-sys.maxsize + 1)
     async def review_tool_message(self, event, tool, arguments):
+        await turn_progress.before(self, event, tool, arguments)
         action_continuity.before_read(event,tool,arguments)
         if event.get_extra(ACTIVE_KEY, False):
             turn = action_continuity.private_action_turn(self, event, tool)
@@ -1037,7 +1041,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
 
     async def status(self):
         relationship_state=await asyncio.to_thread(self.relationship_store().status) if self.relationship_enabled() else {}
-        return json_response({'version': '0.8.0', 'mode': self.config.get('mode', 'shadow'),
+        return json_response({'version': '0.9.0', 'mode': self.config.get('mode', 'shadow'),
             'relationship_memory':dict(enabled=self.relationship_enabled(),**relationship_state,
                 numeric_scores=False,count_based_levels=False,extra_model_calls=0,confirmed_delivery_only=True,
                 mutable_views=True,scope='same_person_same_conversation'),

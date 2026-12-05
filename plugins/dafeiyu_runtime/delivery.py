@@ -1,11 +1,13 @@
 """Shared, event-local record of QQ deliveries confirmed by the sender."""
 import time
 import logging
+from contextvars import ContextVar
 from astrbot.api import logger
 from dafeiyu.runtime.provenance import build
 from dafeiyu.runtime.outbound import BOT, PREFIX
 from dafeiyu.dialogue.bubbles import reply_text as reply_text
 
+INTERIM_SEND = ContextVar('dafeiyu_interim_send', default=None)
 RECEIPTS_KEY = 'dafeiyu_confirmed_delivery'
 
 

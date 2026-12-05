@@ -151,10 +151,25 @@ class ProviderContracts:
                     reminder=next((p.text for p in getattr(runner.req,'extra_user_content_parts',()) or ()
                                    if isinstance(getattr(p,'text',None),str) and p.text.startswith('<system_reminder>')
                                    and p.text.endswith('</system_reminder>')),None) if binding[3] else None
-                    return NativeContexts(result,binding[1],getattr(runner.req,'_dafeiyu_route_decision',False),
+                    from .turn_progress import project
+                    result = project(result, runner.req)
+                    bound = NativeContexts(result,binding[1],getattr(runner.req,'_dafeiyu_route_decision',False),
                                           getattr(runner.req,'_dafeiyu_outfit_choice',None),
                                           getattr(runner.req,'_dafeiyu_voice_tones',()),binding[3],
                                           binding[4]() if closing else (),(binding[5],reminder),runner.req if binding[3] else None)
+                    if getattr(runner.provider, '_dafeiyu_generation_json_owner', None) is not owner:
+                        async def retry_format():
+                            reply = await runner.provider.text_chat(
+                                contexts=bound, func_tool=None, session_id=runner.req.session_id,
+                                conversation_id=getattr(runner.req.conversation, 'cid', None),
+                                extra_user_content_parts=runner.req.extra_user_content_parts,
+                                model=runner.req.model, abort_signal=runner._abort_signal, request_max_retries=1)
+                            if getattr(reply, 'tools_call_name', None):
+                                raise ValueError('Unexpected tool in format recovery')
+                            return reply.completion_text
+                        runner.req._dafeiyu_retry_format = retry_format
+                    bound.request = runner.req
+                    return bound
                 return result
             @functools.wraps(original_reset)
             async def reset(runner, *args, **kwargs):
@@ -293,6 +308,22 @@ class ProviderContracts:
                         result = await chat(*args, **dict(kwargs, tool_choice='auto'))
             finally:WIRE_SCOPE.reset(token)
             if own:
+                request = getattr(contexts, 'request', None)
+                if request is not None and not getattr(result, 'tools_call_name', None):
+                    # Preserve this final invocation, including every native tool result.
+                    # A retry can only produce text and never replays a tool.
+                    retry_kwargs = dict(kwargs, func_tool=None)
+                    retry_kwargs.pop('tool_choice', None)
+                    async def retry_format():
+                        scope = WIRE_SCOPE.set((True, False, voice_tones, private_chat))
+                        try:
+                            recovered = await chat(*args, **retry_kwargs)
+                            if getattr(recovered, 'tools_call_name', None):
+                                raise ValueError('Unexpected tool in format recovery')
+                            return recovered.completion_text
+                        finally:
+                            WIRE_SCOPE.reset(scope)
+                    request._dafeiyu_retry_format = retry_format
                 turn_audit.observe_choice(nonce,result,kwargs.get("func_tool"))
                 if getattr(result,'tools_call_name',None):result.completion_text=''
                 usage=getattr(result, 'usage', None)

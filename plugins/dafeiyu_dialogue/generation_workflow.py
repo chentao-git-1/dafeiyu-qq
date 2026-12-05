@@ -262,6 +262,21 @@ class GenerationWorkflow:
             return parse_scoped(event,text)
         except (ValueError, TypeError) as error:
             turn_audit.failed_shape(event, text, error)
+            retries = max(0, getattr(self,'config',{}).get('format_recovery_retries', 1))
+            req = event.get_extra('dafeiyu_native_request')
+            retry = getattr(req, '_dafeiyu_retry_format', None)
+            if retries and retry and not photo_reply.confirmed_image(event):
+                event.set_extra('dafeiyu_format_retry_managed', True)
+                for attempt in range(event.get_extra('dafeiyu_format_retries', 0), retries):
+                    if (event.get_extra('dafeiyu_reply_delivery', {}) or {}).get('expired'):
+                        break
+                    event.set_extra('dafeiyu_format_retries', attempt + 1)
+                    raw = await asyncio.wait_for(retry(), timeout=30)
+                    try:
+                        return parse_scoped(event, raw)
+                    except (ValueError, TypeError):
+                        continue
+                raise
             if photo_reply.confirmed_image(event):
                 raise
             if private_diary.pages(event):
@@ -621,7 +636,7 @@ class GenerationWorkflow:
                 event.set_extra('dafeiyu_learning_pending',[])
                 self.review_stats['photo_only_turns']+=1
                 return
-            if (self.model_verification_enabled() and stage=='format' and not event.get_extra('dafeiyu_recovery_attempts',0)
+            if (not event.get_extra('dafeiyu_format_retry_managed') and self.model_verification_enabled() and stage=='format' and not event.get_extra('dafeiyu_recovery_attempts',0)
                     and not event.get_extra('dafeiyu_confirmed_delivery',[])
                     and not (event.get_extra('dafeiyu_reply_delivery',{}) or {}).get('expired')):
                 event.set_extra('dafeiyu_recovery_attempts',1)
