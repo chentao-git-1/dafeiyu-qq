@@ -49,6 +49,8 @@ async def decide_reply_wait(provider, wait, now, previous_question, mood, recent
         "发问北京时间": datetime.fromtimestamp(wait["sent_at"], TZ).isoformat(timespec="minutes"),
         "已等待分钟": max(0, int((now - wait["sent_at"]) // 60)),
     }
+    if 'contact_budget' in wait:
+        details['主动联系情况'] = wait['contact_budget']
     if previous_question:
         details["上次实际发出的问题"] = previous_question
     if recent:
@@ -121,10 +123,11 @@ class ReplyNudgeEngine:
         async with self.lock:
             store = self.plugin.initiative
             wait = await asyncio.to_thread(store.reply_wait_due)
-            if not wait or not self.allowed():
+            if not wait or not self.allowed() or not store.contact_available():
                 return
             engine = self.plugin.initiative_engine
             context = self.plugin.context
+            wait = dict(wait, contact_budget=store.timing_context())
             key, sent_at = wait["key"], wait["sent_at"]
             try:
                 question, recent = await asyncio.to_thread(self.review_input, key, sent_at)
@@ -157,7 +160,11 @@ class ReplyNudgeEngine:
             if action == "wait":
                 store.schedule_reply_review(key, decision["minutes"])
                 return
+            reservation = 'nudge:'+key
+            if not store.reserve_contact(reservation):
+                return
             if not store.claim_reply_nudge(key):
+                store.finish_contact(reservation,False)
                 return
             # No suspension between the recheck, the one-shot claim and starting transport.
             try:
@@ -169,10 +176,10 @@ class ReplyNudgeEngine:
             try:
                 async with asyncio.timeout(40):
                     routed = await context.send_message(SESSION, MessageChain(chain=[Plain(body)]))
-                if not routed or tone == "平静" or binding is None or before is None:
-                    return
-                after = await engine.question_receipt(body, since)
-                if after != before and message_id({"message_id": after}):
+                after = await engine.question_receipt(body, since) if routed and before is not None else None
+                confirmed = bool(after != before and message_id({"message_id": after}))
+                store.finish_contact(reservation,confirmed)
+                if confirmed and tone != "平静" and binding is not None:
                     await fish.record_reply_wait_mood(SESSION, key, sent_at, tone,
                                                       binding=binding, strength=decision["strength"])
             except Exception as error:

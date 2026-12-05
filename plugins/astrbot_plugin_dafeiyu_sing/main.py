@@ -108,7 +108,7 @@ class DafeiyuSing(Star):
         if existing is not None:return existing
         text=self._text(event)
         history=event.get_extra('jingjing_actual_chat',[]) or []
-        last=next((row for row in reversed(history) if row.get('speaker')=='鲸鲸' and row.get('text')),None)
+        last=next((row for row in reversed(history) if row.get('speaker') in ('听澜','鲸鲸') and row.get('text')),None)
         offered=bool(last and time.time()-last.get('timestamp',0)<600 and re.search(r'想听哪首|唱哪首|给个主题|再唱个|再唱一|要不要.{0,10}唱|想听什么歌',last['text']))
         if not offered and req is not None:
             for row in reversed((getattr(req,'contexts',None) or [])[-4:]):
@@ -245,6 +245,6 @@ class DafeiyuSing(Star):
         return json.dumps(await self._sing(event,lyrics,style,target_qq),ensure_ascii=False)
 
     async def status(self):
-        return json_response({'version':'0.1.3','enabled':bool(self.config.get('enabled') and self.config.get('api_key')),
+        return json_response({'version':'0.1.4','enabled':bool(self.config.get('enabled') and self.config.get('api_key')),
             'allowed_private_users':self.config.get('allowed_private_users',[]),'allowed_groups':self.config.get('allowed_groups',[]),
             'scoped_followup_intent':True,'durable_single_attempt':True,'grounded_tool_results':True})

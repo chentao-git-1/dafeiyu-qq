@@ -54,15 +54,16 @@ def social_can_notify(uid):
         return True
 
 
-@register('dafeiyu_companion','Local','QQ提醒、约定回访与有分寸的主动陪伴','0.8.2')
+@register('dafeiyu_companion','Local','QQ提醒、约定回访与有分寸的主动陪伴','0.9.2')
 class Companion(Star):
     family=FAMILY
-    def __init__(self,context:Context):
+    def __init__(self,context:Context,config=None):
         super().__init__(context)
+        self.config = config if config is not None else {}
         self.path=Path(get_astrbot_data_path())/'plugin_data/dafeiyu_companion/state.json'
         self.state=json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {'care_disabled':[],'reserved_days':{}}
         self.lock=asyncio.Lock()
-        self.initiative=InitiativeStore(self.path.with_name('proactive.db'))
+        self.initiative=InitiativeStore(self.path.with_name('proactive.db'),config=config)
         self.initiative_engine=InitiativeEngine(self,self.initiative)
         self.social_engine=SocialEngine(self)
         self.reply_nudges=ReplyNudgeEngine(self)
@@ -188,7 +189,7 @@ class Companion(Star):
         jobs=await self.context.cron_manager.list_jobs()
         ours=[j for j in jobs if (j.payload or {}).get('dafeiyu_companion')]
         reviewer = self.initiative_engine.review_provider
-        return json_response({**self.initiative.status(),'version':'0.8.2','spontaneous_owner_only':False,
+        return json_response({**self.initiative.status(),'version':'0.9.2','spontaneous_owner_only':False,
             'general_initiative_owner_only':True,
             'comment_followthrough_allowed_contacts':True,
             'initiative_semantic_fact_and_novelty_review':True,

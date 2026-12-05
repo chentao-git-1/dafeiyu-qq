@@ -122,7 +122,7 @@ class LLMAction:
         if not event:
             persona = self.context.persona_manager.get_persona_v3_by_id("大肥鱼")
             if not persona or not persona.get("prompt"):
-                raise RuntimeError("每日发文所需的小鲸鱼人格不存在")
+                raise RuntimeError("每日发文所需的听澜人格不存在")
             return str(persona["prompt"]), copy.deepcopy(persona.get("_begin_dialogs_processed") or [])
 
         umo = self._get_event_umo(event)

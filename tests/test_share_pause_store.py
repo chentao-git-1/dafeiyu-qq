@@ -1,4 +1,4 @@
-"""Offline checks for the one extra independent share between owner replies."""
+"""Offline checks for receipt-backed independent shares between owner replies."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -44,7 +44,7 @@ class SharePauseStore(unittest.TestCase):
         self.assertTrue(self.store.confirm_share_pause(*origin, minutes))
         return origin
 
-    def test_two_independent_shares_then_wait_across_restart_and_day_change(self):
+    def test_each_confirmed_share_chooses_its_next_time_across_restart_and_day_change(self):
         first = self.confirmed(minutes=1440)
         self.assertFalse(self.store.confirm_share_pause(*first, 1))
         self.now += 86400 - 1
@@ -63,14 +63,19 @@ class SharePauseStore(unittest.TestCase):
         self.assertTrue(self.store.reserve(day, slot, 'work-b', 'intention', first[2]))
         self.assertTrue(self.store.begin_send(day, slot, first[2], '另一个独立进展。'))
         self.store.finish(day, slot, 'sent')
-        self.assertFalse(self.store.confirm_share_pause(day, slot, first[2], 1))
+        self.assertTrue(self.store.confirm_share_pause(day, slot, first[2], 13))
         self.assertFalse(self.store.confirm_share_pause(*first, 1))
-        self.now += 7 * 86400
+        self.now += 13 * 60 - 1
         self.store = self.reopen()
         self.assertIsNone(self.store.due())
+        self.now += 1
+        self.confirmed('work-c', 'world_activity', minutes=1)
+        self.now += 7 * 86400
+        self.store = self.reopen()
+        self.assertTrue(self.store.sharing_again_without_reply())
         self.assertTrue(self.store.observe_incoming('answer', self.now))
         self.assertFalse(self.store.sharing_again_without_reply())
-        self.confirmed('work-c', 'intention')
+        self.confirmed('work-d', 'intention')
 
     def test_only_confirmed_first_statement_arms_and_interrupted_send_cannot_reopen(self):
         origin = self.begin('work-a', 'life')
@@ -86,11 +91,15 @@ class SharePauseStore(unittest.TestCase):
         self.assertFalse(self.store.confirm_share_pause(*care, 5))
         self.assertTrue(self.store.observe_incoming('later', self.now))
         unconfirmed = self.begin('unverified', 'life')
-        self.store.finish(*unconfirmed[:2], 'sent')
-        for invalid in (False, 0, -1, 1441, 7.5):
-            self.assertFalse(self.store.confirm_share_pause(*unconfirmed, invalid))
+        self.store.finish(*unconfirmed[:2], 'sent', confirmed=False)
+        self.assertFalse(self.store.confirm_share_pause(*unconfirmed, 5))
         self.now += 86400
         self.assertIsNone(self.reopen().due())
+        self.assertTrue(self.store.observe_incoming('returned', self.now))
+        verified = self.begin('verified', 'life')
+        self.store.finish(*verified[:2], 'sent', confirmed=True)
+        for invalid in (False, 0, -1, 1441, 7.5):
+            self.assertFalse(self.store.confirm_share_pause(*verified, invalid))
 
     def test_old_gate_or_new_care_cannot_be_confirmed_by_an_old_receipt(self):
         with self.store.connect() as db:
@@ -221,6 +230,17 @@ class SharePauseStore(unittest.TestCase):
         self.store.finish(*slots[results.index(True)], 'unknown')
         self.now += 7 * 86400
         self.assertIsNone(self.reopen().due())
+
+    def test_reserved_continuation_cannot_use_the_next_shares_receipt(self):
+        self.confirmed('first', minutes=1)
+        self.now += 60
+        day, slot = self.store.due()
+        epoch = self.store.epoch()
+        self.assertTrue(self.store.reserve(day, slot, 'stale', 'life', epoch, sharing_again=True))
+        self.confirmed('winner', minutes=1)
+        self.now += 60
+        self.assertFalse(self.store.begin_send(day, slot, epoch, '旧决定。', sharing_again=True))
+        self.confirmed('fresh', minutes=1)
 
     def test_first_selection_cannot_turn_into_second_share_with_the_same_epoch(self):
         stale_day, stale_slot = self.store.due()

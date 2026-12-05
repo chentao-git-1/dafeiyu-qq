@@ -85,7 +85,9 @@ class NoActionDecision(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(store.status()['attempts_today'],0)
             self.assertEqual(store.status()['next_consideration_at'],now[0]-120+150*60)
             timing=json.loads(model.call_args.kwargs['prompt'])['timing']
-            self.assertIsNone(timing['daily_message_limit']);self.assertIn('beijing_now',timing)
+            self.assertIsNone(timing['daily_message_limit'])
+            self.assertEqual(timing['initiative_min_gap_minutes'],0)
+            self.assertIn('beijing_now',timing)
             now[0]+=150*60;await engine.tick_semantic();self.assertEqual(model.await_count,2)
 
 

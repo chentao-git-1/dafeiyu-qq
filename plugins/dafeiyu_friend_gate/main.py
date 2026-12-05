@@ -36,9 +36,13 @@ def social_can_notify(uid):
         return True
 
 
-@register('dafeiyu_friend_gate', 'Local', '自动通过好友、同步白名单和一次性语音欢迎', '0.3.1')
+from dafeiyu.social.contact_policy import friend_allowed
+
+
+@register('dafeiyu_friend_gate', 'Local', '自动通过好友、同步白名单和一次性语音欢迎', '0.4.0')
 class FriendGate(Star):
-    def __init__(self, context: Context):
+    def __init__(self, context: Context, config=None):
+        self.config = config if config is not None else {}
         super().__init__(context)
         self.path = Path(get_astrbot_data_path()) / 'plugin_data/dafeiyu_friend_gate/state.json'
         self.state = json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {'allowed': {}, 'requests': {}}
@@ -79,7 +83,7 @@ class FriendGate(Star):
             if self.bot is not None and time.time() - self.last_sync['checked_at'] >= 30:
                 try:
                     async with self.lock:
-                        if self.state.get('auto_approve_all'):
+                        if self.state.get('auto_approve_all',True) or self.state.get('allowed'):
                             pending = {row['qq'] for row in self.state['requests'].values()
                                        if row['status'] == 'pending' and time.time() - row['received_at'] <= 7 * 86400}
                             for uid in pending:
@@ -98,13 +102,17 @@ class FriendGate(Star):
             await asyncio.sleep(10)
 
     def can_approve(self, uid):
-        return (uid not in self.state.get('denied', {}) and
-                (bool(self.state.get('auto_approve_all')) or uid in self.state['allowed']))
+        return friend_allowed(getattr(self,'config',{}).get('friend_auto_accept_mode','all'), self.state, uid)
+
+    def scoped_users(self, users):
+        if getattr(self,'config',{}).get('friend_auto_accept_mode','all') == 'allowlist_only':
+            return {uid for uid in users if self.can_approve(str(uid))}
+        return users
 
     async def sync_whitelist(self, users):
         if not self.state.get('auto_whitelist_friends'):
             return []
-        users = {str(uid) for uid in users if re.fullmatch(r'[1-9]\d{4,11}', str(uid)) and str(uid) != BOT}
+        users = {str(uid) for uid in self.scoped_users(users) if re.fullmatch(r'[1-9]\d{4,11}', str(uid)) and str(uid) != BOT}
         settings = self.context.get_config()['platform_settings']
         allowed = {str(value) for value in settings.get('id_whitelist', [])}
         missing = sorted('dafeiyu-qq:FriendMessage:' + uid for uid in users
@@ -143,7 +151,7 @@ class FriendGate(Star):
     async def welcome_friends(self, users):
         if not self.state.get('auto_welcome'):
             return
-        users = {str(uid) for uid in users if re.fullmatch(r'[1-9]\d{4,11}', str(uid)) and str(uid) != BOT}
+        users = {str(uid) for uid in self.scoped_users(users) if re.fullmatch(r'[1-9]\d{4,11}', str(uid)) and str(uid) != BOT}
         known = self.state.setdefault('known_friends', {})
         welcomes = self.state.setdefault('welcomes', {})
         if not self.state.get('welcome_baseline_initialized'):
@@ -175,7 +183,7 @@ class FriendGate(Star):
             row['status'] = 'sending'
             self.save()
             try:
-                message = ([{'type':'text','data':{'text':'你好呀，我是鲸鲸，很高兴认识你～'}}]
+                message = ([{'type':'text','data':{'text':'你好呀，我是听澜，很高兴认识你～'}}]
                            if preference['voice'] == 'text' else
                            [{'type':'record','data':{'file':'file://' + str(audio)}}])
                 result = await asyncio.wait_for(self.bot.send_private_msg(user_id=int(uid), message=message), timeout=25)
@@ -206,7 +214,8 @@ class FriendGate(Star):
         for row in self.state.get('welcomes', {}).values():
             welcome_counts[row['status']] = welcome_counts.get(row['status'], 0) + 1
         return json_response({'listener_attached': self.bot is not None,
-                              'auto_approve_all': bool(self.state.get('auto_approve_all')),
+                              'auto_approve_all': bool(self.can_approve('__unlisted__')),
+                              'friend_auto_accept_mode': getattr(self,'config',{}).get('friend_auto_accept_mode','all'),
                               'auto_whitelist_friends': bool(self.state.get('auto_whitelist_friends')),
                               'auto_welcome': bool(self.state.get('auto_welcome')),
                               'welcome_baseline_count': len(self.state.get('known_friends', {})),
@@ -242,6 +251,8 @@ class FriendGate(Star):
             logger.warning('Friend request processing failed: %s', type(error).__name__)
 
     async def approve_for(self, uid):
+        if not self.can_approve(uid):
+            return '当前策略未放行这位联系人。'
         if self.bot is None:
             return '名单已保存，QQ连接恢复后会处理新申请。'
         friends = await self.bot.get_friend_list()
@@ -259,6 +270,8 @@ class FriendGate(Star):
         if not pending:
             return '名单已保存，等待对方发来新的好友申请。'
         row = max(pending, key=lambda item: item['received_at'])
+        if not self.can_approve(uid):
+            return '当前策略未放行这位联系人。'
         row['status'] = 'approving'
         self.save()
         try:
@@ -291,7 +304,7 @@ class FriendGate(Star):
         async with self.lock:
             if action == 'list':
                 numbers = sorted(self.state['allowed'])
-                mode = '当前自动通过所有好友申请；新好友自动开放聊天。' if self.state.get('auto_approve_all') else ''
+                mode = '当前自动通过所有好友申请；新好友自动开放聊天。' if self.can_approve('__unlisted__') else '当前只自动通过指定名单。'
                 denied = sorted(self.state.get('denied', {}))
                 return mode + '指定放行名单：' + ('、'.join(numbers) if numbers else '空') + '；不自动通过名单：' + ('、'.join(denied) if denied else '空')
             qq = str(qq).strip()

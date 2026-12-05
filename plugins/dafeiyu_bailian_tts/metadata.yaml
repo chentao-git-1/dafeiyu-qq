@@ -1,5 +1,5 @@
 name: dafeiyu_bailian_tts
-display_name: 鲸鲸聊天语音
+display_name: 听澜聊天语音
 desc: 百炼与 Breeze TTS 2 原生语音适配，按模型选择的当轮表达朗读，不按聊天次数分档
-version: 0.6.0
+version: 0.6.1
 author: Local

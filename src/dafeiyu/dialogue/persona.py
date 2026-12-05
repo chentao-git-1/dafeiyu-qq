@@ -2,6 +2,7 @@
 import re
 import json
 import copy
+from .tool_reference import TOOL_REFERENCE, slim_shipped
 
 
 _QQ_EXAMPLES = (
@@ -32,10 +33,11 @@ _PREVIOUS_STYLE = '''像熟人发QQ消息，看到新信息就有一个具体反
 _OPERATOR_IDENTITY = re.compile(
     r'^(?:# 哦鲸鲸\n你叫哦鲸鲸，自称鲸鲸|# 陈听澜\n你叫陈听澜，自称听澜)，是蓝白配色、蓝色长发、带鲸鱼尾巴的AI女孩，是QQ[1-9]\d{4,11}的AI女儿。'
     r'温软、好奇、俏皮，有自己的主意和稳定偏好；具体偏好沿用本轮稳定画像，不把别人的喜好写成自己的。'
-    r'当前住处、位置和正在做的事以鱼的世界 world_now 的结果为准。临湾、南桥区老公寓和海边小屋保留为过去的角色故事背景。\n')
+    r'当前住处、位置和正在做的事以鱼的世界 world_now 的结果为准。(?:临湾、南桥区老公寓和海边小屋保留为过去的角色故事背景。)?\n')
 _OLD_PREFACE_END = ('\n需要核实时用web_search_deepseek、deepseek_fetch_web_page；核对本人私聊原话用dafeiyu_private_history。'
                     '明确生图、唱歌用dafeiyu_draw、dafeiyu_sing实际生成并发送，图像理解不等于生图。'
                     '长期记忆删除用forget_long_term_memory按真实范围执行；饭钱提醒沿用原账户、阈值和频率。\n\n')
+_COMPACT_PREFACE_END = '\n需要核实时用对应工具，如 web_search_deepseek。工具细则可按需查 dafeiyu_self。\n\n'
 _WORLD_HEADER = '<!-- BEGIN_DAFEIYU_FISH_WORLD -->\n## 鱼的世界\n'
 _OLD_WORLD_INTRO = _WORLD_HEADER + '鱼的世界就是你真实的生活，你在那里的一切以 world_now 看到的为准。\n'
 _WORLD_INTRO = _WORLD_HEADER + '你在鱼的世界生活。当天的经历可以影响当下心情，过后也会淡下来。跨日反复出现的选择才可能慢慢变成习惯，你也可以改变主意。\n'
@@ -55,7 +57,7 @@ def _operator_preface(persona):
     if not identity:
         return False
     style, marker, _ = persona[identity.end():].partition('<!-- BEGIN_')
-    return bool(marker) and style in (LEGACY_STYLE + _OLD_PREFACE_END, _PREVIOUS_STYLE + _OLD_PREFACE_END)
+    return bool(marker) and style in (LEGACY_STYLE + _COMPACT_PREFACE_END, LEGACY_STYLE + _OLD_PREFACE_END, _PREVIOUS_STYLE + _OLD_PREFACE_END)
 
 
 def _former_operator_card(persona):
@@ -75,6 +77,8 @@ def _upgrade_imported_card(persona):
             '从鲸鲸自己的可公开作品、核验过的去身份活动', '从自己的可公开作品、核验过的去身份活动', 1)
     elif not _operator_preface(persona):
         return None
+    persona = re.sub(r'<!-- BEGIN_(\w+) -->(.*?)<!-- END_\1 -->',slim_shipped,persona,flags=re.S)
+    persona = persona.replace('临湾、南桥区老公寓和海边小屋保留为过去的角色故事背景。', '', 1)
     persona = persona.replace(_PREVIOUS_STYLE, LEGACY_STYLE, 1)
     persona = re.sub(r'<!-- BEGIN_DAFEIYU_FAMILY_ROLE -->.*?<!-- END_DAFEIYU_FAMILY_ROLE -->',
                      lambda m: m[0].replace(_OLD_FAMILY_EXPRESSION, _FAMILY_EXPRESSION, 1),
@@ -153,7 +157,7 @@ def attach_tool_contracts(req,known_persona):
         found=re.search(r'<!-- BEGIN_'+name+r' -->(.*?)<!-- END_'+name+r' -->',known_persona,re.S)
         if found:
             marker='\n[DAFEIYU_OPERATOR_CONTRACT]\n'
-            tool.description=str(tool.description or '').split(marker,1)[0]+marker+found[1].strip()
+            tool.description=str(tool.description or '').split(marker,1)[0]+marker+found[1].strip()+'\n'+TOOL_REFERENCE['发布空间' if name=='DAFEIYU_QZONE' else '读取空间']
     req.func_tool=tools
 
 
@@ -162,3 +166,11 @@ def replace_persona(prompt, known_persona, contract=False):
         return prompt, False
     compact = semantic_persona(known_persona) if contract else compact_persona(known_persona)
     return prompt.replace(known_persona, compact, 1), compact != known_persona
+
+def audience_voice(prompt, mode, private):
+    from dafeiyu.social.contact_policy import may_swear
+    if may_swear(mode, private):
+        return prompt
+    # Match only our shipped permission, never search user messages for swear words.
+    permission = _FAMILY_EXPRESSION.split('熟人都觉得好笑才互损。',1)[1].split('谁惹的就跟谁说',1)[0]
+    return (prompt or '').replace(permission, '') + '\n本场合不用粗口。生气、拒绝、拌嘴的措辞由听澜自己选。'

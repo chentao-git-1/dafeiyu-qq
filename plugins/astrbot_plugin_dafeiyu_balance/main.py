@@ -14,6 +14,7 @@ from astrbot.api import logger
 from astrbot.api.web import json_response
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 from astrbot.core.agent.message import TextPart
+from dafeiyu.social.contact_policy import allow_balance_action
 from dafeiyu.balance.reply_context import MARKER, notice_records, latest_notice, bridge_history, context_note
 
 from dafeiyu.balance.watch import (
@@ -119,8 +120,10 @@ async def query_balance(key):
         return 'DeepSeek 余额查询失败（HTTP {}），没有调用聊天模型。'.format(error.status)
 
 
+
 class DafeiyuBalance(Star):
-    def __init__(self, context: Context):
+    def __init__(self, context: Context, config=None):
+        self.config = config if config is not None else {}
         super().__init__(context)
         self.data = Path(get_astrbot_data_path())
         self.watch = BalanceWatch(self.data / 'plugin_data/astrbot_plugin_dafeiyu_balance/state.json')
@@ -236,7 +239,8 @@ class DafeiyuBalance(Star):
             bot = getattr(platform, 'bot', None)
             if platform is None or platform.meta().id != 'dafeiyu-qq':
                 bot = None
-            contacts = await self.ranked_contacts(config, bot) if amount < HELP_THRESHOLD else []
+            help_enabled = getattr(self, 'config', {}).get('balance_friend_help_enabled',True)
+            contacts = await self.ranked_contacts(config, bot) if help_enabled and amount < HELP_THRESHOLD else None
             actions = self.watch.observe(amount, available, contacts)
             outcome = {'amount': format(amount, 'f'), 'available': available, 'owner_notified': False}
             if not actions or self.stopping:
@@ -252,6 +256,8 @@ class DafeiyuBalance(Star):
             for action in actions:
                 if self.stopping:
                     break
+                if not allow_balance_action(action,getattr(self,'config',{}).get('balance_friend_help_enabled',True)):
+                    continue
                 # Re-check the live allowlist immediately before a private notice.
                 current = self.context.get_config('dafeiyu-qq:FriendMessage:' + OWNER)
                 if not self.private_allowed(action['qq'], current):
@@ -271,7 +277,8 @@ class DafeiyuBalance(Star):
                     sent_text=await notification_text(self.context, session, 'account_balance',
                         notice_facts(action,format(amount,'f')), allow_model=bool(available and amount>0 and first_attempt))
                     current=self.context.get_config(session)
-                    if (self.stopping or not self.private_allowed(action['qq'],current)
+                    if (self.stopping or not allow_balance_action(action,getattr(self,'config',{}).get('balance_friend_help_enabled',True))
+                            or not self.private_allowed(action['qq'],current)
                             or action['kind']=='help' and (action['qq'] in store().bots()
                                 or not social_can_notify(action['qq'],self.watch.clock()))):
                         self.watch.complete(action,'skipped')
@@ -317,7 +324,7 @@ class DafeiyuBalance(Star):
 
     async def status(self):
         return json_response(dict(
-            self.watch.status(), version='0.3.3', monitored_account='deepseek',
+            self.watch.status(), version='0.4.0', monitored_account='deepseek',
             loop_running=self.task is not None and not self.task.done(),
             next_check_at=self.next_check_at, owner_qq=OWNER,
             helper_count_per_cycle=2, helper_hours='09:00–21:00 Asia/Shanghai',

@@ -422,6 +422,10 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             prompt += "\n" + task_prompt + heartbeat_scheduler.pending_prompt(deferred, result, now)
         adapter, event = self._make_event(prompt)
         dialogue=self.context.get_registered_star("dafeiyu_dialogue")
+        if not manual and not test and self.store.data['binding'].get('umo') == 'dafeiyu-qq:FriendMessage:7000000001':
+            companion = self.context.get_registered_star('dafeiyu_companion')
+            if getattr(companion,'activated',False):
+                event.set_extra('dafeiyu_contact_store',getattr(companion.star_cls,'initiative',None))
         if (not manual and not test and not self.store.data["binding"].get("group_id")
                 and getattr(dialogue,"activated",False) and getattr(dialogue.star_cls,"optional_world_share",False)):
             event.set_extra("fishworld_optional_owner_reply",True)
@@ -693,6 +697,9 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             if not heartbeat_scheduler.attach_native_snapshot(request, snapshot, self.heartbeat_standalone_instruction):
                 self._stop_heartbeat(event, snapshot)
                 return
+            budget = event.get_extra('dafeiyu_contact_store')
+            if budget:
+                request.system_prompt += '\n普通主动联系情况：'+json.dumps(budget.timing_context(),ensure_ascii=False)
             personal_context += self.standalone_mood_section(event)
         elif not attached:
             self._stop_heartbeat(event, snapshot)

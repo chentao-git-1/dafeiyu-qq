@@ -74,7 +74,7 @@ class DafeiyuRuntime(Star):
             "/dafeiyu_runtime/status",
             self.status,
             ["GET"],
-            "小鲸鱼运行状态（不含密钥及聊天正文）",
+            "听澜运行状态（不含密钥及聊天正文）",
         )
         self.context.register_web_api('/dafeiyu_runtime/diagnostics', self.diagnostic_status, ['GET'], '回复耗时与服务商实际报告的用量（无正文）')
 
@@ -256,7 +256,7 @@ class DafeiyuRuntime(Star):
                 "progress_after_seconds": self.replies.progress_after,
                 "send_timeout_seconds": self.replies.send_timeout,
                 "progress_notice_cooldown_seconds": self.replies.progress_cooldown,
-                "version": "0.3.6",
+                "version": "0.4.0",
                 "contract_outgoing_context": "chronological_history_only",
                 "outbound_history": self.outbound.status(),
                 "session_wait_diagnostics": session_lock_manager.acquire_lock is getattr(self, 'session_lock_wrapper', None),
@@ -269,7 +269,7 @@ class DafeiyuRuntime(Star):
     @filter.platform_adapter_type(filter.PlatformAdapterType.AIOCQHTTP)
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE)
     @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("小鲸鱼状态", alias={"机器人状态"})
+    @filter.command("听澜状态", alias={"机器人状态","小鲸鱼状态"})
     async def status_command(self, event):
         if str(event.get_sender_id()) != "7000000001":
             return

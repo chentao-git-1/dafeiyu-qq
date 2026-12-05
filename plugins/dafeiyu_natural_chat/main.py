@@ -52,7 +52,7 @@ RULES = '''
 from dafeiyu.memory.content import content_text
 
 
-@register('dafeiyu_natural_chat', 'Local', '有主见的自然相处与有据可查的往来片段', '0.11.0')
+@register('dafeiyu_natural_chat', 'Local', '有主见的自然相处与有据可查的往来片段', '0.11.1')
 class NaturalChat(Star):
     dialogue_context_protocol = 4
 
@@ -82,13 +82,7 @@ class NaturalChat(Star):
         return {'episodes':len(chosen),'exchanges':exchanges}
 
     def dialogue_character(self):
-        # Operator lore is creative material, never proof of physical or completed activity.
-        try:
-            from dafeiyu.life.topic_context import world_profile
-            fiction = world_profile()
-        except (ImportError, OSError, ValueError):
-            fiction = None
-        return {'stable_profile': self_profile(), 'fictional_world': fiction}
+        return {'stable_profile': self_profile(), 'fictional_world': None}
 
     def __init__(self, context: Context):
         super().__init__(context)
@@ -459,7 +453,7 @@ class NaturalChat(Star):
         observed=stamp if type(stamp) in (int,float) and 0<stamp<=time.time()+300 else None
         self.interaction_store().record_reply(uid, event.unified_msg_origin, mid, text,observed_at=observed)
         if not event.get_extra('fishworld_wake_id'):
-            self.exchange_store().record(uid,event.unified_msg_origin,mid,self.input_snapshot(event)['text'],text,append=True,observed_at=observed)
+            self.exchange_store().record(uid,event.unified_msg_origin,mid,self.input_snapshot(event)['text'],text,append=True,observed_at=observed,confirmed=True)
         event.set_extra('jingjing_receipts_seen',len(receipts))
 
     @filter.on_llm_tool_respond(priority=-sys.maxsize)
@@ -674,7 +668,7 @@ class NaturalChat(Star):
             counts={r['kind']:r['n'] for r in c.execute('SELECT kind,count(*) n FROM episodes GROUP BY kind')}
         with self.interaction_store().connect() as c:
             preference_count=c.execute('SELECT count(*) FROM preferences').fetchone()[0]
-        return json_response({'enabled':True,'version':'0.11.0','self_profile_version':self_profile()['version'],
+        return json_response({'enabled':True,'version':'0.11.1','self_profile_version':self_profile()['version'],
             'scoped_expiring_facts':True,'current_tool_receipts_required':True,
             'confirmed_delivery_only':True,'exchange_cleanup':self.exchange_store().cleanup_status(),
             'exchange_cleanup_error':getattr(self,'maintenance_error',None),

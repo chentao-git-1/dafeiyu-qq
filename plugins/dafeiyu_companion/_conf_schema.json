@@ -1,0 +1,17 @@
+{
+  "qzone_dm_followup_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "允许就已核实的空间留言继续私聊，关闭后仅处理公开回复。"
+  },
+  "initiative_daily_soft_cap": {
+    "type": "int",
+    "default": 0,
+    "description": "北京自然日内普通主动私聊上限，0 不限。"
+  },
+  "initiative_min_gap_minutes": {
+    "type": "int",
+    "default": 0,
+    "description": "普通主动私聊之间的最短分钟数，0 不限。"
+  }
+}

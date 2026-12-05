@@ -112,4 +112,4 @@ if ADAPTER in provider_cls_map:
 else:
     register_provider_adapter(ADAPTER,'BreezeBlue saved voice speech',provider_type=ProviderType.TEXT_TO_SPEECH,
         default_config_tmpl={'provider_type':'text_to_speech','model':MODEL,'voice':'','api_key':'',
-            'guidance_scale':2,'expressive_style':True,'clear_youthful_tone':True},provider_display_name='鲸鲸 Breeze TTS 2')(BreezeSpeech)
+            'guidance_scale':2,'expressive_style':True,'clear_youthful_tone':True},provider_display_name='听澜 Breeze TTS 2')(BreezeSpeech)

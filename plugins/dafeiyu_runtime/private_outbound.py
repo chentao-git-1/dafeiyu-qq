@@ -8,6 +8,7 @@ import re
 import time
 
 from astrbot.core.agent.message import TextPart
+from .delivery import INTERIM_SEND
 from dafeiyu.runtime.diagnostics import active
 from dafeiyu.runtime.outbound import BOT, PREFIX, MARKER, OutboundStore, outgoing_text, message_id, bridge, reply_note
 
@@ -50,12 +51,13 @@ class PrivateOutbound:
         async def call_action(action, **params):
             target = str(params.get('user_id', ''))
             private = action == 'send_private_msg' or action == 'send_msg' and params.get('message_type') == 'private'
+            interim = INTERIM_SEND.get() == (PREFIX+target, outgoing_text(params.get('message')))
             capture = False
             try:
                 turn = active()
                 same_agent = (turn is not None and turn.calls.get('agent_runs')
                               and turn.session == hashlib.sha256((PREFIX + target).encode()).hexdigest()[:16])
-                capture = (private and not same_agent and self.allowed(target)
+                capture = (private and (interim or not same_agent) and self.allowed(target)
                            and str(params.get('self_id', BOT)) == BOT)
             except Exception:
                 self.stats['record_failures'] += 1
@@ -64,7 +66,7 @@ class PrivateOutbound:
             receipt = await original(action, **params)
             if capture:
                 try:
-                    if self.store.record(target, outgoing_text(params.get('message')), receipt, conversation):
+                    if self.store.record(target, outgoing_text(params.get('message')), receipt, conversation, 'interim' if interim else 'private_api'):
                         self.stats['recorded'] += 1
                 except Exception as error:
                     self.stats['record_failures'] += 1

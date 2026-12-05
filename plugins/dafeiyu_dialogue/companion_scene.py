@@ -70,7 +70,7 @@ def related_intent(human, previous, history, labels, now):
     if not previous and history:
         row=history[-1]
         stamp=row.get("timestamp")
-        if row.get("speaker") in ("本人","鲸鲸") and isinstance(stamp,(int,float)) and 0<=now-stamp<=600:
+        if row.get("speaker") in ("本人","听澜","鲸鲸") and isinstance(stamp,(int,float)) and 0<=now-stamp<=600:
             previous=str(row.get("text") or "")
     if PERSONAL.search(previous):
         return ""
@@ -133,7 +133,7 @@ def subject(human,previous,history,labels,now):
     if previous and not continues.search(previous):
         return ""
     for row in reversed(history[-5:]):
-        if (row.get("speaker") not in ("鲸鲸","本人") or not isinstance(row.get("timestamp"),(int,float))
+        if (row.get("speaker") not in ("听澜","鲸鲸","本人") or not isinstance(row.get("timestamp"),(int,float))
                 or not 0<=now-row["timestamp"]<=600):
             break
         text=str(row.get("text") or "")
@@ -171,7 +171,7 @@ def single_escort_peer(human,previous,history,labels,now,view,mode):
     context=[previous] if previous else []
     for row in reversed((history or [])[-5:]):
         stamp=row.get("timestamp")
-        if (row.get("speaker") not in ("鲸鲸","本人") or not isinstance(stamp,(int,float))
+        if (row.get("speaker") not in ("听澜","鲸鲸","本人") or not isinstance(stamp,(int,float))
                 or not 0<=now-stamp<=600):
             break
         context.append(str(row.get("text") or ""))

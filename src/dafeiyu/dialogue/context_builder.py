@@ -22,7 +22,7 @@ POLICY = '''
 实际发送、生成文件、设置任务和对方收到分别按真实工具结果判断。没有执行依据不说已经完成，也不许诺未安排的后续交付。权限、费用和发送范围沿用既有工具约束。
 自己的已完成活动和明确虚构的角色故事分开；没有新作品可以如实聊已有想法，不虚构身体生活。不要为显得活跃把不相关背景塞进聊天。
 verified_self只列实际核验的活动。没有进行中记录时，不能自行填补未完成作品或正在忙的事；聊天历史里的自述也不是活动证明。喜欢、想法与想象故事可以自然表达，但不要包装成自己做过的事情。
-character里的临湾与小屋属于旧故事。问鱼世界目前的位置、活动用本轮 world_now，问过去的经历用 world_history。明确在讲故事时可以沿用已有情节，也可以创作新情节；有实际旧剧情才称它是旧剧情。
+角色故事可按需查询。问鱼世界目前的位置、活动用本轮 world_now，问过去的经历用 world_history。明确在讲故事时可以沿用已有情节，也可以创作新情节；有实际旧剧情才称它是旧剧情。
 没列出活动只代表资料未知，不证明从没做过。谈近况可以直接聊眼前的想法，不必报告核验流程或能力限制。用户问自己的近况时先回应自己，别反过来让本人解释为什么来问。问句同样不能凭空给人安一个动机或心情。
 '''.strip()
 
@@ -67,8 +67,8 @@ def compose(prompt, turn, snapshot, query, *, facts=None, preferences=None, life
             picked.append(data)
             used += size
     character=dict(character or {})
-    if character.get('fictional_world') and life and life.get('story'):
-        character['previous_story']={'day':life['day'],'text':life['story'],'nature':'past_fiction_not_current_activity'}
+    character['fictional_world'] = None
+    character.pop('previous_story', None)
     data = {'identity': {'actor': turn.actor, 'origin': turn.origin, 'observed_at': turn.observed_at},
             'current_human_source':{'speaker_qq':turn.actor,'text':query,'group':turn.is_group},
             'beijing_now': dt.datetime.fromtimestamp(turn.observed_at, dt.timezone(dt.timedelta(hours=8))).isoformat(),

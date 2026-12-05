@@ -148,7 +148,7 @@ else:
             'instruction': '', 'timeout': 40,
             'expressive_style': False, 'clear_youthful_tone': True,
         },
-        provider_display_name='鲸鲸百炼聊天语音',
+        provider_display_name='听澜百炼聊天语音',
     )(BailianSpeech)
 
 
@@ -199,7 +199,7 @@ class JingjingBailianTTS(Star):
         provider = await self.context.get_using_tts_provider_async('dafeiyu-qq:FriendMessage:7000000001')
         active = provider is not None and provider.meta().type in (ADAPTER,BREEZE_ADAPTER)
         return json_response({
-            'version':'0.6.0',
+            'version':'0.6.1',
             'active': active,
             'engine':provider.meta().type if active else None,
             'provider_id': provider.meta().id if provider else None,

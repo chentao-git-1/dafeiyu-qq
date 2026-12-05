@@ -60,7 +60,7 @@ class PicToolboxPlugin(Star):
     def _command_text(event):
         # Plain components omit QQ's injected @ display text. Targets stay in At components.
         text = " ".join(part.text for part in event.get_messages() if isinstance(part, Comp.Plain)).strip()
-        text = re.sub(r"^(?:哦鲸鲸|鲸鲸|小鲸鱼|大肥鱼)[，,:：\s]*", "", text).strip()
+        text = re.sub(r"^(?:陈?听澜|哦鲸鲸|鲸鲸|小鲸鱼|大肥鱼)[，,:：\s]*", "", text).strip()
         if text.lstrip("/") in ("摸摸头", "摸摸我", "摸头我"):
             return "/摸头"
         return text

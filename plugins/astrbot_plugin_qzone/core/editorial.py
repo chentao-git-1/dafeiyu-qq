@@ -106,16 +106,13 @@ class EditorialPolicy:
 
     @staticmethod
     def writing_prompt(plan, history):
-        from dafeiyu.life.topic_context import world_profile
         from dafeiyu.media.drawing.framing import PHOTO_POLICY
-        world=world_profile()
         now = datetime.now(TZ).strftime('%Y-%m-%d %H:%M')
         materials = dict(
             requested_topic=plan.get('topic', ''),
             recent_posts=[{'text': row['text'], 'created_at': row['created_at']} for row in history[:14]],
             public_facts=plan.get('daily_facts', []),
             own_work=plan.get('own_life', {}),
-            fictional_setting={key:world[key] for key in ('kind','summary','photography')},
             optional_topics=[{key: row[key] for key in ('date', 'summary')} for row in plan.get('chat_topics', [])])
         return ('# 自己决定这次公开表达\n北京时间：' + now + '\n'
                 '由你决定想写什么、怎么写、写多长。可以表达观点、感受、问题或创作故事；'

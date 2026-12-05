@@ -49,6 +49,9 @@ class SocialEngine:
         profile={**DEFAULT,**(json.loads(rows[0]['data']) if rows else {})}
         return profile if profile['proactive'] else None
 
+    def dm_enabled(self):
+        return getattr(self.plugin,'config',{}).get('qzone_dm_followup_enabled',True)
+
     def resources(self):
         balance=self.active('astrbot_plugin_dafeiyu_balance')
         if balance is None:return False
@@ -126,6 +129,7 @@ class SocialEngine:
             await asyncio.to_thread(self.store.failed,row['id'],type(error).__name__);raise
 
     async def handle_comment(self,post,comment,provider):
+        if not self.dm_enabled():return None  # Qzone continues its ordinary public reply.
         peer=str(comment.uin)
         if self.closed or int(post.uin)!=int(BOT) or not post.tid or self.permission(peer) is None:return None
         source=dict(peer=peer,post_tid=str(post.tid),comment_id=int(comment.tid),parent_id=comment.parent_tid or 0,
@@ -148,6 +152,8 @@ class SocialEngine:
         return next((str(r['message_id']) for r in rows if r['body']==body.strip()[:1500]),'')
 
     async def send(self,row,epoch):
+        if not self.dm_enabled():
+            return
         peer=row['peer'];profile=self.permission(peer)
         if profile is None:
             await asyncio.to_thread(self.store.cancel,row['id'],'contact_disabled');return
@@ -171,8 +177,11 @@ class SocialEngine:
                 previous_receipt = await asyncio.to_thread(self.receipt, peer, body, since)
             except (OSError, sqlite3.Error) as error:
                 logger.warning('Could not prepare owner reply wait (%s)', type(error).__name__)
-        if not body or not await asyncio.to_thread(self.store.begin_send,row['id'],epoch):return
+        if not self.dm_enabled() or not body or not await asyncio.to_thread(self.store.begin_send,row['id'],epoch):return
         try:
+            if not self.dm_enabled():
+                await asyncio.to_thread(self.store.finish_send,row['id'],'','disabled')
+                return
             routed=await asyncio.wait_for(self.context.send_message(self.origin(peer),MessageChain(chain=[Plain(body)])),timeout=40)
             sent_at = self.clock()
             mid=await asyncio.to_thread(self.receipt,peer,body,since)
@@ -188,6 +197,7 @@ class SocialEngine:
                 await asyncio.to_thread(self.plugin.initiative.arm_reply_wait, 'qq:' + mid, sent_at, owner_epoch)
 
     async def tick(self):
+        if not self.dm_enabled():return
         if self.closed or self.lock.locked():return
         async with self.lock:
             for row in await asyncio.to_thread(self.store.due):

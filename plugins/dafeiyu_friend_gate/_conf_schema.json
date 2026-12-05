@@ -1,0 +1,11 @@
+{
+  "friend_auto_accept_mode": {
+    "type": "string",
+    "default": "all",
+    "options": [
+      "all",
+      "allowlist_only"
+    ],
+    "description": "all 沿用现有自动通过策略及拒绝名单，allowlist_only 只放行主人指定的账号。"
+  }
+}

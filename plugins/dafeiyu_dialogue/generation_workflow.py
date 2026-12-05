@@ -9,6 +9,7 @@ import time
 import json
 from datetime import datetime
 from astrbot.api import logger
+from .experience import tool_started
 from . import fact_check, private_diary, self_mood, turn_audit
 from dafeiyu.dialogue.review import review, verify_revision, packet_key, ReviewResult, UNAVAILABLE, SCHEMA_RETRY
 from dafeiyu.dialogue.self_state import self_state
@@ -139,6 +140,7 @@ class GenerationWorkflow:
             rows_key = "dafeiyu_dialogue_tool_evidence"
             before = len(event.get_extra(rows_key, []))
             try:
+                tool_started(event)
                 result = await asyncio.wait_for(tool.call(ContextWrapper(context=None, tool_call_timeout=5), **args), 5)
                 if binding_scope(self.context, event) != scope:
                     return
@@ -156,6 +158,7 @@ class GenerationWorkflow:
             if arrivals and len(rows) < 8:
                 try:
                     recent = {"date": args["date"], "limit": 30}
+                    tool_started(event)
                     day = await asyncio.wait_for(tool.call(ContextWrapper(context=None, tool_call_timeout=5), **recent), 5)
                     if binding_scope(self.context, event) != scope:
                         return
@@ -218,6 +221,7 @@ class GenerationWorkflow:
                 world_prefetch.report(self,event,"failed",reason)
                 return
             try:
+                tool_started(event)
                 result=await asyncio.wait_for(tool.call(ContextWrapper(context=None,tool_call_timeout=5)),5)
             except asyncio.CancelledError:raise
             except TimeoutError:
@@ -261,7 +265,24 @@ class GenerationWorkflow:
         try:
             return parse_scoped(event,text)
         except (ValueError, TypeError) as error:
+            if event.get_extra('dafeiyu_experience_id'):
+                event.set_extra('dafeiyu_invalid_format',True)
             turn_audit.failed_shape(event, text, error)
+            retries = max(0, getattr(self,'config',{}).get('format_recovery_retries', 1))
+            req = event.get_extra('dafeiyu_native_request')
+            retry = getattr(req, '_dafeiyu_retry_format', None)
+            if retries and retry and not photo_reply.confirmed_image(event):
+                event.set_extra('dafeiyu_format_retry_managed', True)
+                for attempt in range(event.get_extra('dafeiyu_format_retries', 0), retries):
+                    if (event.get_extra('dafeiyu_reply_delivery', {}) or {}).get('expired'):
+                        break
+                    event.set_extra('dafeiyu_format_retries', attempt + 1)
+                    raw = await asyncio.wait_for(retry(), timeout=30)
+                    try:
+                        return parse_scoped(event, raw)
+                    except (ValueError, TypeError):
+                        continue
+                raise
             if photo_reply.confirmed_image(event):
                 raise
             if private_diary.pages(event):
@@ -341,6 +362,8 @@ class GenerationWorkflow:
                     policy+='回执能证实图片发出，画面细节仍需来源。'
                     self.review_stats['photo_format_repairs']+=1
                 policy+='本轮只恢复当前私聊的文字，不写记忆、不触发工具。'
+            if event.get_extra('dafeiyu_experience_id'):
+                event.set_extra('dafeiyu_format_retries',event.get_extra('dafeiyu_format_retries',0)+1)
             raw = await asyncio.wait_for(
                 self.provider_call(event, json.dumps(packet, ensure_ascii=False),
                                    policy, 'generation_format'),
@@ -621,10 +644,12 @@ class GenerationWorkflow:
                 event.set_extra('dafeiyu_learning_pending',[])
                 self.review_stats['photo_only_turns']+=1
                 return
-            if (self.model_verification_enabled() and stage=='format' and not event.get_extra('dafeiyu_recovery_attempts',0)
+            if (not event.get_extra('dafeiyu_format_retry_managed') and self.model_verification_enabled() and stage=='format' and not event.get_extra('dafeiyu_recovery_attempts',0)
                     and not event.get_extra('dafeiyu_confirmed_delivery',[])
                     and not (event.get_extra('dafeiyu_reply_delivery',{}) or {}).get('expired')):
                 event.set_extra('dafeiyu_recovery_attempts',1)
+                if event.get_extra('dafeiyu_experience_id'):
+                    event.set_extra('dafeiyu_format_retries',event.get_extra('dafeiyu_format_retries',0)+1)
                 self.review_stats['generation_repair_attempts']+=1
                 try:
                     from dafeiyu.dialogue.generation import POLICY

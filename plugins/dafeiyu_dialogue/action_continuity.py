@@ -11,6 +11,7 @@ from functools import partial
 
 from mcp.types import CallToolResult, TextContent
 
+from .experience import tool_started
 from .current_activity import ActivityView, ADDITIVE, FOOTER, clock_at
 from . import garment_orders, owner_orders, locker, companion_scene, meeting_eta, meal_receipts, recent_activity, shift_work, speech_receipt, takeaway, turn_audit
 from .live_progress import fresh
@@ -925,6 +926,7 @@ async def resume_shift(plugin,event,req):
     ctx = ContextWrapper(context=SimpleNamespace(event=event), tool_call_timeout=8)
     args = {"id":"work"}
     try:
+        tool_started(event)
         result = await tool.call(ctx,**args)
     except Exception:
         add_packet(req,"WORLD_FOLLOWUP",{"饭后安排":"上班请求没有取得回执，先查现状。"})
@@ -1225,6 +1227,7 @@ async def apply_owner_order(plugin,event,req,turn,mid,intent):
             key = repr((mem.scope_id,mid,action,extra.get("count"))).encode()
             arguments["request_id"] = "owner-" + hashlib.sha256(key).hexdigest()[:36]
         try:
+            tool_started(event)
             reply = await tool.call(ctx,**arguments)
         except Exception:
             # A lost receipt may follow a successful write. Let the next request read stock afresh.

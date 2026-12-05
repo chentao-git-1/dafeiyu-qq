@@ -7,6 +7,7 @@ import time
 
 from astrbot.api import logger
 from astrbot.core.agent.run_context import ContextWrapper
+from .experience import tool_started
 from .route_receipts import current_route, fish_tool
 from .world_activity import raw_text
 from .world_observation import SHANGHAI, binding_scope
@@ -67,6 +68,7 @@ async def read_world(f,name,args):
     if not tool or binding_scope(f["context"],f["event"])!=f["scope"]:
         return ""
     try:
+        tool_started(f['event'])
         result=await asyncio.wait_for(tool.call(ContextWrapper(context=None,tool_call_timeout=4),**args),4.5)
         if not getattr(result,"isError",True) and binding_scope(f["context"],f["event"])==f["scope"]:
             return raw_text(result)

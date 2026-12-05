@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 from astrbot.api import logger
 
+from .experience import tool_started
 from .world_observation import SHANGHAI, binding_scope, visit_actions
 
 
@@ -154,6 +155,7 @@ async def prepare_purchase(plugin, event, request, human, tool, scope):
                         args = {"date": day, "limit": 30}
                         if cursor:
                             args["before"] = cursor
+                        tool_started(event)
                         result = await tool.call(ContextWrapper(context=None, tool_call_timeout=4), **args)
                         if result.isError or binding_scope(plugin.context, event) != scope:
                             break

@@ -13,7 +13,7 @@ from astrbot.core.message.components import At, Image, Plain, Record
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
     AiocqhttpMessageEvent,
 )
-from .delivery import RECEIPTS_KEY, append_receipt
+from .delivery import INTERIM_SEND, RECEIPTS_KEY, append_receipt
 from dafeiyu.runtime.diagnostics import phase
 from dafeiyu.dialogue.action_facts import system_notice
 from .text_pacing import OwnerTextPacing
@@ -105,6 +105,20 @@ class ReplyReliability:
             )
         if result is not False:self.confirm_delivery(event,components,purpose)
         return result
+
+    async def send_interim(self, event, text):
+        state = self.state(event)
+        if not state or not state['admitted']:
+            return False
+        async with state['send_lock']:
+            if state['expired']:
+                return False
+            token = INTERIM_SEND.set((event.unified_msg_origin, text))
+            try:
+                result = await self._send_direct(event, MessageChain(chain=[Plain(text)]), purpose='interim')
+                return result is not False
+            finally:
+                INTERIM_SEND.reset(token)
 
     async def _notice(self, event, text, notify_quota=True):
         try:
@@ -309,6 +323,9 @@ class ReplyReliability:
                 await self._notice(event, system_notice('reply', dict(status='failed', retry=False)))
         finally:
             self.stats["active"] -= 1
+            flush = event.get_extra('dafeiyu_flush_experience')
+            if flush is not None:
+                await flush()
 
     async def close(self):
         tasks = list(self.tasks)

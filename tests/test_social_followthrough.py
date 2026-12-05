@@ -144,6 +144,16 @@ class SocialIntegration(unittest.IsolatedAsyncioTestCase):
         await self.engine.tick()
         return self.engine.store.get(source_key(self.post.tid, comment.tid, 0, peer))
 
+    async def test_explicit_comment_channel_is_independent_of_the_ordinary_daily_cap(self):
+        budget = self.plugin.initiative
+        budget.config.update(initiative_daily_soft_cap=1,initiative_min_gap_minutes=0)
+        self.assertTrue(budget.reserve_contact('ordinary:confirmed'))
+        budget.finish_contact('ordinary:confirmed',True)
+        self.assertFalse(budget.contact_available())
+        row = await self.contact()
+        self.assertEqual(row['status'],'sent')
+        self.assertEqual(budget.timing_context()['initiative_today'],1)
+
     async def test_confirmed_new_question_to_owner_requires_a_model_plan(self):
         body = '你更想聊哪一本书呀？'
         self.outgoing.record(OWNER, body, {'message_id': '9000'}, at=self.now)

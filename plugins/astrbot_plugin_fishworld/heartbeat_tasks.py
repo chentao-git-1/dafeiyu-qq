@@ -378,6 +378,12 @@ class HeartbeatTasks:
                 reply = prepare(reply)
                 if not reply or len(reply) > 600:
                     return
+            budget = event.get_extra('dafeiyu_contact_store')
+            if budget:
+                key = 'world:' + str(event.get_extra('fishworld_wake_id'))
+                if not budget.reserve_contact(key):
+                    return
+                event.set_extra('dafeiyu_contact_reservation',key)
             response.completion_text = reply.strip()
             event.set_extra("dafeiyu_world_share_final", True)
 

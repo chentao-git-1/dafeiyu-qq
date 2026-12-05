@@ -13,7 +13,7 @@ from astrbot.api.web import json_response
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from .life import TZ, LifeEngine, LifeStore
-from dafeiyu.life.topic_context import relevant as relevant_life, world_profile
+from dafeiyu.life.topic_context import relevant as relevant_life
 from dafeiyu.life.store import failure_code
 
 
@@ -103,10 +103,9 @@ class JingjingLife(Star):
         agenda=self.engine.agenda_status()
         plan = self.store.activity_state() if self.engine.agenda_enabled else self.store.schedule()
         latest = self.public_context()
-        world = world_profile()
         return json_response(
             {
-                "version": "0.7.4",
+                "version": "0.7.5",
                 "story_photography": True,
                 "available_activity_kinds": self.engine.agenda_kinds() if self.engine.agenda_enabled else ['reading','writing','drawing'],
                 "discovery_selection_in_activity_call": self.engine.agenda_enabled,
@@ -131,8 +130,8 @@ class JingjingLife(Star):
                 "project_stage": latest["stage"] if latest else 0,
                 "daily_window": agenda.get('execution_window') if self.engine.agenda_enabled else "自选打算按自己的时间；无打算时09:00–21:00 Asia/Shanghai",
                 "max_automatic_activities_per_day": None if self.engine.agenda_enabled else 1,
-                "virtual_world": world['place'],
-                "fictional_world_version": world.get('version',1),
+                "virtual_world": 'dafeiyu_self/fiction',
+                "fictional_world_version": 1,
                 "private_chat_input": False,
                 "extra_qq_sends": False,
                 "extra_qzone_posts": False,
@@ -168,15 +167,14 @@ class JingjingLife(Star):
         if not relevant_life(text, getattr(req, 'contexts', None) or []):
             return
         record = self.public_context()
-        event.set_extra('jingjing_own_life_context', {'world': world_profile(), 'completed_record': record})
-        payload = {'自己已完成的数字活动': record, '临湾小屋的旧故事': world_profile()}
+        event.set_extra('jingjing_own_life_context', {'completed_record': record})
+        payload = {'自己已完成的数字活动': {k:v for k,v in record.items() if k!='story'} if record else None}
         if not record:
             payload['活动记录状态'] = '本轮没有可核验的近期已完成活动，不宣称新作品已完成；旧作品可用jingjing_life查询。'
         req.system_prompt = base + "\n<!-- BEGIN_JINGJING_LIFE -->\n"
         req.system_prompt += (
             "你可以聊自己读过的东西、写过的文字或画过的作品。鱼世界现在的地点和活动看 world_now，以前的经历查 world_history。"
-            "下面是实际完成并有文件的作品与明确属于故事的小屋片段。日期按记录来，不把旧记录说成今天。"
-            "note是已完成的数字活动或原创作品，thought是自己的想法，story是角色故事；小芽只存在于故事里。"
+            "下面是实际完成并有文件的作品。日期按记录来，不把旧记录说成今天。"
             "这些记录是可用的背景，不是每轮的汇报任务。问近况时挑一个贴题的小发现，说说为什么在意，不按日期、页数、下一步逐项报进度。"
             "没有新记录时接着一个真实聊过的念头即可，不把旧活动说成今天刚做，也不编造正在忙的新活动。"
             "其他话题不生硬转回手帐、小芽和小屋；同一发现已经聊过就不反复介绍，只有话题需要才接着展开。"
