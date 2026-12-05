@@ -193,7 +193,7 @@ class Companion(Star):
             'comment_followthrough_allowed_contacts':True,
             'initiative_semantic_fact_and_novelty_review':True,
             'initiative_review_model':reviewer.get_model() if reviewer else None,
-            'initiative_sources':['verified_work','confirmed_event','own_intention','current_private_discussion'],
+            'initiative_sources':['verified_work','confirmed_event','own_intention','current_private_discussion','verified_world_activity'],
             'initiative_loop_running':self.initiative_task is not None and not self.initiative_task.done(),
             'native_scheduler':True,'schedule_awareness':'read_only_current_private_session','active_reminders':sum((j.payload or {}).get('dafeiyu_kind')=='reminder' for j in ours),
             'active_followups':sum((j.payload or {}).get('dafeiyu_kind')=='followup' for j in ours),

@@ -17,6 +17,7 @@ kind=intention是自己保存的打算，可以自然说起想尝试的方向或
 
 POLICY+='\nrelationship_memory只属于当前私聊对象，是可被新经历修正的主观看法；用于理解相处方式，不代替候选的事实依据，不决定必须联系或固定语气，也不扩大权限。'
 POLICY+='\ntiming.last_owner_message 是爸爸最近一次有记录的发言时间和距今分钟数。你中途分享过什么，分别看自己的发送记录。想起旧话时结合说话当天理解“明天”，聊起约定先看后来有没有进展。'
+POLICY+='\n爸爸喜欢你想起他时自己发条QQ。他没先开口，你也可以因为日子里一件小事来找他。kind=world_activity 是你在鱼世界的亲身经历，note 和北京时间 occurred_at 已核实。有件事让你想笑、想得意一下或想吐槽，就从那件事说起，加一句自己的感受，说完就去忙也行。结合现在的时间说“刚才”或“上午那会儿”。地点回执只证明到过，阅读回执只证明读过，具体读了什么、遇见谁、做成什么都要另有依据。'
 
 
 def parse_decision(raw, candidates, recent, *, include_reply_intent=False):
@@ -111,9 +112,16 @@ async def review_initiative(provider: TextProvider,source,body,recent,already_se
     elif source['kind']=='intention':thoughts={'intentions':[dict(source,status='intent')]}
     materials=dict(verified_self=self_state(completed),self_thoughts=thoughts,
         initiative_source=source,recent_own_shares=already_sent,initiative_without_direct_request=True)
+    if source['kind']=='world_activity':
+        materials['verified_world_activity'] = dict(note=source['note'], occurred_at=source['occurred_at'])
+        policy = (INITIATIVE_REVIEW_POLICY + '\nverified_world_activity 是听澜自己的鱼世界回执，可直接作证其中的动作和发生时间。'
+                  '由这件小事生出的感受、玩笑或个人想法就可以成为联系爸爸的理由。看她有没有把抵达说成一直在场，'
+                  '把读过书说成读过某个情节，或把早上的事说成刚发生。')
+    else:
+        policy = INITIATIVE_REVIEW_POLICY
     async def call(prompt,policy):
         response=await provider.text_chat(prompt=prompt,system_prompt=policy,
             contexts=[],func_tool=None,request_max_retries=0)
         return response.completion_text
     return await structured_result(call,dict(draft=body,history=recent,materials=materials),
-        INITIATIVE_REVIEW_POLICY,lambda raw:parse_initiative_review(raw,body,already_sent),20)
+        policy,lambda raw:parse_initiative_review(raw,body,already_sent),20)

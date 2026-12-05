@@ -9,7 +9,7 @@ import time
 
 TZ=dt.timezone(dt.timedelta(hours=8))
 _LAST_LOCAL_TIMESTAMP = dt.datetime.max.replace(tzinfo=TZ, microsecond=0).timestamp()
-_SHARE_KINDS = ('life', 'intention')
+SELF_SHARE_KINDS = frozenset(('life', 'intention', 'world_activity'))
 
 
 def valid_reply_review_minutes(minutes, start=None):
@@ -131,7 +131,7 @@ class InitiativeStore:
                     and pause['resume_at'] is not None and now >= pause['resume_at'])
 
     def sharing_again_without_reply(self):
-        """Only independent life/intention candidates are eligible in this state."""
+        """Only an independent share about Tinglan herself is eligible in this state."""
         with self.connect() as db:
             db.execute('BEGIN')
             return self._eligible(db, self.clock(), sharing_again=True)
@@ -147,7 +147,7 @@ class InitiativeStore:
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             if (not self._slot_ready(db,day,slot,now) or self.get(db,'epoch')!=epoch
-                    or not self._eligible(db, now, sharing_again=sharing_again, allow_second_share=kind in _SHARE_KINDS)):return False
+                    or not self._eligible(db, now, sharing_again=sharing_again, allow_second_share=kind in SELF_SHARE_KINDS)):return False
             try:db.execute('INSERT INTO attempts VALUES (?,?,?,?,?,?,?,?)',(day,slot,source,kind,'generating',now,None,None))
             except sqlite3.IntegrityError:return False
         return True
@@ -199,7 +199,7 @@ class InitiativeStore:
     def recent_sent(self):
         with self.connect() as db:
             # Private human material is not promoted to a new topic/history store.
-            return [dict(r,body=r['body'] if r['kind'] in ('life','intention') else None)
+            return [dict(r,body=r['body'] if r['kind'] in SELF_SHARE_KINDS else None)
                 for r in db.execute("SELECT source,kind,body,at FROM attempts WHERE status='sent' ORDER BY at DESC LIMIT 12")]
     def begin_send(self,day,slot,epoch,body,*,sharing_again=None):
         now=self.clock()
@@ -207,12 +207,12 @@ class InitiativeStore:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT status,kind FROM attempts WHERE day=? AND slot=?',(day,slot)).fetchone()
             if (not self._slot_ready(db,day,slot,now) or not row or row[0]!='generating' or self.get(db,'epoch')!=epoch
-                    or not self._eligible(db,now,sharing_again=sharing_again,allow_second_share=row['kind'] in _SHARE_KINDS)):return False
+                    or not self._eligible(db,now,sharing_again=sharing_again,allow_second_share=row['kind'] in SELF_SHARE_KINDS)):return False
             # Private discussion text stays in its source store, where forgetting can remove it.
             db.execute("UPDATE attempts SET status='sending',body=? WHERE day=? AND slot=?",(None if row['kind']=='conversation' else body,day,slot))
             # Only the first send may later acquire a pause from a verified receipt.
             # Consume an earlier pause before transport, including an ambiguous send.
-            first_share = row['kind'] in _SHARE_KINDS and not self.get(db, 'pending_at')
+            first_share = row['kind'] in SELF_SHARE_KINDS and not self.get(db, 'pending_at')
             self.set(db, 'share_pause', dict(day=day, slot=slot, epoch=epoch, resume_at=None) if first_share else 0)
             self.set(db,'pending_at',now);self.set(db,'last_activity',now);self.set(db,'last_push',now)
         return True
