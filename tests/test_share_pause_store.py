@@ -17,7 +17,8 @@ class SharePauseStore(unittest.TestCase):
         self.store = self.reopen()
 
     def reopen(self):
-        return InitiativeStore(self.path, clock=lambda: self.now)
+        return InitiativeStore(self.path, clock=lambda: self.now,
+                               config={'initiative_daily_soft_cap':0,'initiative_min_gap_minutes':0})
 
     def test_only_the_owner_message_advances_her_clock_after_a_restart(self):
         self.assertIsNone(self.store.timing_context()['last_owner_message'])

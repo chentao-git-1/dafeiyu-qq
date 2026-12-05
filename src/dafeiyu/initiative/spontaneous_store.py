@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import sqlite3
 import time
+from . import contact_budget
 
 TZ=dt.timezone(dt.timedelta(hours=8))
 _LAST_LOCAL_TIMESTAMP = dt.datetime.max.replace(tzinfo=TZ, microsecond=0).timestamp()
@@ -28,7 +29,8 @@ def _incoming_precedes(stamp, previous):
     return stamp < previous
 
 class InitiativeStore:
-    def __init__(self,path,clock=time.time,rng=None):
+    def __init__(self,path,clock=time.time,rng=None,*,config=None):
+        self.config = config if config is not None else {}
         self.path=Path(path);self.clock=clock
         self.path.parent.mkdir(parents=True,exist_ok=True)
         with self.connect() as db:
@@ -45,6 +47,7 @@ class InitiativeStore:
                     current INTEGER UNIQUE CHECK(current IS NULL OR current=1),
                     planned INTEGER NOT NULL DEFAULT 0 CHECK(planned IN (0,1)));''')
             db.execute('BEGIN IMMEDIATE')
+            contact_budget.initialize(db)
             if 'planned' not in {row['name'] for row in db.execute('PRAGMA table_info(reply_waits)')}:
                 db.execute('ALTER TABLE reply_waits ADD COLUMN planned INTEGER NOT NULL DEFAULT 0 CHECK(planned IN (0,1))')
                 # Existing waits used a fixed delay. Ask for a fresh plan without
@@ -116,7 +119,7 @@ class InitiativeStore:
         return db.execute('SELECT 1 FROM reply_waits WHERE current=1').fetchone() is not None
 
     def _eligible(self, db, now, *, sharing_again=None, allow_second_share=True):
-        if self._has_reply_wait(db):
+        if not contact_budget.available(db, now, self.config) or self._has_reply_wait(db):
             return False
         awaiting_reply = bool(self.get(db, 'pending_at'))
         if sharing_again is not None and sharing_again is not awaiting_reply:
@@ -189,7 +192,7 @@ class InitiativeStore:
             owner = self.get(db, 'reply_last_incoming') or {}
             stamp = owner.get('stamp')
             known = type(stamp) in (int, float) and max(after, now-30*86400, 0) < stamp <= now
-            return {'beijing_now':dt.datetime.fromtimestamp(now,TZ).isoformat(),'daily_message_limit':None,
+            return {'beijing_now':dt.datetime.fromtimestamp(now,TZ).isoformat(),**contact_budget.facts(db,now,self.config),
                 'last_owner_message':{'beijing':dt.datetime.fromtimestamp(stamp,TZ).isoformat(timespec='minutes'),
                                       'minutes_ago':int((now-stamp)//60)} if known else None,
                 'recent_request_for_space_at':stamp if known and owner.get('needs_space') else None,
@@ -208,6 +211,8 @@ class InitiativeStore:
             row=db.execute('SELECT status,kind FROM attempts WHERE day=? AND slot=?',(day,slot)).fetchone()
             if (not self._slot_ready(db,day,slot,now) or not row or row[0]!='generating' or self.get(db,'epoch')!=epoch
                     or not self._eligible(db,now,sharing_again=sharing_again,allow_second_share=row['kind'] in SELF_SHARE_KINDS)):return False
+            if not contact_budget.reserve(db, f'ordinary:{day}:{slot}', now, self.config):
+                return False
             # Private discussion text stays in its source store, where forgetting can remove it.
             db.execute("UPDATE attempts SET status='sending',body=? WHERE day=? AND slot=?",(None if row['kind']=='conversation' else body,day,slot))
             # Only the first send may later acquire a pause from a verified receipt.
@@ -235,11 +240,27 @@ class InitiativeStore:
             self.set(db, 'share_pause', pause)
             return True
 
-    def finish(self,day,slot,status,error=''):
+    def finish(self,day,slot,status,error='',*,confirmed=None):
         with self.connect() as db:
             # A stale transport callback cannot turn a recovered unknown into a confirmed send.
-            db.execute("UPDATE attempts SET status=?,error=? WHERE day=? AND slot=? AND status IN ('generating','sending')",
+            updated=db.execute("UPDATE attempts SET status=?,error=? WHERE day=? AND slot=? AND status IN ('generating','sending')",
                        (status,error[:100],day,slot))
+            if updated.rowcount:
+                contact_budget.settle(db, f'ordinary:{day}:{slot}', self.clock(), status=='sent' if confirmed is None else confirmed)
+
+    def contact_available(self):
+        with self.connect() as db:
+            return contact_budget.available(db, self.clock(), self.config)
+
+    def reserve_contact(self, key):
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            return contact_budget.reserve(db, key, self.clock(), self.config)
+
+    def finish_contact(self, key, confirmed):
+        with self.connect() as db:
+            contact_budget.settle(db, key, self.clock(), confirmed)
+
     def observe_incoming(self,mid,stamp,*,needs_space=False):
         now=self.clock()
         if not mid or type(stamp) not in (int,float) or not math.isfinite(stamp) or stamp<0 or stamp>now+300:return False
@@ -373,11 +394,13 @@ class InitiativeStore:
     def status(self):
         with self.connect() as db:
             day=self.day(self.clock())
-            sent=db.execute("SELECT count(*) FROM attempts WHERE day=? AND status='sent'",(day,)).fetchone()[0]
+            facts=contact_budget.facts(db,self.clock(),self.config)
             attempted=db.execute('SELECT count(*) FROM attempts WHERE day=?',(day,)).fetchone()[0]
             last=db.execute('SELECT status,error FROM attempts ORDER BY at DESC LIMIT 1').fetchone()
             return {'spontaneous_enabled':True,'frequency_mode':'model_decides','daily_limit_range':None,
-                'daily_limit':None,'sent_today':sent,'attempts_today':attempted,
+                'daily_limit':facts['daily_message_limit'],'sent_today':facts['initiative_today'],
+                'minutes_since_last_initiative':facts['minutes_since_last_initiative'],
+                'initiative_min_gap_minutes':facts['initiative_min_gap_minutes'],'attempts_today':attempted,
                 'awaiting_reply':bool(self.get(db,'pending_at')),'windows_beijing':[],
                 'cooldown_minutes_range':None,'next_push_allowed_at':None,
                 'next_consideration_at':self.get(db,'next_evaluation_at'),'scheduler_poll_seconds':60,

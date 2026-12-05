@@ -48,6 +48,12 @@ async def begin(plugin,event,req,source,items,turn):
     f=dict(context=plugin.context, event=event, scope=scope, auto=automatic, human=human,
            intent=intent,direct_photo=direct,resume=resume,pending=pending,offer=None,shares=shares,tools=req.func_tool,
            facts={},view=None,signals=event.get_extra("fishworld_completion_signals",[]) or [])
+    if automatic and event.unified_msg_origin=='dafeiyu-qq:FriendMessage:7000000001' and not f.get('resume'):
+        companion = plugin.context.get_registered_star('dafeiyu_companion')
+        store = getattr(getattr(companion, 'star_cls', None), 'initiative', None)
+        if store is not None:
+            event.set_extra('dafeiyu_contact_store', store)
+            add_packet(req, 'OWNER_CONTACT_BUDGET', store.timing_context())
     event.set_extra(FLOW,f)
     if cancel:
         active=plugin.active_portraits.get(scope)

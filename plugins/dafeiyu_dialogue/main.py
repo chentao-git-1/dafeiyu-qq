@@ -57,7 +57,7 @@ from . import speech_receipt
 from .wardrobe import guard_draw, finish_draw, portrait_prompt, reserve_change
 
 
-@register('dafeiyu_dialogue', 'Local', '自主表达、真实相处记忆与送达后学习', '0.9.1')
+@register('dafeiyu_dialogue', 'Local', '自主表达、真实相处记忆与送达后学习', '0.9.2')
 class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicSharing, RelationshipContext, Star):
     optional_world_share=True
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -1044,7 +1044,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
 
     async def status(self):
         relationship_state=await asyncio.to_thread(self.relationship_store().status) if self.relationship_enabled() else {}
-        return json_response({'version': '0.9.1', 'mode': self.config.get('mode', 'shadow'),
+        return json_response({'version': '0.9.2', 'mode': self.config.get('mode', 'shadow'),
             'relationship_memory':dict(enabled=self.relationship_enabled(),**relationship_state,
                 numeric_scores=False,count_based_levels=False,extra_model_calls=0,confirmed_delivery_only=True,
                 mutable_views=True,scope='same_person_same_conversation'),

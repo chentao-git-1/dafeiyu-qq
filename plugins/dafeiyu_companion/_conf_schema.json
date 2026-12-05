@@ -1,0 +1,12 @@
+{
+  "initiative_daily_soft_cap": {
+    "type": "int",
+    "default": 4,
+    "description": "北京自然日内普通主动私聊上限，0 不限。"
+  },
+  "initiative_min_gap_minutes": {
+    "type": "int",
+    "default": 60,
+    "description": "普通主动私聊之间的最短分钟数，0 不限。"
+  }
+}

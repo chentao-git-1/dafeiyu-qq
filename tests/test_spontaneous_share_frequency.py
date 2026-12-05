@@ -25,6 +25,7 @@ class SpontaneousShareFrequency(unittest.IsolatedAsyncioTestCase):
         self.send = AsyncMock(side_effect=self.deliver)
         self.engine, self.store = await self.initiative_fixture(
             self.root, AsyncMock(side_effect=self.model), self.send)
+        self.store.config.update(initiative_daily_soft_cap=0,initiative_min_gap_minutes=0)
         self.now = self.engine.clock()
         self.engine.clock = self.store.clock = lambda: self.now
         self.plugin = self.engine.plugin
@@ -93,7 +94,7 @@ class SpontaneousShareFrequency(unittest.IsolatedAsyncioTestCase):
 
     def reopen(self):
         self.store = self.plugin.initiative = self.engine.store = InitiativeStore(
-            self.store.path, clock=self.engine.clock)
+            self.store.path, clock=self.engine.clock, config=self.store.config)
 
     def bind_world(self):
         from test_fishworld_followthrough import FishWorldPlugin, StateStore

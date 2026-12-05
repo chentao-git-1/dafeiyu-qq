@@ -42,6 +42,12 @@ def append_receipt(event, text, kind='reply',media_types=()):
     if media:row['media_types']=media
     confirmed.append(row)
     event.set_extra(RECEIPTS_KEY, confirmed[-128:])
+    reservation = event.get_extra('dafeiyu_contact_reservation')
+    if reservation and kind=='reply' and (text or media):
+        try:
+            event.get_extra('dafeiyu_contact_store').finish_contact(reservation,True)
+        except Exception as error:
+            logging.getLogger(__name__).warning('Contact receipt unavailable: %s',type(error).__name__)
     if kind == "reply" and (text or media) and not event.get_extra("dafeiyu_owner_delivery_logged"):
         source = owner_delivery_source(event,media)
         if source:

@@ -149,6 +149,13 @@ def proposed_share(event, body, choice=None):
             return None
         if old["state"]==state and not new_event and (kind=="progress" or overlap>=0.48):
             return None
+    store = event.get_extra('dafeiyu_contact_store')
+    if store and not f.get('resume'):
+        key = 'world:' + str(event.get_extra('fishworld_wake_id'))
+        if event.get_extra('dafeiyu_contact_reservation') != key:
+            if not store.reserve_contact(key):
+                return None
+            event.set_extra('dafeiyu_contact_reservation',key)
     return row
 
 

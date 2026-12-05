@@ -314,21 +314,22 @@ class InitiativeEngine:
                 except Exception as error:
                     await asyncio.to_thread(self.store.finish,day,slot,'unknown',type(error).__name__);return
                 sent_at = self.clock()
-                await asyncio.to_thread(self.store.finish,day,slot,'sent' if sent else 'unknown','' if sent else 'send_not_confirmed')
-                if sent and previous_receipt is not None:
-                    receipt = await self.question_receipt(body, since)
-                    if message_id({'message_id': receipt}) and receipt != previous_receipt:
-                        category = "daily_chat" if source["kind"] in SELF_SHARE_KINDS else "initiative_other"
-                        logger.info("[owner-delivery] source=%s %s",category,build())
-                        if OWNER in self.plugin.state.get("care_disabled", []):
-                            return
-                        try:
-                            if wants_answer:
-                                await asyncio.to_thread(self.store.arm_reply_wait, 'qq:' + receipt, sent_at, epoch)
-                            elif casual_share and not sharing_again:
-                                await asyncio.to_thread(self.store.confirm_share_pause, day, slot, epoch, minutes)
-                        except Exception as error:
-                            logger.warning('[initiative] Could not record confirmed share timing (%s)', type(error).__name__)
+                receipt = await self.question_receipt(body,since) if sent and previous_receipt is not None else None
+                confirmed = bool(message_id({'message_id':receipt}) and receipt != previous_receipt)
+                await asyncio.to_thread(self.store.finish,day,slot,'sent' if sent else 'unknown',
+                                        '' if sent else 'send_not_confirmed',confirmed=confirmed)
+                if confirmed:
+                    category = "daily_chat" if source["kind"] in SELF_SHARE_KINDS else "initiative_other"
+                    logger.info("[owner-delivery] source=%s %s",category,build())
+                    if OWNER in self.plugin.state.get("care_disabled", []):
+                        return
+                    try:
+                        if wants_answer:
+                            await asyncio.to_thread(self.store.arm_reply_wait, 'qq:' + receipt, sent_at, epoch)
+                        elif casual_share and not sharing_again:
+                            await asyncio.to_thread(self.store.confirm_share_pause, day, slot, epoch, minutes)
+                    except Exception as error:
+                        logger.warning('[initiative] Could not record confirmed share timing (%s)', type(error).__name__)
             except asyncio.CancelledError:
                 await asyncio.to_thread(self.store.finish_evaluation,day,slot,'unknown')
                 await asyncio.to_thread(self.store.finish,day,slot,'unknown','interrupted');raise
