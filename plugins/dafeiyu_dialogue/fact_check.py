@@ -3,14 +3,16 @@ import asyncio
 import copy
 import json
 from datetime import datetime, timedelta
+from pathlib import Path
 import re
+import sqlite3
 import time
 
 from astrbot.api import logger
 from astrbot.core.agent.run_context import ContextWrapper
 
 from . import live_progress as progress, peer_history as peers
-from . import action_continuity, personal_actions, shop_followup, transit_scene
+from . import action_continuity, old_quotes, personal_actions, shop_followup, transit_scene
 from .route_receipts import ROUTE, current_route, fish_tool
 from .world_activity import FLOW, add_packet, raw_text
 from .world_observation import SHANGHAI, binding_scope
@@ -45,6 +47,18 @@ def prior_reply(contexts):
                 return text[:300]
             return str(obj.get("reply",""))[:300] if isinstance(obj,dict) else ""
     return ""
+
+
+def previous_checkin(root, actor, origin, message_id, focus):
+    if not isinstance(root, Path):
+        return ""
+    now = time.time()
+    try:
+        rows = old_quotes.private_rows(root, actor, origin, now, cutoff=now-86400)
+    except (OSError, sqlite3.Error):
+        return ""
+    return next((row["reply"] for row in rows if str(row["message_id"]) != message_id
+                 and progress.status_question(row["human"]) == focus), "")
 
 
 def failed(result):
@@ -250,8 +264,21 @@ async def prepare(plugin, event, req, source):
             check["focus"] = focus
             view = await view_for(plugin,event,check)
             check["packet"]["本轮现状"] = compact(view, focus) if view else None
+            if focus in ("activity", "place"):
+                message = getattr(event, "message_obj", None)
+                earlier = await asyncio.to_thread(previous_checkin, getattr(plugin, "root", None),
+                                                  str(event.get_sender_id()), event.unified_msg_origin,
+                                                  str(getattr(message, "message_id", "")), focus)
+                adjacent = progress.status_question(str(source.get("previous_text") or "")) == focus
+                check["previous_status"] = earlier or (check["last_reply"] if adjacent else "")
+                check["packet"]["聊近况"] = (
+                    "对方又问起了。要是还在做同一件事，直接接着聊，换个自己想说的角度。"
+                    if earlier or adjacent else
+                    "把眼前的事当作 QQ 聊天的话头。"
+                ) + "用自己的口语，说到你在意的那一点就行。活动名用来核实事实，怎么开头、要不要打趣都随你。问起时间再报几点。"
     if bound(plugin,event,check) and check["packet"]:
-        if event.get_extra("dafeiyu_provider_json_mode", True) or check.get("personal") or check.get("shop"):
+        if (event.get_extra("dafeiyu_provider_json_mode", True) or check.get("personal")
+                or check.get("shop") or "聊近况" in check["packet"]):
             add_packet(req, PACKET, check["packet"])
         if check.get("personal"):
             personal_actions.restrict_request(req, check["personal"])
@@ -263,8 +290,13 @@ async def prepare(plugin, event, req, source):
 
 def compact(view, focus):
     result = {k:view[k] for k in ("time", "kind", "text") if view.get(k)}
+    if focus in ("activity", "place") and view.get("kind") == "trip" and result.get("text"):
+        result["text"] = progress.casual_route(result["text"])
     if view.get("waiting_for"):
-        result["当前行程"] = transit_scene.waiting_text(view)
+        if focus in ("activity", "place"):
+            result["正在等"] = view["waiting_for"]
+        else:
+            result["当前行程"] = transit_scene.waiting_text(view)
     elif view.get("leg"):
         result["当前行程"] = view["leg"]
     if focus in ("trip_time","home_time") and progress.arrival_time(view,focus) is not None:
@@ -373,7 +405,9 @@ async def _verified_wording(plugin, event, text):
         if not bound(plugin,event,check): return "我当前的状态还没核实。"
         text = progress.corrected(text,view,names,focus)
         if focus:
-            text = progress.focused_reply(text,view,focus)
+            reviewed = any(view is observed and text == accepted
+                           for observed, accepted in check.get("reviewed_status", ()))
+            text = progress.focused_reply(text,view,focus,reviewed=reviewed,previous=check.get("previous_status", ""))
     if not peers.DIRECTIVE.search(check["human"]):
         # Verify a named social claim the fish added to an otherwise unrelated
         # answer. Keep separate sentences about the user's actual question.

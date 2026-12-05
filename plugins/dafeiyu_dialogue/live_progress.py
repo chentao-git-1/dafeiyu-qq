@@ -3,7 +3,7 @@ from datetime import datetime
 import re
 
 from .world_observation import SHANGHAI
-from . import transit_scene
+from . import spoken_activity, transit_scene
 
 
 # Match a whole question to the addressee. A substring such as 到家了吗
@@ -110,6 +110,10 @@ def fresh(view, now, *, check_sleep=False):
     return not any(end <= now for value in deadlines if (end := timestamp(value)) is not None)
 
 
+def casual_route(text):
+    return re.sub(r"[，,]\s*\d{1,2}:\d{2}\s*到(?:达)?[。.]?$", "", text).replace("去家的路上", "回家的路上")
+
+
 def state_summary(view, focus=""):
     if not view or not view.get("text"):
         return "我现在的状态还没核实清楚。"
@@ -118,6 +122,8 @@ def state_summary(view, focus=""):
     if view.get("leg") and focus in ("", "place", "activity"):
         return "我这段还在" + view["leg"] + "。"
     place = view["text"].removeprefix("你现在").removeprefix("你")
+    if focus in ("activity", "place") and view.get("kind") == "trip":
+        place = casual_route(place)
     here = "我" + (place if place.startswith(("在", "正", "去")) else "在" + place)
     active = [a for a in view.get("activities", []) if a.get("name")]
     if focus in ("trip_time","home_time"):
@@ -129,7 +135,8 @@ def state_summary(view, focus=""):
             return "碗洗没洗好，我还说不准。" if focus == "dishes" else "饭菜好没好，我还说不准。"
     if active and focus != "place":
         task = active[0]
-        doing = "正在" + task["name"]
+        name = task["name"]
+        doing = name if name.startswith(("在", "正")) else "正在" + name
         if focus == "task_time":
             end = timestamp(task.get("until"))
             doing += ("，预计" + datetime.fromtimestamp(end, SHANGHAI).strftime("%H:%M") + "结束"
@@ -219,7 +226,8 @@ def corrected(text, view, names=(), focus=""):
         for clause in re.findall(r"[^，,。！？!?；;\n]+[，,。！？!?；;\n]*",sentence):
             bad = conflicts(clause, view, names) if view else claims_progress(clause,names)
             if bad:
-                if not inserted: output.append(state_summary(view, focus))
+                if not inserted:
+                    output.append(state_summary(view, focus) + ("\n" if clause.endswith("\n") else ""))
                 inserted = True
             else:
                 output.append(clause)
@@ -256,7 +264,109 @@ def mentions_state(text, view, focus):
     return False
 
 
-def focused_reply(text, view, focus):
+PLACE_CLAIM = re.compile(r"(?:^|我|人)(?:现在|这会儿|还|就)?在(家(?:里)?|[\w·]{1,16}?(?:车站|车场|影院|电影院|图书馆|超市|市场|商场|公园|书店|餐厅|面馆))")
+TRIP_DESTINATION = re.compile(r"(?:去|往|回)([\w·]{1,20}?)的?路上")
+
+
+def wrong_detail(clause, view, activities):
+    if PAST.search(clause) or not factual(clause) and not re.match(r"^我去[\w·]{1,20}路上", clause):
+        return False
+    titles = re.findall(r"《[^》]+》", clause)
+    if any(not any(title in name for name in activities) for title in titles):
+        return True
+    where = PLACE_CLAIM.search(clause)
+    if where and view.get("kind") == "place":
+        place = where[1].removesuffix("里")
+        if place not in view["text"] and not (place == "家" and view.get("home")):
+            return True
+    destination = TRIP_DESTINATION.search(clause)
+    if destination and view.get("kind") == "trip" and view.get("to_name"):
+        if destination[1] != view["to_name"]:
+            return True
+    times = set(TIME.findall(clause))
+    if times:
+        expected = [view.get("arrive"), *(a.get("until") for a in view.get("activities", ()))]
+        clocks = {datetime.fromtimestamp(stamp, SHANGHAI).strftime("%H:%M")
+                  for value in expected if (stamp := timestamp(value)) is not None}
+        return not times.issubset(clocks | set(TIME.findall(view["text"])))
+    return False
+
+
+def status_clause(clause, view, focus, activities, place):
+    if wrong_detail(clause, view, activities):
+        return "wrong"
+    if spoken_activity.aside(clause):
+        return "aside"
+    predicate = spoken_activity.predicate(clause, "")
+    if view.get("waiting_for") and (wait := re.fullmatch(r"等(?:着)?(车|公交车?|出租车|地铁|列车)", predicate)):
+        if wait[1] == "车" or wait[1].removesuffix("车") == view["waiting_for"].removesuffix("车"):
+            return "grounded"
+        return "wrong"
+    if view.get("leg") == "步行" and predicate in ("步行", "走着", "走路"):
+        return "grounded"
+    if not factual(clause) or PAST.search(clause):
+        return "other"
+    if focus == "activity" and view.get("kind") == "place" and "activities" in view:
+        match = spoken_activity.matches(clause, activities, place)
+        if match is not None:
+            return "grounded" if match else "wrong"
+    if view.get("kind") == "place" and (focus == "place" or not activities):
+        if spoken_activity.just_place(clause, place, view.get("home")):
+            return "grounded"
+    if (focus != "activity" or activities or view.get("kind") == "trip") and mentions_state(clause, view, focus):
+        return "grounded"
+    if spoken_activity.REPORT.match(clause.lstrip()) or spoken_activity.DETAIL.search(clause):
+        return "unconfirmed"
+    return "other"
+
+
+def casual_reply(text, view, focus, reviewed):
+    """Keep the speaker's clauses and line breaks; repair only unsupported status claims."""
+    activities = [task["name"] for task in view.get("activities", ()) if task.get("name")]
+    place = view["text"].removeprefix("你现在").removeprefix("你").removeprefix("在")
+    clauses = spoken_activity.CLAUSE.findall(text)
+    kinds = [status_clause(clause, view, focus, activities, place) for clause in clauses]
+    if reviewed and "wrong" not in kinds:
+        return text
+    anchored = "grounded" in kinds
+    if anchored and "wrong" not in kinds and "unconfirmed" not in kinds:
+        return text
+    if focus == "activity" and kinds and all(kind == "aside" for kind in kinds):
+        if any(spoken_activity.ASIDE.match(c.strip()) and not c.lstrip().startswith("你") for c in clauses):
+            return text
+    # Keep the author's asides, their order and bubble breaks. Add the checked
+    # fact only when the remaining clauses would otherwise lose the answer.
+    replacement = state_summary(view, focus)
+    output = []
+    inserted = anchored
+    for clause, kind in zip(clauses, kinds):
+        if kind in ("grounded", "aside") or anchored and kind == "other":
+            output.append(clause)
+        elif not inserted:
+            output.append(replacement + ("\n" if clause.endswith("\n") else ""))
+            inserted = True
+    if not inserted:
+        output.insert(0, replacement)
+    return re.sub(r"[，,][ \t]*(?=\n|$)", "。", "".join(output))
+
+
+def focused_reply(text, view, focus, *, reviewed=False, previous=""):
+    if focus in ("activity", "place"):
+        if view and view.get("text"):
+            reply = casual_reply(text, view, focus, reviewed)
+            if previous:
+                summary = state_summary(view, focus)
+                if previous.lstrip().startswith(summary) and reply.lstrip().startswith(summary):
+                    tail = reply.lstrip()[len(summary):].lstrip()
+                    # Only use her own continuation, and only when it can stand
+                    # as a checked reply on its own. Never replay old wording.
+                    if tail and casual_reply(tail, view, focus, False) == tail:
+                        return tail
+            return reply
+        clauses = spoken_activity.CLAUSE.findall(text)
+        if (any(spoken_activity.UNCERTAIN.fullmatch(c) for c in clauses)
+                and all(spoken_activity.UNCERTAIN.fullmatch(c) or spoken_activity.aside(c) for c in clauses)):
+            return text
     if view and mentions_state(text, view, focus):
         return text
     # A correction to my location/activity needn't swallow a separate question

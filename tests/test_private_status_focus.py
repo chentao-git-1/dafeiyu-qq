@@ -1,5 +1,7 @@
 """Keep FishWorld status checks scoped to what the QQ owner actually asked."""
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -7,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 import test_verified_fish_dialogue as fixtures
 from data.plugins.dafeiyu_dialogue import fact_check as check
 from data.plugins.dafeiyu_dialogue import live_progress as progress
+from dafeiyu.memory.exchanges import ExchangeStore
 
 
 class PrivateStatus(unittest.IsolatedAsyncioTestCase):
@@ -84,6 +87,68 @@ class PrivateStatus(unittest.IsolatedAsyncioTestCase):
         for human, focus in (("听澜，到了没？","place"),("现在在干嘛呢","activity"),("饭好了吗？","meal"),
                              ("现在你在哪？","place"),("你什么时候结束？","task_time")):
             self.assertEqual(progress.status_question(human),focus)
+
+    async def test_checkin_keeps_different_voices_for_the_same_activity(self):
+        with patch.object(check, "current_route", AsyncMock(return_value=self.view("家", "休息"))) as route:
+            for draft in ("歇着呢，想赖一会儿。", "偷个懒嘛。\n今天谁催也搬不动这条鱼。",
+                          "想再赖一小会儿嘛。"):
+                event, req = await self.request("在干嘛呢", "你现在在做什么呀？")
+                self.assertIn("对方又问起了", req.system_prompt)
+                self.assertEqual(await check.wording(self.plugin, event, draft), draft)
+            self.assertEqual(route.await_count, 3)
+            for wrong in ("我在车站歇着呢。", "刚买了电影票。", "我没有在休息。"):
+                self.assertNotIn(wrong, await check.wording(self.plugin, event, wrong + "\n你下班啦？"))
+            self.assertEqual(await check.wording(self.plugin, event, "我在电影院。想再赖一会儿。"),
+                             "我正在休息。想再赖一会儿。")
+            self.assertEqual(await check.wording(self.plugin, event, "歇着呢，刚买了电影票。"), "歇着呢。")
+
+    async def test_idle_requires_a_current_view_and_does_not_invent_an_activity(self):
+        with patch.object(check, "current_route", AsyncMock(return_value=self.view("家", ""))) as route:
+            event, _ = await self.request("在干嘛呢")
+            self.assertEqual(await check.wording(self.plugin, event, "闲着呢。你来啦？"), "闲着呢。你来啦？")
+            self.assertEqual(await check.wording(self.plugin, event, "窝在家里呢。"), "窝在家里呢。")
+            self.assertNotIn("看电影", await check.wording(self.plugin, event, "在家看电影呢。"))
+            route.return_value = None
+            event, _ = await self.request("在干嘛呢")
+            self.assertNotIn("闲着", await check.wording(self.plugin, event, "闲着呢。"))
+            self.assertEqual(await check.wording(self.plugin, event, "这会儿真说不准。"), "这会儿真说不准。")
+
+    async def test_repeated_opening_uses_her_current_words_after_other_messages(self):
+        with TemporaryDirectory() as tmp, patch.object(check, "current_route", AsyncMock(return_value=self.view("家", "休息"))):
+            self.plugin.root = Path(tmp)
+            archive = ExchangeStore(self.plugin.root / "plugin_data/dafeiyu_natural_chat/interaction.db")
+            origin = fixtures.Event.unified_msg_origin
+            archive.record("other", origin, "51", "在干嘛呢", "我正在休息。")
+            event, req = await self.request("在干嘛呢", "回头聊")
+            self.assertNotIn("对方又问起了", req.system_prompt)
+            archive.record("owner", origin, "52", "在干嘛呢", "我正在休息。上回的私聊原话。")
+            archive.record("owner", origin, "53", "回头聊", "好呀。")
+            event, req = await self.request("在干嘛呢", "回头聊")
+            self.assertIn("对方又问起了", req.system_prompt)
+            self.assertNotIn("上回的私聊原话", req.system_prompt)
+            current = "歇着呢，想再赖会儿。"
+            self.assertEqual(await check.wording(self.plugin, event, "我正在休息。\n" + current), current)
+            self.assertNotIn("电影院", await check.wording(self.plugin, event, "我正在休息。\n我在电影院呢。"))
+
+    async def test_checkin_keeps_voice_but_checks_progress_titles_and_times(self):
+        with patch.object(check, "current_route", AsyncMock(return_value=self.view("家", "洗碗"))) as route:
+            event, _ = await self.request("你在干嘛呢？")
+            self.assertEqual(await check.wording(self.plugin, event, "刷着碗呢。\n你下班啦？"), "刷着碗呢。\n你下班啦？")
+            self.assertEqual(await check.wording(self.plugin, event, "碗洗完了。\n你下班啦？"), "我正在洗碗。\n你下班啦？")
+            route.return_value = self.view("家", "读《灶边闲话》")
+            event, _ = await self.request("在做什么呢？")
+            self.assertNotIn("另一本", await check.wording(self.plugin, event, "在翻书呢，读的是《另一本》。"))
+            deadline = route.return_value["activities"][0]["until"][11:16]
+            wrong = "23:58" if deadline == "23:59" else "23:59"
+            self.assertNotIn(wrong, await check.wording(self.plugin, event, f"在翻书呢，{wrong} 就读完了。"))
+            view = self.view("去家的路上（等出租车），19:13 到", "", kind="trip")
+            view["to_name"] = "家"
+            route.return_value = view
+            event, req = await self.request("在干嘛呢")
+            self.assertNotIn("19:13 到", req.system_prompt)
+            self.assertEqual(await check.wording(self.plugin, event, "等车呢。\n今天这条鱼不想走了。"),
+                             "等车呢。\n今天这条鱼不想走了。")
+            self.assertNotIn("书店", await check.wording(self.plugin, event, "在去书店的路上。"))
 
 
 class FeelingRepair(unittest.IsolatedAsyncioTestCase):

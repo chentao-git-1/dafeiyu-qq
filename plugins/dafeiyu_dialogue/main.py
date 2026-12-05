@@ -725,9 +725,15 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                 drafted = "\n".join(messages[i]['text'] for i in positions)
                 verified = await fact_check.wording(self,event,drafted)
                 if verified != drafted:
-                    messages[positions[0]]['text'] = verified
-                    messages[:] = [m for i,m in enumerate(messages) if i not in positions[1:]]
-                    positions = positions[:1]
+                    lines = verified.splitlines()
+                    focus = (event.get_extra(fact_check.KEY) or {}).get("focus")
+                    if focus in ("activity", "place") and len(lines) == len(positions) and all(lines):
+                        for i, line in zip(positions, lines):
+                            messages[i]["text"] = line
+                    else:
+                        messages[positions[0]]['text'] = verified
+                        messages[:] = [m for i,m in enumerate(messages) if i not in positions[1:]]
+                        positions = positions[:1]
             f=event.get_extra(FLOW)
             if f and f["auto"] and audience==event.unified_msg_origin:
                 text="\n".join(messages[i]['text'] for i in positions)

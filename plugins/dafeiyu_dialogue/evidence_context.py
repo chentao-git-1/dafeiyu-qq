@@ -9,7 +9,7 @@ from pathlib import Path
 import time
 import datetime as dt
 import sqlite3
-from . import private_diary, self_mood, turn_audit
+from . import fact_check, private_diary, self_mood, turn_audit
 from dafeiyu.dialogue.catalog import MemoryCatalog
 from dafeiyu.dialogue.review import review, verify_revision, packet_key, ReviewResult, UNAVAILABLE, SCHEMA_RETRY
 from dafeiyu.dialogue.self_state import self_state
@@ -115,6 +115,12 @@ class EvidenceContext:
             store=getattr(companion,'initiative',None)
             if store is not None:evidence['recent_own_shares']=await asyncio.to_thread(store.recent_sent)
         cross_session = audience and audience != event.unified_msg_origin
+        check = event.get_extra(fact_check.KEY) or {}
+        status = None
+        if not cross_session and check.get("focus") in ("activity", "place") and fact_check.bound(self, event, check):
+            status = await fact_check.view_for(self, event, check)
+            if status:
+                evidence["fishworld_status"] = fact_check.compact(status, check["focus"])
         if not cross_session and private_diary.pages(event):
             evidence['private_diary']={'use':'只支持本人当时写过的文字和感受，鱼世界行动需要独立记录。',
                                        'sources':await private_diary.validated(self,event)}
@@ -181,6 +187,10 @@ class EvidenceContext:
             self.review_stats[kind] += 1
         if mode == 'audit':
             result = ReviewResult(tuple(segments), 'audit')
+        elif status and fact_check.bound(self, event, check):
+            # Only this exact draft was checked against this observation. A new
+            # action or refreshed view must go through the usual status check.
+            check.setdefault("reviewed_status", []).append((status, "\n".join(result.segments)))
         cache[key] = result
         event.set_extra('dafeiyu_dialogue_review_cache', cache)
         event.set_extra('dafeiyu_dialogue_last_review', result.decision)
