@@ -35,8 +35,8 @@
 | --- | --- | --- | --- | --- |
 | interim_min_expected_seconds | 统一对话 | 5 | 5 | -1 关闭过渡语，等于阈值也不发 |
 | format_recovery_retries | 统一对话 | 1 | 1 | 0 恢复旧格式处理 |
-| initiative_daily_soft_cap | 主动陪伴 | 4 | 4 | 0 取消每日上限 |
-| initiative_min_gap_minutes | 主动陪伴 | 60 | 60 | 0 取消最短间隔 |
+| initiative_daily_soft_cap | 主动陪伴 | 0 | 0 | 默认不限每日次数，正数可设置上限 |
+| initiative_min_gap_minutes | 主动陪伴 | 0 | 0 | 默认由听澜自己拿捏间隔，正数可设置最短分钟数 |
 | balance_friend_help_enabled | 余额 | true | false | false 只提醒主人 |
 | profanity_mode | 统一对话 | on | private_only | private_only 仅私聊可用粗口，off 全部收敛 |
 | qzone_dm_followup_enabled | 主动陪伴 | true | false | false 保留公开回评，关闭留言私聊 |

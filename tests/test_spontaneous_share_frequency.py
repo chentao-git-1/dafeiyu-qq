@@ -25,7 +25,6 @@ class SpontaneousShareFrequency(unittest.IsolatedAsyncioTestCase):
         self.send = AsyncMock(side_effect=self.deliver)
         self.engine, self.store = await self.initiative_fixture(
             self.root, AsyncMock(side_effect=self.model), self.send)
-        self.store.config.update(initiative_daily_soft_cap=0,initiative_min_gap_minutes=0)
         self.now = self.engine.clock()
         self.engine.clock = self.store.clock = lambda: self.now
         self.plugin = self.engine.plugin
@@ -157,8 +156,10 @@ class SpontaneousShareFrequency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.send.await_count, 2)
         self.assertEqual(self.reviews[-1]['recent_own_shares'][0]['body'], self.drafts[first['id']]['text'])
         self.world_event(fish, 'done', '自习结束了')
+        third, = [s async for s in self.engine.candidates()]
+        self.draft_world_share(third, '刚自习完，我想晃悠一会儿。')
         await self.tick(2 * 3600)
-        self.assertEqual(self.send.await_count, 2)
+        self.assertEqual(self.send.await_count, 3)
         self.now += 86400
         self.assertEqual(self.engine.world_candidates(), [])
 
@@ -215,14 +216,14 @@ class SpontaneousShareFrequency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.decisions[1]['self_mood']['tone'], '期待')
         self.assertEqual(self.send.await_count, 2)
 
-    async def test_confirmed_share_waits_for_model_time_then_allows_one_independent_share(self):
+    async def test_five_fresh_shares_in_an_hour_without_owner_replies(self):
         self.offer('painting', 'life', '这幅画的白边让我想起纸上的留白。')
         await self.tick()
         self.send.assert_awaited_once()
         self.reopen()
         self.offer('old-talk', 'conversation', '上次咱们聊过这件事。')
         self.offer('check', 'care', '考试还顺利吗？', expects=True)
-        self.offer('plan', 'intention', '我想把那首短诗的结尾试着念慢一点。')
+        self.offer('plan', 'intention', '我想把那首短诗的结尾试着念慢一点。', minutes=3)
         await self.tick(17 * 60 - 1)
         self.assertEqual(len(self.decisions), 1)
         self.send.assert_awaited_once()
@@ -230,12 +231,38 @@ class SpontaneousShareFrequency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([source['id'] for source in self.decisions[-1]['candidates']], ['plan'])
         self.assertTrue(self.decisions[-1]['timing']['sharing_again_without_reply'])
         self.assertEqual(self.send.await_count, 2)
-        self.offer('music', 'life', '我记下了那段贝斯的节奏。')
+        self.offer('music', 'life', '我记下了那段贝斯的节奏。', minutes=2)
         self.reopen()
-        await self.tick(2 * 86400)
+        await self.tick(3 * 60 - 1)
         self.assertEqual(len(self.decisions), 2)
+        await self.tick(1)
+        self.offer('walk', 'intention', '我想去书店逛一圈。', minutes=1)
+        await self.tick(2 * 60)
+        self.offer('poem', 'life', '写到最后一行，我把句号换成了问号。', minutes=1)
+        await self.tick(60)
+        await self.tick(60)
+        self.assertEqual(self.send.await_count, 5)
+        self.assertEqual(len(self.decisions), 5)
+        timing = self.decisions[-1]['timing']
+        self.assertTrue(timing['sharing_again_without_reply'])
+        self.assertIsNone(timing['last_owner_message'])
+        self.assertEqual(timing['initiative_today'], 4)
+        self.assertEqual(timing['minutes_since_last_initiative'], 1)
+        self.assertIsNone(timing['daily_message_limit'])
+        self.assertEqual(timing['initiative_min_gap_minutes'], 0)
+
+    async def test_later_share_with_missing_receipt_stops_the_chain_after_restart(self):
+        self.offer('sketch', 'life', '画里的树影总算画顺了。', minutes=1)
+        await self.tick()
+        self.record_receipt = False
+        self.offer('poem', 'life', '刚写完的那行诗终于押上了韵。', minutes=1)
+        await self.tick(60)
+        self.record_receipt = True
+        self.reopen()
+        self.offer('music', 'intention', '我想试试自己弹这一小节。', minutes=1)
+        await self.tick(86400)
         self.assertEqual(self.send.await_count, 2)
-        self.assertTrue(self.store.status()['awaiting_reply'])
+        self.assertEqual(len(self.decisions), 2)
 
     async def assert_question_blocks_another_share(self, body, semantic_flag):
         self.offer('question', 'life', body, expects=semantic_flag)

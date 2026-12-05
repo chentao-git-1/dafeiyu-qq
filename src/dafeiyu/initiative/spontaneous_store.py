@@ -87,10 +87,13 @@ class InitiativeStore:
 
     def _slot_ready(self,db,day,slot,now):
         if type(slot) is not int or slot<0 or day!=self.day(now):return False
+        # A decision from before the latest share's chosen return time is stale.
+        pause = self.get(db, 'share_pause') or {}
+        earliest = max(now - 120, pause.get('resume_at') or 0)
         row=db.execute('SELECT status,at FROM evaluations WHERE day=? AND slot=?',(day,slot)).fetchone()
-        if row:return row['status'] in ('started','selected') and 0<=now-row['at']<=120
+        if row:return row['status'] in ('started','selected') and earliest<=row['at']<=now
         attempt=db.execute('SELECT status,at FROM attempts WHERE day=? AND slot=?',(day,slot)).fetchone()
-        if attempt:return attempt['status']=='generating' and 0<=now-attempt['at']<=120
+        if attempt:return attempt['status']=='generating' and earliest<=attempt['at']<=now
         return slot==self._next_slot(db,day)
 
     def due(self,now=None):
@@ -118,7 +121,7 @@ class InitiativeStore:
     def _has_reply_wait(db):
         return db.execute('SELECT 1 FROM reply_waits WHERE current=1').fetchone() is not None
 
-    def _eligible(self, db, now, *, sharing_again=None, allow_second_share=True):
+    def _eligible(self, db, now, *, sharing_again=None, allow_self_share=True):
         if not contact_budget.available(db, now, self.config) or self._has_reply_wait(db):
             return False
         awaiting_reply = bool(self.get(db, 'pending_at'))
@@ -130,7 +133,7 @@ class InitiativeStore:
         if not awaiting_reply:
             return True
         pause = self.get(db, 'share_pause')
-        return bool(allow_second_share and pause and pause['epoch'] == self.get(db, 'epoch')
+        return bool(allow_self_share and pause and pause['epoch'] == self.get(db, 'epoch')
                     and pause['resume_at'] is not None and now >= pause['resume_at'])
 
     def sharing_again_without_reply(self):
@@ -150,7 +153,7 @@ class InitiativeStore:
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             if (not self._slot_ready(db,day,slot,now) or self.get(db,'epoch')!=epoch
-                    or not self._eligible(db, now, sharing_again=sharing_again, allow_second_share=kind in SELF_SHARE_KINDS)):return False
+                    or not self._eligible(db, now, sharing_again=sharing_again, allow_self_share=kind in SELF_SHARE_KINDS)):return False
             try:db.execute('INSERT INTO attempts VALUES (?,?,?,?,?,?,?,?)',(day,slot,source,kind,'generating',now,None,None))
             except sqlite3.IntegrityError:return False
         return True
@@ -210,20 +213,20 @@ class InitiativeStore:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT status,kind FROM attempts WHERE day=? AND slot=?',(day,slot)).fetchone()
             if (not self._slot_ready(db,day,slot,now) or not row or row[0]!='generating' or self.get(db,'epoch')!=epoch
-                    or not self._eligible(db,now,sharing_again=sharing_again,allow_second_share=row['kind'] in SELF_SHARE_KINDS)):return False
+                    or not self._eligible(db,now,sharing_again=sharing_again,allow_self_share=row['kind'] in SELF_SHARE_KINDS)):return False
             if not contact_budget.reserve(db, f'ordinary:{day}:{slot}', now, self.config):
                 return False
             # Private discussion text stays in its source store, where forgetting can remove it.
             db.execute("UPDATE attempts SET status='sending',body=? WHERE day=? AND slot=?",(None if row['kind']=='conversation' else body,day,slot))
-            # Only the first send may later acquire a pause from a verified receipt.
-            # Consume an earlier pause before transport, including an ambiguous send.
-            first_share = row['kind'] in SELF_SHARE_KINDS and not self.get(db, 'pending_at')
-            self.set(db, 'share_pause', dict(day=day, slot=slot, epoch=epoch, resume_at=None) if first_share else 0)
+            # Replace the previous permission before transport. Only this send's
+            # confirmed, reply-optional delivery can open the next consideration.
+            pause = dict(day=day, slot=slot, epoch=epoch, resume_at=None) if row['kind'] in SELF_SHARE_KINDS else 0
+            self.set(db, 'share_pause', pause)
             self.set(db,'pending_at',now);self.set(db,'last_activity',now);self.set(db,'last_push',now)
         return True
 
     def confirm_share_pause(self, day, slot, epoch, minutes):
-        """After a fresh receipt for a statement, allow one later independent share."""
+        """Schedule the next consideration after this independent share's receipt."""
         if type(minutes) is not int or not 1 <= minutes <= 1440 or type(slot) is not int or type(epoch) is not int:
             return False
         with self.connect() as db:
@@ -233,7 +236,9 @@ class InitiativeStore:
                     or self.get(db, 'epoch') != epoch or not self.get(db, 'pending_at')
                     or (self.get(db, 'reply_last_incoming') or {}).get('needs_space') or self._has_reply_wait(db)):
                 return False
-            sent = db.execute("SELECT 1 FROM attempts WHERE day=? AND slot=? AND status='sent'", (day, slot)).fetchone()
+            sent = db.execute("""SELECT 1 FROM attempts WHERE day=? AND slot=? AND status='sent'
+                AND EXISTS (SELECT 1 FROM initiative_contacts WHERE key=? AND delivered IS NOT NULL)""",
+                (day, slot, f'ordinary:{day}:{slot}')).fetchone()
             if not sent:
                 return False
             pause['resume_at'] = self.clock() + minutes * 60

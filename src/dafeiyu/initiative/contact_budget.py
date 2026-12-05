@@ -23,8 +23,8 @@ def facts(db, now, config):
     count, last = db.execute('SELECT count(CASE WHEN delivered>=? THEN 1 END),max(delivered) '
                              'FROM initiative_contacts WHERE delivered<=?',(midnight.timestamp(),now)).fetchone()
     return dict(initiative_today=count, minutes_since_last_initiative=None if last is None else (now-last)//60,
-                daily_message_limit=max(0,config.get('initiative_daily_soft_cap',4)) or None,
-                initiative_min_gap_minutes=max(0,config.get('initiative_min_gap_minutes',60)))
+                daily_message_limit=max(0,config.get('initiative_daily_soft_cap',0)) or None,
+                initiative_min_gap_minutes=max(0,config.get('initiative_min_gap_minutes',0)))
 
 
 def available(db, now, config):

@@ -326,7 +326,7 @@ class InitiativeEngine:
                     try:
                         if wants_answer:
                             await asyncio.to_thread(self.store.arm_reply_wait, 'qq:' + receipt, sent_at, epoch)
-                        elif casual_share and not sharing_again:
+                        elif casual_share:
                             await asyncio.to_thread(self.store.confirm_share_pause, day, slot, epoch, minutes)
                     except Exception as error:
                         logger.warning('[initiative] Could not record confirmed share timing (%s)', type(error).__name__)
