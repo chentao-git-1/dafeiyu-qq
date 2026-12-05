@@ -11,6 +11,7 @@ class TradeMemory:
     def __init__(self, path, scope):
         self.path, self.scope = path, scope
         self.local = {}  # Tests and installations without persistent storage.
+
     def database(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(self.path, timeout=2)

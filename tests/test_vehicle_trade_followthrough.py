@@ -107,6 +107,7 @@ class Followthrough(IntentRig, IsolatedAsyncioTestCase):
         return e,q
 
     async def test_delivered_promise_resumes_after_real_completion_once(self):
+        self.fish.config["plan_wakes"] = False  # The default five-minute heartbeat suffices.
         await self.promise()
         del self.plugin.world_action_memory
         await self.slot(finished=False)

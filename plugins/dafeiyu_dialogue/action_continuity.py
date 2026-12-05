@@ -469,7 +469,7 @@ async def dispatch(plugin, event, turn, tool, context, args):
             view = ActivityView()
             raw = shift_work.overview(event)
             if (not meal or not meal.finished or (meal.action,meal.start)!=(anchored["action"],anchored["start"])
-                    or not (0 <= time.time() - meal.finished < 3600) or not view.snapshot(raw,time.time())
+                    or meal.finished > time.time() or not view.snapshot(raw,time.time())
                     or not shift_work.can_start(raw,view,anchored["place"]) or not mem.view.fresh(time.time())
                     or mem.view.place != view.place or mem.view.running):
                 return local_note("饭后这班还没核实可以开始，先看吃完的回执、现在的身体和招工情况。")
@@ -493,6 +493,9 @@ async def dispatch(plugin, event, turn, tool, context, args):
         new_order = not turn["auto"] and bool(re.fullmatch(
             r"(?:麻烦你|请你?|帮我|你)?(?:去)?(?:再买|另买|新买|再卖|重新买|再购)(?:一[辆把]|那[辆把])?"
             + vehicle_trades.product(action) + r"(?:吧|呀|谢谢)?[。！!]?",human.strip()))
+        fish = fish_for(plugin,event,mem.identity[0])
+        if callable(getattr(fish,"capture_trade_tasks",None)) and not event.get_extra("fishworld_trade_tasks"):
+            fish.capture_trade_tasks(event,tool,args)
         note = memory.reserve(action,occasion,time.time(),new_order=new_order)
         if note:
             return local_note(note)
@@ -503,6 +506,8 @@ async def dispatch(plugin, event, turn, tool, context, args):
             trade = vehicle_trades.receipt(action,raw) if not failed(reply) else None
             if trade or re.match(r"^\[E_(?:RULE|FUNDS|NOT_FOUND|BUSY)\]", raw):
                 memory.finish(action,occasion,time.time(),trade)
+            if trade and callable(getattr(fish,"settle_trade_tasks",None)):
+                fish.settle_trade_tasks(event,tool,args,reply)
         return reply
     return await tool.call(context,**args)
 
@@ -864,8 +869,7 @@ async def resume_shift(plugin,event,req):
     interrupted = any(r.get("kind")=="done" and isinstance(r.get("text"),str)
                       and type(r.get("t")) is int and anchor["start"] <= r["t"]/1000 <= now
                       and r["text"].startswith(anchor["label"]) and "没吃完" in r["text"] for r in signals)
-    if (interrupted or view.place!=anchor["place"] or step and step.start>anchor["start"]
-            or step and step.finished and now-step.finished>=3600):
+    if interrupted or view.place!=anchor["place"] or step and step.start>anchor["start"]:
         await fish.change_meal_shift(event,row)
         return
     if (row.get("attempted") or not step or not step.finished or step.finished>now or

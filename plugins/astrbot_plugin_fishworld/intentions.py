@@ -92,6 +92,11 @@ STOP_SHIFT = re.compile(r"^(?:(?:那|今天|先|你|吃完(?:饭|面)?)[，, ]*)
                         r"(?:再|去|在[\w·]{1,12})?(?:上(?:一|个)?班|打(?:打|个|份)?零工)(?:了|啦|吧|哈)?[。！! ]*$")
 
 
+def spoken_meal_shift(row):
+    return (isinstance(row,dict) and row.get("source") == "私聊已说出口" and row.get("target") == WORK_TARGET
+            and isinstance(row.get("after"),dict) and str(row["after"].get("label","")).startswith("吃"))
+
+
 def meal_shift(event, step):
     if not step or step["finished"] or not step["label"].startswith("吃") or not step.get("place"):
         return None
@@ -165,8 +170,24 @@ class Intentions:
 
     def current_intention(self,event):
         scope=self.follow_scope(event)
-        if not scope or not self.config.get("plan_wakes",False) or self.store.data.get("paused"):return None
-        return visible(self.store.data.get("world_intention"),scope,event.get_extra("dafeiyu_context_epoch"),time.time())
+        if not scope or self.store.data.get("paused"):
+            return None
+        row = visible(self.store.data.get("world_intention"),scope,event.get_extra("dafeiyu_context_epoch"),time.time())
+        if self.config.get("plan_wakes",False) or self.config.get("heartbeat_enabled",True) and spoken_meal_shift(row):
+            return row
+
+    async def offer_intention(self,event,now,*,meal_only=False):
+        if any(event.get_extra(k) for k in ("cron_job","cron_payload","fishworld_manual_wake","dafeiyu_semantic_forgetting")):
+            return
+        state = self.store.data
+        offer = dict(binding=state["binding"],key_hash=state["key_hash"],epoch=event.get_extra("dafeiyu_context_epoch"),
+                     observed_at=now,previous=state.get("world_intention"),meal_only=meal_only)
+        if not event.get_extra("fishworld_wake_id") and STOP_SHIFT.fullmatch((getattr(event,"message_str","") or "").strip()):
+            await self.change_meal_shift(event,self.current_intention(event))
+        else:
+            await self.remember_finished_step(event,offer)
+        offer["previous"] = state.get("world_intention")
+        event.set_extra("fishworld_intent_offer",offer)
 
     async def remember_next(self,event):
         offer=event.get_extra("fishworld_intent_offer")
@@ -174,19 +195,22 @@ class Intentions:
                 or event.get_extra("dafeiyu_semantic_forgetting") or event.get_extra("fishworld_manual_test")
                 or event.get_extra("fishworld_manual_wake") or event.get_extra("cron_job") or event.get_extra("cron_payload")):return
         scope=self.follow_scope(event)
-        if not scope or not self.config.get("plan_wakes",False):return
+        if not scope:return
         auto=bool(event.get_extra("fishworld_wake_id"))
         change=event.get_extra("fishworld_plan_change")
         step=event.get_extra("fishworld_local_step")
         row=offer["previous"]
         now=time.time()
         old=visible(row,scope,offer["epoch"],now)
-        if auto and old and old.get("attempted"):
+        if auto and spoken_meal_shift(old):
             return
         if old and isinstance(change,dict) and change.get("op")=="clear" and change.get("id")==old["id"]:
             new=retired(old,event,offer,now)
         else:
-            item=proposed(event,change,step,auto)
+            if offer.get("meal_only"):
+                item = None if auto else meal_shift(event,event.get_extra("fishworld_meal_step"))
+            else:
+                item=proposed(event,change,step,auto)
             if not item:return
             next_step,source,anchor,target,sent_at=item
             from dafeiyu.memory.interaction import SENSITIVE
@@ -217,8 +241,10 @@ class Intentions:
     async def swap_intention(self,event,offer,new):
         async with self.lock:
             state=self.store.data
+            meal_enabled = self.config.get("heartbeat_enabled",True) and (
+                spoken_meal_shift(new) or spoken_meal_shift(offer["previous"]) and new["id"] == offer["previous"]["id"])
             if (not self.follow_scope(event) or state["binding"] is not offer["binding"] or state["key_hash"]!=offer["key_hash"]
-                    or state.get("paused") or not self.config.get("plan_wakes",False)
+                    or state.get("paused") or not (self.config.get("plan_wakes",False) or meal_enabled)
                     or event.get_extra("dafeiyu_context_epoch")!=offer["epoch"]
                     or state.get("world_intention")!=offer["previous"]):return
             state["world_intention"]=new

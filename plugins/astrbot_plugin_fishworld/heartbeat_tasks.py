@@ -394,7 +394,8 @@ class HeartbeatTasks:
             add = (choice or {}).get("todo_add")
             if (isinstance(add, dict) and add.get("priority") in ("P0", "P1", "P2")
                     and isinstance(add.get("text"), str) and 0 < len(add["text"].strip()) <= 160
-                    and len(add["text"].splitlines()) == 1 and "<!--" not in add["text"]):
+                    and len(add["text"].splitlines()) == 1 and "<!--" not in add["text"]
+                    and not any(r.kind == "trade" and proves_task(add["text"],r.text,r) for r in turn.receipts)):
                 turn.notes.add(add["priority"], add["text"], occasion=turn.wake)
             summary = " ".join(r.text[:160] for r in turn.receipts[-2:])
             if url := event.get_extra("fishworld_tieba_last_read"):

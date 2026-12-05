@@ -787,7 +787,9 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         fact_check.observe(self,event,tool,arguments,result)
         text = result if isinstance(result,str) else None
         if observation is not None:text=observation.raw
-        elif getattr(tool,'mcp_server_name',None)=='fish-world':text=raw_text(result)
+        elif (getattr(tool,'mcp_server_name',None)=='fish-world' and isinstance(result,dict)
+              and isinstance(result.get('content'),list)):
+            text=raw_text(result)
         if text is None:
             parts=getattr(result,'content',None)
             if isinstance(parts,list):

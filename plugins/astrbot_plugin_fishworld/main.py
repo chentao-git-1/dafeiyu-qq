@@ -853,7 +853,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
     @filter.on_llm_request(priority=-sys.maxsize - 95)
     async def offer_plans(self, event: AstrMessageEvent, request):
         if (
-            not self.config.get("plan_wakes", False) or self.storage_error or self.store is None
+            self.storage_error or self.store is None
             or event.get_extra("fishworld_manual_test")
         ):
             return
@@ -869,6 +869,12 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
         ):
             return
         now = time.time()
+        if not self.config.get("plan_wakes", False):
+            if (self.config.get("heartbeat_enabled",True) and not event.get_extra(MARKER)
+                    and event.get_extra("dafeiyu_generation_contract") and event.get_extra("dafeiyu_provider_json_mode")
+                    and (event.get_extra("fishworld_meal_step") or self.current_intention(event))):
+                await self.offer_intention(event,now,meal_only=True)
+            return
         due, missed = event.get_extra("fishworld_plan_reminders", ([], []))
         if not (event.get_extra("dafeiyu_generation_contract") and event.get_extra("dafeiyu_provider_json_mode")):
             if due or missed:
@@ -887,16 +893,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             "deadline": time.monotonic() + settings(self.config)["busy_timeout_seconds"],
         }
         event.set_extra("fishworld_plan_scope", offer)
-        if not any(event.get_extra(k) for k in ("cron_job","cron_payload","fishworld_manual_wake","dafeiyu_semantic_forgetting")):
-            intent_offer=dict(binding=binding,key_hash=state["key_hash"],epoch=event.get_extra("dafeiyu_context_epoch"),
-                observed_at=offer["observed_at"],previous=state.get("world_intention"))
-            from .intentions import STOP_SHIFT
-            if not event.get_extra(MARKER) and STOP_SHIFT.fullmatch((getattr(event,"message_str","") or "").strip()):
-                await self.change_meal_shift(event,self.current_intention(event))
-                intent_offer["previous"] = state.get("world_intention")
-            await self.remember_finished_step(event,intent_offer)
-            intent_offer["previous"]=state.get("world_intention")
-            event.set_extra("fishworld_intent_offer",intent_offer)
+        await self.offer_intention(event,offer["observed_at"])
         self._active_plan_offer = offer
         current=self.current_intention(event) if not event.get_extra(MARKER) else None
         request.system_prompt = (request.system_prompt or "") + plan_context(now,pending,due,missed,intention_id=(current or {}).get("id"))
@@ -904,7 +901,12 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
     @filter.on_llm_response(priority=-sys.maxsize)
     async def store_plan_response(self, event: AstrMessageEvent, response):
         offer = event.get_extra("fishworld_plan_scope")
-        if not offer or getattr(response, "tools_call_name", None):
+        if getattr(response, "tools_call_name", None):
+            return
+        if not offer:
+            if (event.get_extra("fishworld_intent_offer") and event.get_extra("dafeiyu_generation_valid")
+                    and not event.get_extra("dafeiyu_generation_failure_kind")):
+                await self.remember_next(event)
             return
         event.set_extra("fishworld_plan_scope", None)
         try:
