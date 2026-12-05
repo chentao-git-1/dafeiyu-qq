@@ -36,18 +36,15 @@ POLICY+='\nself_state提供项目目录和实际活动分布，详细旧反思�
 
 def materials(life, journal, day, start_hour, end_hour, balance, growth=None, now=None, allowed_kinds=None, owner_wishes=''):
     from dafeiyu.memory.self_profile import identity_profile
-    from .topic_context import world_profile
     now=time.time() if now is None else now
     state,records=planning_context(journal,life.verified_records(60))
     start=dt.datetime.combine(dt.date.fromisoformat(day),dt.time(start_hour),TZ).timestamp()
     earliest=max(start,(int(now)//60+1)*60) if day==beijing_day(now) else start
     allowed=list(allowed_kinds) if allowed_kinds is not None else ['exploring','reading','writing','drawing']
-    world=world_profile()
     return dict(day=day,window=dict(timezone='Asia/Shanghai',start=dt.datetime.fromtimestamp(earliest,TZ).strftime('%H:%M'),
         end=f'{end_hour:02d}:00',end_exclusive=True),operator_seed={'id':'operator:seed','profile':identity_profile()},
         self_state=state,recent_works=records,
         allowed_kinds=allowed,reading_capabilities=capabilities(),grown_dispositions_available=bool(growth),owner_wishes=owner_wishes,
-        fictional_setting={key:world[key] for key in ('kind','version','place','summary','continuity','open_future','photography')},
         activity_outcomes=life.outcomes(),execution_state=life.activity_state(now),
         resources=dict(balance_cny=balance,activity_count='model_selected',drawing_currently_allowed='drawing' in allowed))
 

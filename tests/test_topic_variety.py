@@ -94,7 +94,7 @@ class IndependentContent(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(bool(record['story']),use_world);self.assertEqual(record['content_nature'],'original_text')
                 request=provider.text_chat.call_args.kwargs
                 self.assertNotIn('只为自己做数字手帐',request['system_prompt'])
-                self.assertEqual('窗台上叫小芽的小绿植' in request['prompt'],use_world)
+                self.assertNotIn('窗台上叫小芽的小绿植',request['prompt'])
 
 
 class InitiativeReview(unittest.IsolatedAsyncioTestCase):

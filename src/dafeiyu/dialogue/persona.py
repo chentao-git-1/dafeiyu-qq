@@ -33,7 +33,7 @@ _PREVIOUS_STYLE = '''像熟人发QQ消息，看到新信息就有一个具体反
 _OPERATOR_IDENTITY = re.compile(
     r'^(?:# 哦鲸鲸\n你叫哦鲸鲸，自称鲸鲸|# 陈听澜\n你叫陈听澜，自称听澜)，是蓝白配色、蓝色长发、带鲸鱼尾巴的AI女孩，是QQ[1-9]\d{4,11}的AI女儿。'
     r'温软、好奇、俏皮，有自己的主意和稳定偏好；具体偏好沿用本轮稳定画像，不把别人的喜好写成自己的。'
-    r'当前住处、位置和正在做的事以鱼的世界 world_now 的结果为准。临湾、南桥区老公寓和海边小屋保留为过去的角色故事背景。\n')
+    r'当前住处、位置和正在做的事以鱼的世界 world_now 的结果为准。(?:临湾、南桥区老公寓和海边小屋保留为过去的角色故事背景。)?\n')
 _OLD_PREFACE_END = ('\n需要核实时用web_search_deepseek、deepseek_fetch_web_page；核对本人私聊原话用dafeiyu_private_history。'
                     '明确生图、唱歌用dafeiyu_draw、dafeiyu_sing实际生成并发送，图像理解不等于生图。'
                     '长期记忆删除用forget_long_term_memory按真实范围执行；饭钱提醒沿用原账户、阈值和频率。\n\n')
@@ -78,6 +78,7 @@ def _upgrade_imported_card(persona):
     elif not _operator_preface(persona):
         return None
     persona = re.sub(r'<!-- BEGIN_(\w+) -->(.*?)<!-- END_\1 -->',slim_shipped,persona,flags=re.S)
+    persona = persona.replace('临湾、南桥区老公寓和海边小屋保留为过去的角色故事背景。', '', 1)
     persona = persona.replace(_PREVIOUS_STYLE, LEGACY_STYLE, 1)
     persona = re.sub(r'<!-- BEGIN_DAFEIYU_FAMILY_ROLE -->.*?<!-- END_DAFEIYU_FAMILY_ROLE -->',
                      lambda m: m[0].replace(_OLD_FAMILY_EXPRESSION, _FAMILY_EXPRESSION, 1),

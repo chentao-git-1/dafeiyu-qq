@@ -47,7 +47,7 @@ def outgoing_text(value):
 
 def anchor(row):
     stamp = dt.datetime.fromtimestamp(row['at'], TZ).strftime('%Y-%m-%d %H:%M:%S')
-    return '【鲸鲸已于' + stamp + '主动发出】\n' + row['text']
+    return '【听澜已于' + stamp + '主动发出】\n' + row['text']
 
 
 class OutboundStore:
@@ -166,7 +166,7 @@ def bridge(contexts, row, history=()):
         elif not original or dated and all(at is not None and at + 60 <= row['at'] for _, at in dated):
             position = len(original)
         elif not following:
-            sent = [r for r in history if r.get('speaker') == '鲸鲸']
+            sent = [r for r in history if r.get('speaker') in ('听澜','鲸鲸')]
             if sent and str(sent[-1].get('id')) == row['id']:
                 position = len(original)
     if position is None:
@@ -183,12 +183,12 @@ def reply_note(rows, human, history):
     recent = rows[-3:]
     note = (NOTE_HEADER
             + json.dumps([{'at': dt.datetime.fromtimestamp(r['at'], TZ).isoformat(), 'text': r['text']} for r in recent], ensure_ascii=False))
-    sent = [r for r in history if r.get('speaker') == '鲸鲸']
+    sent = [r for r in history if r.get('speaker') in ('听澜','鲸鲸')]
     latest = recent[-1]
     if re.search(r'饭钱|余额|充值', latest['text']):
         note += BALANCE_NOTE
     if (sent and str(sent[-1].get('id')) == latest['id']
-            and re.fullmatch(r'(?:好(?:的|呀|啦|嘞|哒)?|收到(?:了)?|知道了|行|可以)(?:[，,\s]*(?:哦鲸鲸|鲸鲸|宝宝))?[呀啊啦哦呢。！!～~\s]*', human.strip())):
+            and re.fullmatch(r'(?:好(?:的|呀|啦|嘞|哒)?|收到(?:了)?|知道了|行|可以)(?:[，,\s]*(?:陈?听澜|哦鲸鲸|鲸鲸|宝宝))?[呀啊啦哦呢。！!～~\s]*', human.strip())):
         note += ACK_NOTE
     return note
 

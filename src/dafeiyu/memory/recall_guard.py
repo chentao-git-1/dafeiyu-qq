@@ -55,7 +55,7 @@ def own_life_question(query, context, now=None):
         window=time_window('还记得'+query,current)
         in_range=window is None or window[0]<=record['completed_at']<window[1]
         recent=not re.search(r'刚才|刚刚',query) or 0<=current-record['completed_at']<=300
-        own=bool(re.search(r'你|鲸鲸|小屋|小芽',query))
+        own=bool(re.search(r'你|听澜|鲸鲸|小屋|小芽',query))
         activity={'reading':r'读|看.*(?:书|文章|科普)','writing':r'写|手[帐账]','drawing':r'画|插画'}.get(record.get('kind'),r'(?!)')
         if own and in_range and recent and record.get('note') and re.search(activity,query):return True
     if re.search(r'那次|上次|昨天|以前|当时|前天|今天|刚才|刚刚',query):return False

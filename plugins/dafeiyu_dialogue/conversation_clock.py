@@ -14,7 +14,7 @@ DAY_OFFSET = {'前': -2, '昨': -1, '今': 0, '明': 1, '后': 2}
 RELATIVE = re.compile(CALENDAR.pattern + r'|[待等]会|一会儿|刚才|刚刚|分钟后|小时后|[上下这本]周|上午|中午|下午|晚上')
 REVISION = re.compile(r'改(?:到|在|成|为|明[早晚天]|今天|后天|下午|上午|晚上|周[一二三四五六日天])|改期|取消|不去了')
 REMINDER = re.compile(r'\s*<system_reminder>(?:User ID:|Current datetime:)[^<>]*</system_reminder>\s*$')
-SPEAKERS = {'本人': '对方', '鲸鲸': '听澜'}
+SPEAKERS = {'本人': '对方', '听澜': '听澜'}
 
 
 def displayed_lines(contexts):
@@ -28,7 +28,7 @@ def displayed_lines(contexts):
             speaker = '本人'
         elif msg.get('role') == 'assistant':
             words = previous_reply(msg)
-            speaker = '鲸鲸'
+            speaker = '听澜'
         else:
             continue
         if words and len(words) <= 700:
@@ -45,6 +45,8 @@ def time_packet(sent, rows, visible, cutoff, current_id, prior_reply, query=''):
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get('text'), str):
             continue
+        if row.get('speaker') == '鲸鲸':
+            row = dict(row, speaker='听澜')
         stamp, speaker = row.get('timestamp'), row.get('speaker')
         if (speaker not in SPEAKERS or type(stamp) not in (int, float) or not cutoff < stamp <= sent
                 or not row.get('id') or str(row['id']) == current_id):
@@ -67,7 +69,7 @@ def time_packet(sent, rows, visible, cutoff, current_id, prior_reply, query=''):
             '发于': date_time, '距本条分钟': int((sent - row['timestamp']) // 60),
             '相隔自然日': (current.date() - when.date()).days,
         }
-        if speaker == '鲸鲸':
+        if speaker == '听澜':
             recent_reply = bool(prior_reply and words == prior_reply and sent - row['timestamp'] < 300)
         if visible[speaker, words] == counts[speaker, words] == 1:
             revision = REVISION.search(words)
@@ -98,7 +100,7 @@ def time_packet(sent, rows, visible, cutoff, current_id, prior_reply, query=''):
         corrections = [i for i in revisions if i < recent.start]
         choices = dict.fromkeys([*related[-1:], *corrections[-1:], *reversed(earlier)])
         packet['近期原话时间'] = [anchors[i] for i in [*sorted(list(choices)[:2]), *recent]]
-    return packet, recent_reply and '鲸鲸' not in same_second
+    return packet, recent_reply and '听澜' not in same_second
 
 
 async def private_clock(natural, event, turn, human, contexts, cutoff):

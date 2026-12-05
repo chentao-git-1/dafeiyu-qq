@@ -1,6 +1,6 @@
 name: astrbot_plugin_dafeiyu_draw
-display_name: 小鲸鱼画图
+display_name: 听澜画图
 author: local
-version: 0.1.10
+version: 0.1.11
 desc: 自然分享角色生活照片或创作画面，承接同一人的图片修改；调用既定图像服务生成并发送到 QQ。
 astrbot_version: ">=4.29.1"

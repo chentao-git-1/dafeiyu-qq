@@ -25,7 +25,7 @@ class MemoryCoordinator:
         return self.exchanges().observe_forgetting(actor, origin, text)
 
     def recall_turn(self, actor, origin, text, actual_history, diagnostics=None):
-        exclude = [row['text'] for row in actual_history if row.get('speaker') == '鲸鲸']
+        exclude = [row['text'] for row in actual_history if row.get('speaker') in ('听澜','鲸鲸')]
         kwargs = {'diagnostics': diagnostics} if diagnostics is not None else {}
         return self.exchanges().recall(actor, origin, text, exclude=exclude, **kwargs)
 

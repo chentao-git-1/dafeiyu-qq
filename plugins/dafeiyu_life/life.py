@@ -307,8 +307,7 @@ class LifeEngine:
                 use_world=not semantic or choice.get('use_world',False) or image_meta.get('presentation')=='story_photo'
                 prompt=task+'再写一句不超过35字的个人小想法thought。本次要处理的问题：'+scene+'。'
                 if use_world:
-                    from dafeiyu.life.topic_context import world_profile
-                    prompt+='本次已选择延续已有虚构世界，story最多70字；设定只是创作资料：'+json.dumps(world_profile(),ensure_ascii=False)
+                    prompt+='本次选择创作虚构片段，story最多70字。'
                     prompt+='\n此前的虚构片段：'+json.dumps([r.get('story','') for r in story_history if r.get('story')],ensure_ascii=False)
                 else:prompt+='本次没有选择附加故事，story为空字符串；note独立表达，不必包装成某个记录本、册数或进度介绍。'
                 prompt+='\n本次选用的已完成作品、来源与看法（摘要不等于已读全文）：'+json.dumps([{k:r[k] for k in ('id','kind','note','thought','source') if k in r} for r in previous],ensure_ascii=False)

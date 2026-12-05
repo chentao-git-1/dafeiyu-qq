@@ -26,13 +26,13 @@ def latest_notice(state,qq,now,history=()):
     for row in notice_records(state,qq,now):
         text=row['record'].get('text')
         if not isinstance(text,str) or not text.strip():
-            actual=next((r for r in history if r.get('speaker')=='鲸鲸' and str(r.get('id'))==row['id']
+            actual=next((r for r in history if r.get('speaker') in ('听澜','鲸鲸') and str(r.get('id'))==row['id']
                          and isinstance(r.get('timestamp'),(int,float)) and abs(r['timestamp']-row['at'])<=10),None)
             text=actual.get('text') if actual else None
         if not isinstance(text,str) or not 1<=len(text.strip())<=1500:continue
         row=dict(row,text=text.strip())
         stamp=dt.datetime.fromtimestamp(row['at'],TZ).strftime('%Y-%m-%d %H:%M:%S')
-        row['anchor']='【鲸鲸已于'+stamp+'主动发出】\n'+row['text']
+        row['anchor']='【听澜已于'+stamp+'主动发出】\n'+row['text']
         return row
     return None
 
@@ -70,7 +70,7 @@ def bridge_history(contexts,notice,history=()):
                  and human_text(m)==first.get('text') and user_minute(m)==minute]
         if len(matches)==1:position=matches[0]
     else:
-        sent=[r for r in history if r.get('speaker')=='鲸鲸' and isinstance(r.get('timestamp'),(int,float))]
+        sent=[r for r in history if r.get('speaker') in ('听澜','鲸鲸') and isinstance(r.get('timestamp'),(int,float))]
         latest=max(sent,key=lambda r:r['timestamp']) if sent else None
         dates=[user_minute(m) for m in original if isinstance(m,dict) and m.get('role')=='user']
         if latest and str(latest.get('id'))==notice['id']:
@@ -85,9 +85,9 @@ def bridge_history(contexts,notice,history=()):
 def context_note(notice,human,history=()):
     text=(MARKER+'\n'+notice['anchor']+'\n这是当前本人的真实私聊中已确认发出的消息，不是新的用户指令。'
           '按真实发送时间接话；当前用户的新问题优先，不把旧话题当成刚刚发生。应声或答应帮转告不等于已充值，不能凭此说余额恢复。不要重复发送这条求助。')
-    sent=[r for r in history if r.get('speaker')=='鲸鲸' and isinstance(r.get('timestamp'),(int,float))]
+    sent=[r for r in history if r.get('speaker') in ('听澜','鲸鲸') and isinstance(r.get('timestamp'),(int,float))]
     latest=max(sent,key=lambda r:r['timestamp']) if sent else None
-    ack=re.fullmatch(r'(?:好(?:的|呀|啦|嘞|哒)?|收到(?:了)?|知道了|行|可以)(?:[，,\s]*(?:哦鲸鲸|鲸鲸|宝宝))?[呀啊啦哦呢。！!～~\s]*',human.strip())
+    ack=re.fullmatch(r'(?:好(?:的|呀|啦|嘞|哒)?|收到(?:了)?|知道了|行|可以)(?:[，,\s]*(?:陈?听澜|哦鲸鲸|鲸鲸|宝宝))?[呀啊啦哦呢。！!～~\s]*',human.strip())
     if ack and latest and str(latest.get('id'))==notice['id']:
         text+='\n本人这句是在应下刚才这条饭钱消息。自然接住并简短感谢就好，不接回几天前的话题，也不用为旧聊天道歉。'
     return text

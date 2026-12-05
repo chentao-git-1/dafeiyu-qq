@@ -71,7 +71,8 @@ class OwnWorks(unittest.TestCase):
         self.assertIn('self:work:drawing:one',claim_sources(context.evidence))
         fiction=compose('operator',f.identity(),f.CatalogSnapshot(()),'接着写小屋故事',life=record,
             character={'fictional_world':{'place':'海边小屋'}},contract=True)
-        self.assertEqual(fiction.evidence['character']['previous_story']['text'],record['story'])
+        self.assertNotIn('previous_story',fiction.evidence['character'])
+        self.assertNotIn('海边小屋',fiction.prompt)
         self.assertNotIn('story',fiction.evidence['verified_self']['verified_completed'])
 
 

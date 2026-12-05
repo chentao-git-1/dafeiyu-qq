@@ -82,13 +82,7 @@ class NaturalChat(Star):
         return {'episodes':len(chosen),'exchanges':exchanges}
 
     def dialogue_character(self):
-        # Operator lore is creative material, never proof of physical or completed activity.
-        try:
-            from dafeiyu.life.topic_context import world_profile
-            fiction = world_profile()
-        except (ImportError, OSError, ValueError):
-            fiction = None
-        return {'stable_profile': self_profile(), 'fictional_world': fiction}
+        return {'stable_profile': self_profile(), 'fictional_world': None}
 
     def __init__(self, context: Context):
         super().__init__(context)

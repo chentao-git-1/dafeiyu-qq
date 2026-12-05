@@ -210,7 +210,7 @@ class ReviewContracts(unittest.IsolatedAsyncioTestCase):
             for compiler in (compact_persona, semantic_persona):
                 compiled = compiler(card)
                 for phrase in ('你叫陈听澜，自称听澜', 'world_now', 'world_history', '当下心情', '跨日', '习惯',
-                               '临湾', '过去的角色故事', '旧故事不能替代世界记录'):
+                               '旧故事不能替代世界记录'):
                     self.assertIn(phrase, compiled)
                 self.assertNotIn('鲸鲸', compiled)
                 self.assertIn('8000000001' if card == old else '7000000001', compiled)
@@ -488,7 +488,7 @@ class NativeHooks(unittest.IsolatedAsyncioTestCase):
     async def test_fiction_profile_is_present_without_claiming_actual_activity(self):
         e=event('在故事里继续讲小芽');await self.run_hooks(e,ProviderRequest(prompt=e.message_str))
         material=e.get_extra('dafeiyu_dialogue_evidence')
-        self.assertEqual(material['character']['fictional_world']['kind'],'fictional_world')
+        self.assertIsNone(material['character']['fictional_world'])
         self.assertIsNone(material['verified_self']['verified_completed'])
 
     async def test_forgetting_during_review_fails_closed(self):

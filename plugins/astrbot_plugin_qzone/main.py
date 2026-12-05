@@ -972,7 +972,7 @@ class QzonePlugin(Star):
             text = text.strip() or await self.llm.generate_post(topic=topic, event=event)
             if not text:
                 return "草稿生成失败，请重试。"
-            post = Post(uin=int(event.get_self_id()), name="小鲸鱼", text=text, status="pending")
+            post = Post(uin=int(event.get_self_id()), name="听澜", text=text, status="pending")
             await self.db.save(post)
             return (f"QQ空间草稿#{post.id}已保存，尚未发布。\n\n{post.text}\n\n"
                     f"爸爸确认后，请亲自在QQ私信发送：/过稿 {post.id}。"
