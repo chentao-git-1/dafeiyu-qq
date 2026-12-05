@@ -4,13 +4,15 @@ from copy import deepcopy
 import datetime as dt
 from decimal import Decimal,InvalidOperation
 import hashlib
+from itertools import islice
 import json
 import time
 
 from astrbot.api import logger
 from astrbot.api.event import MessageChain
 from astrbot.core.message.components import Plain
-from dafeiyu.initiative.spontaneous_store import InitiativeStore,TZ
+from dafeiyu.dialogue.growth import WORLD_ACTIONS
+from dafeiyu.initiative.spontaneous_store import InitiativeStore, SELF_SHARE_KINDS, TZ
 from dafeiyu.runtime.outbound import message_id
 from .conversation_evidence import recent_interactions, review_initiative
 from .reply_expectation import expects_reply
@@ -100,6 +102,9 @@ class InitiativeEngine:
         return True
     async def candidates(self):
         now=self.clock();today=dt.datetime.fromtimestamp(now,TZ).date()
+        fresh_world = (row for row in self.world_candidates() if not self.store.used(row['id']))
+        for source in islice(fresh_world, 2):
+            yield source
         life=self.active('dafeiyu_life')
         if life:
             direction=await asyncio.to_thread(getattr(getattr(life,'engine',None),'direction_profile',lambda:None))
@@ -132,6 +137,25 @@ class InitiativeEngine:
             source={'id':'episode:'+str(row['id']),'kind':'care','episode_id':row['id'],
                 'updated':row['updated'],'topic':row['topic'],'day':row['event_day'],'evidence':row['evidence'][:500]}
             if not self.store.used(source['id']) and await self.care_allowed(source['topic']):yield source
+
+    def world_candidates(self):
+        fish = self.active('astrbot_plugin_fishworld')
+        read = getattr(fish, 'owner_daily_activities', None)
+        if not callable(read):
+            return []
+        try:
+            rows = read(SESSION)
+        except (RuntimeError, ValueError) as error:
+            logger.warning('[initiative] Daily FishWorld activities unavailable (%s)', type(error).__name__)
+            return []
+        result = []
+        for row in rows:
+            when = dt.datetime.fromtimestamp(row['at'], TZ)
+            note = row['note'] if 'note' in row else WORLD_ACTIONS[row['activity']]
+            result.append(dict(id='world_activity:' + row['id'], kind='world_activity', day=when.date().isoformat(),
+                               occurred_at=when.isoformat(timespec='minutes'), note=note))
+        return result
+
     def life_candidates(self, life, work_id=None):
         recent = getattr(life, 'recent_public_works', None)
         records = recent(work_id) if callable(recent) else [life.public_context()]
@@ -166,6 +190,8 @@ class InitiativeEngine:
                 recorded_at=row['at'],exchange_id=row['id']))
         return result
     async def source_valid(self,source):
+        if source['kind']=='world_activity':
+            return source in self.world_candidates()
         if source['kind']=='conversation':
             return source in await asyncio.to_thread(self.conversation_candidates)
         if source['kind']=='intention':
@@ -229,11 +255,14 @@ class InitiativeEngine:
             if OWNER in getattr(controller,'learning_state_inflight',()):return
             sharing_again = await asyncio.to_thread(self.store.sharing_again_without_reply)
             candidates=[]
+            other_candidates = 0
             async for candidate in self.candidates():
-                if sharing_again and candidate['kind'] not in ('life', 'intention'):
+                if sharing_again and candidate['kind'] not in SELF_SHARE_KINDS:
                     continue
                 candidates.append(candidate)
-                if len(candidates)>=12:break
+                if candidate['kind'] != 'world_activity':
+                    other_candidates += 1
+                    if other_candidates >= 12:break
             if not candidates:return
             try:
                 from dafeiyu.initiative.spontaneous_policy import choose_initiative
@@ -261,7 +290,7 @@ class InitiativeEngine:
                 if not source:return
                 looks_like_question = expects_reply(body)
                 wants_answer = await_reply if await_reply is not None else looks_like_question
-                casual_share = (source['kind'] in ('life', 'intention')
+                casual_share = (source['kind'] in SELF_SHARE_KINDS
                                 and await_reply is False and not looks_like_question)
                 if sharing_again and not casual_share:
                     await asyncio.to_thread(self.store.diagnose,'skip','waiting_for_owner_reply')

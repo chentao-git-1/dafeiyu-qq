@@ -44,6 +44,7 @@ class SpontaneousShareFrequency(unittest.IsolatedAsyncioTestCase):
         self.sources = []
         self.drafts = {}
         self.decisions = []
+        self.reviews = []
         self.record_receipt = True
         self.during_send = None
 
@@ -64,6 +65,7 @@ class SpontaneousShareFrequency(unittest.IsolatedAsyncioTestCase):
             self.decisions.append(packet)
             answer = self.drafts[packet['candidates'][0]['id']]
         else:
+            self.reviews.append(packet['materials'])
             answer = dict(facts_supported=True, worth_sending=True, new_information=packet['draft'],
                           comparisons=[dict(source=row['source'], relation='different_topic')
                                        for row in packet['materials']['recent_own_shares'] if row.get('body')],
@@ -92,6 +94,98 @@ class SpontaneousShareFrequency(unittest.IsolatedAsyncioTestCase):
     def reopen(self):
         self.store = self.plugin.initiative = self.engine.store = InitiativeStore(
             self.store.path, clock=self.engine.clock)
+
+    def bind_world(self):
+        from test_fishworld_followthrough import FishWorldPlugin, StateStore
+
+        self.enterContext(patch('time.time', side_effect=lambda: self.now))
+        fish = FishWorldPlugin.__new__(FishWorldPlugin)
+        fish.storage_error = False
+        fish.config = {'watch_key': 'fwr_fixture'}
+        fish.store = StateStore(self.root / 'fish.json', self.now)
+        fish.store.data['binding'] = dict(umo=SESSION, sender_id=OWNER, session_id=OWNER,
+                                          self_id='7000000002', message_type='FriendMessage',
+                                          platform_id='dafeiyu-qq', group_id='')
+        fish.store.use_key(fish.config['watch_key'], self.now - 86400)
+        fish.store.ingest({'cursor': 'initial', 'items': []}, set(), self.now)
+        active = self.engine.active
+        self.engine.active = lambda name: fish if name == 'astrbot_plugin_fishworld' else active(name)
+        self.engine.candidates = InitiativeEngine.candidates.__get__(self.engine)
+        self.engine.source_valid = InitiativeEngine.source_valid.__get__(self.engine)
+        return fish
+
+    def world_event(self, fish, kind, text, **fields):
+        row = dict(kind=kind, text=text, t=int(self.now * 1000), **fields)
+        fish.store.ingest({'cursor': str(self.now), 'items': [row]}, set(), self.now)
+
+    def draft_world_share(self, source, body):
+        self.drafts[source['id']] = dict(candidate_id=source['id'], text=body, source_quote=source['note'],
+                                        reason='想把这件小事告诉爸爸', related_message_ids=[], activity_day=source['day'],
+                                        reconsider_after_minutes=17, await_reply=False)
+
+    async def test_native_daily_activity_can_start_qq_without_an_incoming_message(self):
+        fish = self.bind_world()
+        self.world_event(fish, 'done', '洗碗：碗筷都洗干净了，手还是湿的', **{'from': '另一只鱼'})
+        self.world_event(fish, 'arrive', '你出发去书店。')
+        self.world_event(fish, 'done', '在门口试骑一辆新车没做完就停了')
+        self.world_event(fish, 'done', '吃白米饭，没吃完')
+        await self.tick()
+        self.assertEqual(self.decisions, [])
+        self.world_event(fish, 'done', '洗碗：碗筷都洗干净了，手还是湿的')
+        first, = self.engine.world_candidates()
+        self.draft_world_share(first, '碗洗完了，我宣布今天这双手可以下班了。')
+        await self.tick()
+        self.send.assert_awaited_once()
+        self.assertIsNone(self.decisions[0]['timing']['last_owner_message'])
+        self.assertEqual(self.reviews[0]['verified_world_activity'],
+                         dict(note='碗筷都洗干净了，手还是湿的', occurred_at='2026-10-30T11:00+08:00'))
+        self.assertIsNone(self.reviews[0]['verified_self']['verified_completed'])
+
+        self.reopen()
+        fish.store = type(fish.store)(fish.store.path, self.now)
+        self.world_event(fish, 'done', '洗碗：碗筷都洗干净了，手还是湿的')
+        self.assertEqual(self.engine.world_candidates(), [first])
+        self.assertEqual(fish.growth_world_actions()['actions'], [])
+        self.now += 120
+        self.world_event(fish, 'done', '在门口试骑一辆新车结束了')
+        second, = [s async for s in self.engine.candidates()]
+        self.draft_world_share(second, '在门口试骑了辆新车，又想多兜一圈了。')
+        await self.tick()
+        self.send.assert_awaited_once()
+        await self.tick(15 * 60)
+        self.assertEqual(self.send.await_count, 2)
+        self.assertEqual(self.reviews[-1]['recent_own_shares'][0]['body'], self.drafts[first['id']]['text'])
+        self.world_event(fish, 'done', '自习结束了')
+        await self.tick(2 * 3600)
+        self.assertEqual(self.send.await_count, 2)
+        self.now += 86400
+        self.assertEqual(self.engine.world_candidates(), [])
+
+    async def test_world_share_rechecks_binding_and_respects_quiet_or_already_shared_time(self):
+        fish = self.bind_world()
+        self.world_event(fish, 'done', '读《一本私密的书》结束了')
+        source, = self.engine.world_candidates()
+        self.assertNotIn('私密', str(source))
+        self.assertEqual(fish.owner_daily_activities('dafeiyu-qq:FriendMessage:another'), [])
+        for fields in ({'paused': True}, {'busy': {'id': 'wake'}}, {'heartbeat': {'status': 'sleeping'}},
+                       {'world_shares': [{'stamp': self.now}]}):
+            with self.subTest(fields=fields), patch.dict(fish.store.data, fields):
+                self.assertFalse(await self.engine.source_valid(source))
+        with patch.dict(fish.config, quiet_start='10:00', quiet_end='12:00'):
+            self.assertFalse(await self.engine.source_valid(source))
+        self.draft_world_share(source, '刚看完书，还有点舍不得合上。')
+        review = self.engine.review
+
+        async def rebind_after_review(*args):
+            verdict = await review(*args)
+            fish.config['watch_key'] = 'fwr_new_watch'
+            return verdict
+
+        self.engine.review = rebind_after_review
+        await self.tick()
+        self.assertEqual(len(self.reviews), 1)
+        self.send.assert_not_awaited()
+        self.assertFalse(self.store.used(source['id']))
 
     async def test_a_share_considers_current_feelings_only_when_it_is_time_to_decide(self):
         from test_fishworld_followthrough import Fish

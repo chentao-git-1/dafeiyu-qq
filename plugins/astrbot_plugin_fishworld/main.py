@@ -281,6 +281,29 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             return None
         return growth_actions.public_view(self.store.data, time.time())
 
+    def owner_daily_activities(self, origin):
+        """Offer today's native completions to the bound owner's private QQ conversation."""
+        bound = self.reply_wait_mood_binding(origin)
+        if bound is None or not self.watch_key_matches():
+            return []
+        state = bound.state
+        cfg = self._settings()
+        now = time.time()
+        if (state["paused"] or state["busy"] or cfg["mode"] != "agent"
+                or in_quiet_hours(cfg["quiet_start"], cfg["quiet_end"], now)
+                or cfg["heartbeat_enabled"] and (state.get("heartbeat") or {}).get("status") == "sleeping"):
+            return []
+        # A confirmed world update has already given the owner news up to that point.
+        last_share = max((share["stamp"] for share in state["world_shares"]), default=0)
+        scope = growth_actions.scope_for(state)
+        today = day_at(now)
+        rows = growth_actions.action_rows(state, scope, now, on_day=today)
+        ledger = state.get("growth_actions")
+        if ledger:
+            for stamp, note in growth_actions.daily_notes(ledger, today, now):
+                rows.append(dict(id=growth_actions.digest([scope, stamp, note]), at=stamp / 1000, note=note))
+        return sorted((row for row in rows if last_share < row["at"] <= now), key=lambda row: row["at"], reverse=True)
+
     async def _fetch(self, cfg, now):
         self.last_check = now
         self.next_fetch = now + cfg["interval_seconds"]
