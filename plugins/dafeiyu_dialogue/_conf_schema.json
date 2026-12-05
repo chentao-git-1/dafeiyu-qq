@@ -1,4 +1,14 @@
 {
+  "profanity_mode": {
+    "type": "string",
+    "default": "on",
+    "options": [
+      "off",
+      "private_only",
+      "on"
+    ],
+    "description": "听澜表达怒气时的粗口权限，private_only 仅限私聊，所有群聊均收敛。"
+  },
   "interim_min_expected_seconds": {
     "type": "int",
     "default": 5,

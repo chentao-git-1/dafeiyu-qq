@@ -1,0 +1,7 @@
+{
+  "balance_friend_help_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "低余额时可向已获准的好友求助，关闭后只提醒主人。"
+  }
+}

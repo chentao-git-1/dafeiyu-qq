@@ -1,4 +1,9 @@
 {
+  "qzone_dm_followup_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "允许就已核实的空间留言继续私聊，关闭后仅处理公开回复。"
+  },
   "initiative_daily_soft_cap": {
     "type": "int",
     "default": 4,

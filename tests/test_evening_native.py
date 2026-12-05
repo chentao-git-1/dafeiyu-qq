@@ -118,6 +118,17 @@ class Native(unittest.IsolatedAsyncioTestCase):
         sent = [str(c.kwargs['user_id']) for c in bot.send_private_msg.await_args_list]
         self.assertEqual(sent, [OWNER, '7000000012', '7000000013'])
 
+    async def test_low_balance_owner_only_does_not_even_query_friends(self):
+        bot=NS(get_friend_list=AsyncMock(),get_status=AsyncMock(return_value={'online':True}),
+               send_private_msg=AsyncMock(return_value={'message_id':123}))
+        obj=balance.DafeiyuBalance(self.context,{'balance_friend_help_enabled':False})
+        obj.context.get_platform=lambda *_:NS(bot=bot,meta=lambda:NS(id='dafeiyu-qq'))
+        payload={'is_available':True,'balance_infos':[{'currency':'CNY','total_balance':'0.60','topped_up_balance':'0.60','granted_balance':'0'}]}
+        with patch.object(balance,'deepseek_key',return_value='synthetic'),patch.object(balance,'fetch_balance',AsyncMock(return_value=payload)),patch.object(obj.watch,'daytime',return_value=True):
+            await obj.run_once()
+        self.assertEqual([str(c.kwargs['user_id']) for c in bot.send_private_msg.await_args_list],[OWNER])
+        bot.get_friend_list.assert_not_awaited()
+
     async def test_offline_does_not_reserve_or_record_success(self):
         bot = NS(get_friend_list=AsyncMock(return_value=[]),get_status=AsyncMock(return_value={'online':False}),send_private_msg=AsyncMock())
         obj = balance.DafeiyuBalance(self.context); obj.context.get_platform = lambda *a:NS(bot=bot,meta=lambda:NS(id='dafeiyu-qq'))

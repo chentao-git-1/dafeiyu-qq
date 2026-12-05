@@ -166,3 +166,11 @@ def replace_persona(prompt, known_persona, contract=False):
         return prompt, False
     compact = semantic_persona(known_persona) if contract else compact_persona(known_persona)
     return prompt.replace(known_persona, compact, 1), compact != known_persona
+
+def audience_voice(prompt, mode, private):
+    from dafeiyu.social.contact_policy import may_swear
+    if may_swear(mode, private):
+        return prompt
+    # Match only our shipped permission, never search user messages for swear words.
+    permission = _FAMILY_EXPRESSION.split('熟人都觉得好笑才互损。',1)[1].split('谁惹的就跟谁说',1)[0]
+    return (prompt or '').replace(permission, '') + '\n本场合不用粗口。生气、拒绝、拌嘴的措辞由听澜自己选。'
