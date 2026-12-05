@@ -43,7 +43,7 @@ def personal_fields(raw):
         if not line or line.startswith((">", "·")) or line.endswith(("：", ":")):
             break
         key, sep, value = line.partition("：")
-        if sep and key in ("你在", "在做", "同时", "穿着", "自行车", "电动车", "身体"):
+        if sep and key in ("你在", "在做", "同时", "穿着", "自行车", "电动车", "身体", "配饰", "佩戴"):
             fields.setdefault(key, value.strip()[:900])
     return fields if fields.get("你在") else {}
 

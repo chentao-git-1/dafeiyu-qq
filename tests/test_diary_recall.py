@@ -65,6 +65,13 @@ class Archive(unittest.TestCase):
         for text in ('嗯嗯','你回来了吗？','平板充电器怎么样？','发到群里说昨天的日记','不要翻日记','看看你昨晚的QQ空间'):
             self.assertIsNone(self.get(text),text)
 
+    def test_buy_followup_only_uses_the_diary_being_discussed(self):
+        write(self.root, '2026-11-25', '爸爸问买了吗，我在老街夜市买了串糖葫芦。')
+        self.assertIsNone(self.get('买了吗', '挑件毛衣，买好跟我说'))
+        page = self.get('买了吗', '昨天的日记写了什么？')
+        self.assertEqual(page['date'], '2026-11-25')
+        self.assertIn('糖葫芦', page['text'])
+
     def test_missing_invalid_future_and_corrupt_dates_never_substitute_yesterday(self):
         write(self.root,'2026-11-27','明天的草稿')
         bad=write(self.root,'2026-11-23','坏数据');bad.write_text('{',encoding='utf-8')

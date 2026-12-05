@@ -12,7 +12,7 @@ from functools import partial
 from mcp.types import CallToolResult, TextContent
 
 from .current_activity import ActivityView, ADDITIVE, FOOTER, clock_at
-from . import owner_orders, locker, companion_scene, meeting_eta, meal_receipts, recent_activity, shift_work, speech_receipt, takeaway, turn_audit
+from . import garment_orders, owner_orders, locker, companion_scene, meeting_eta, meal_receipts, recent_activity, shift_work, speech_receipt, takeaway, turn_audit
 from .live_progress import fresh
 from .route_receipts import ROUTE, current_route, fish_tool, set_request_id
 from .world_activity import add_packet, fish_for, raw_text
@@ -510,6 +510,8 @@ async def dispatch(plugin, event, turn, tool, context, args):
                 elif takeaway.definitive_rejection(raw):
                     await fish.change_meal_shift(event,current,rejected=True)
             return reply
+    if tool.name == "world_do" and isinstance(action, str) and garment_orders.PRODUCT.fullmatch(action):
+        return await garment_orders.purchase(plugin, event, turn, tool, context, args)
     if (tool.name == "world_do" and vehicle_trades.product(action) and args.get("count",1)==1
             and set(args)<= {"id","count","request_id"}):
         if getattr(tool.mcp_client,"session",None) is None:

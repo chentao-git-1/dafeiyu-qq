@@ -105,9 +105,9 @@ def signals(event):
     return peers
 
 
-def prior_human(plugin,ctx):
+def prior_exchange(plugin,ctx):
     rows=old_quotes.private_rows(plugin.root,ctx["actor"],ctx["origin"],ctx["now"],ctx["cutoff"])
-    return next((r["human"] for r in rows if str(r["message_id"])!=ctx["mid"] and ctx["now"]-r["at"]<=2*3600),"")
+    return next((r for r in rows if str(r["message_id"]) != ctx["mid"] and ctx["now"]-r["at"]<=2*3600), None)
 
 
 async def begin(plugin,event,source):
@@ -145,12 +145,19 @@ async def begin(plugin,event,source):
             or photos.GENERIC.fullmatch(human) or photos.ACK.fullmatch(human) or photos.END_JOB.search(human) or old_quotes.LOOK_BACK.search(human)):return
     registered=plugin.context.get_registered_star("astrbot_plugin_fishworld").star_cls.store.data
     ctx["known_names"]=[label.partition("#")[0] for label in (registered.get("talk_at") or {}) if "#" in label]
-    if not ctx["previous"] or "鱼的世界后台唤醒" in ctx["previous"] or photos.GENERIC.fullmatch(human):
-        try:ctx["previous"]=(await asyncio.to_thread(prior_human,plugin,ctx)) or ctx["previous"]
-        except (OSError,sqlite3.Error):ctx["previous"]=""
-    if photos.PROGRESS.search(human) or photos.GENERIC.fullmatch(human) and (photos.PHOTO.search(ctx["previous"]) or photos.FOLLOW.search(ctx["previous"])):
+    if (not ctx["previous"] or "鱼的世界后台唤醒" in ctx["previous"]
+            or photos.GENERIC.fullmatch(human) or photos.ASK_ONLY.fullmatch(human)):
+        try:
+            previous = await asyncio.to_thread(prior_exchange, plugin, ctx)
+        except (OSError, sqlite3.Error):
+            previous = None
+        if previous and valid(plugin, event, ctx):
+            ctx["previous"] = previous["human"]
+            ctx["previous_reply"] = previous["reply"][:380]
+    previous = ctx["previous"] + " " + ctx.get("previous_reply", "")
+    if photos.progress_query(human, previous):
         ctx["photo_query"]=True
-    await local(plugin,event,ctx,lambda db:photos.request_turn(db,ctx,human,ctx["previous"],mid,now),photos.new_request(human))
+    await local(plugin,event,ctx,lambda db:photos.request_turn(db,ctx,human,previous,mid,now),photos.new_request(human))
 
 
 def lines_from(raw, peer, name, ctx, *, history):

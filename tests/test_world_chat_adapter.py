@@ -1,4 +1,5 @@
 """Exercise the FishWorld state adapter and the actual owner-chat entry point without a transport."""
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
@@ -41,7 +42,8 @@ class OrdinaryChat(unittest.IsolatedAsyncioTestCase):
         self.plugin.config.update(generation_contract=True, chat_model_verification=False, response_review="off")
         self.context.get_using_provider_async = AsyncMock(return_value=NS(text_chat=AsyncMock()))
         for human, draft in [("我妈问我到家了吗，我真烦", "连着问好几遍，确实容易烦。"),
-                             ("你回复得好认真呀", "被你看出来了。")]:
+                             ("你回复得好认真呀", "被你看出来了。"),
+                             ("在干嘛呢", "歇着呢，想赖一会儿。")]:
             with self.subTest(human=human):
                 event = f.event(human)
                 fish = NS(config={}, store=NS(data={"binding": {"umo": event.unified_msg_origin, "group_id": "",
@@ -54,13 +56,35 @@ class OrdinaryChat(unittest.IsolatedAsyncioTestCase):
                                   NS(activated=True, star_cls=self.plugin) if name == "dafeiyu_dialogue" else registered(name)), \
                      patch.object(self.plugin.provider_contracts, "install", return_value=True), \
                      patch.object(fact_check, "current_route", new_callable=AsyncMock) as fetch:
+                    fetch.return_value = verified.Verify.view(self, "家", "休息")
                     await self.run_hooks(event, req)
                     self.assertIsNotNone(event.get_extra(fact_check.KEY))
-                    self.assertNotIn("BEGIN_DAFEIYU_WORLD_FACT_CHECK", req.system_prompt)
+                    checkin = human == "在干嘛呢"
+                    self.assertEqual("聊近况" in req.system_prompt, checkin)
+                    self.assertEqual("BEGIN_DAFEIYU_WORLD_FACT_CHECK" in req.system_prompt, checkin)
                     response = NS(completion_text=verified.base.envelope(draft), tools_call_name=[])
                     await self.plugin.review_response(event, response)
                     self.assertEqual(response.completion_text, draft)
-                    fetch.assert_not_awaited()
+                    self.assertEqual(fetch.await_count, int(checkin))
+                    if checkin:
+                        args = dict(messages=[dict(type="plain", text="我在电影院。"), dict(type="plain", text="你呢？")])
+                        await self.plugin.review_tool_message(event, NS(name="send_message_to_user"), args)
+                        self.assertEqual([m["text"] for m in args["messages"]], ["我正在休息。", "你呢？"])
+                        self.context.get_using_provider_async.return_value.text_chat.assert_not_awaited()
+                        self.plugin.config.update(chat_model_verification=True, response_review="enforce")
+                        free = "这颗脑袋今天决定放假，谁劝都没用。"
+                        reviewer = AsyncMock(return_value='{"decision":"accept","issues":[],"revisions":[]}')
+                        with patch.object(self.plugin, "provider_call", reviewer):
+                            await self.plugin.reviewed(event, [free], event.unified_msg_origin)
+                            packet = json.loads(reviewer.await_args.args[1])
+                            self.assertEqual(packet["materials"]["fishworld_status"]["activities"], [{"name": "休息"}])
+                            self.assertEqual(await fact_check.wording(self.plugin, event, free), free)
+                            reviewer.assert_awaited_once()
+                            # The accepted paraphrase belongs only to the observation the reviewer saw.
+                            check = event.get_extra(fact_check.KEY)
+                            check.update(view=None, view_read=False, dirty=True)
+                            fetch.return_value = verified.Verify.view(self, "面馆", "洗碗")
+                            self.assertNotEqual(await fact_check.wording(self.plugin, event, free), free)
                 self.assertEqual(world.log, [])
                 event.send.assert_not_awaited()
 

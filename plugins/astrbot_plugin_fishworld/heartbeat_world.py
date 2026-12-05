@@ -22,6 +22,17 @@ COMFORTABLE = {"没感到饿", "不饿", "饱了", "有点饱", "精神不错", 
 DISCOMFORT = re.compile(r"(?:体感|肚子)?(有点|很|非常)?([冷热饿累困冻])(?:([死坏])了?|了)?")
 
 
+def parked_vehicles(raw):
+    owned = set()
+    for line in raw.splitlines()[1:32]:
+        key, sep, value = line.partition("：")
+        if not sep or key not in {"你在", "在做", "同时", "身体", "穿着", "配饰", "同行", "钱包", "电动车", "自行车"}:
+            break
+        if key in ("电动车", "自行车") and re.fullmatch(r"停在[^？?。\n]+", value):
+            owned.add(key)
+    return owned
+
+
 def body_needs(result):
     """Return reported discomforts, or None if the fish's own body wasn't observed."""
     for line in overview_text(result).splitlines()[1:32]:
