@@ -174,8 +174,13 @@ class HeartbeatTasks:
             return
         scope = self.follow_scope(event)
         if scope:
-            notes = self._heartbeat_notes(self.store.data["binding"])
-            event.set_extra("fishworld_trade_tasks", (scope, event.get_extra("dafeiyu_context_epoch"), notes, notes.pending()))
+            try:
+                notes = self._heartbeat_notes(self.store.data["binding"])
+                tasks = notes.pending()
+            except (OSError, ValueError) as error:
+                logger.warning("[鱼世界] 交易前读取待办失败（%s）",type(error).__name__)
+                return
+            event.set_extra("fishworld_trade_tasks", (scope, event.get_extra("dafeiyu_context_epoch"), notes, tasks))
 
     def settle_trade_tasks(self, event, tool, args, result):
         offered = event.get_extra("fishworld_trade_tasks")
@@ -188,7 +193,10 @@ class HeartbeatTasks:
         if receipt and receipt.kind == "trade":
             for task in tasks:
                 if proves_task(task["text"], receipt.text, receipt):
-                    notes.complete(task["id"], task["text"])
+                    try:
+                        notes.complete(task["id"], task["text"])
+                    except (OSError, ValueError) as error:
+                        logger.warning("[鱼世界] 已成交，更新对应待办失败（%s）",type(error).__name__)
 
     def heartbeat_prompt_for(self, binding, now, cfg):
         notes = self._heartbeat_notes(binding)

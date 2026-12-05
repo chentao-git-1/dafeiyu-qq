@@ -17,6 +17,7 @@ from .live_progress import fresh
 from .route_receipts import ROUTE, current_route, fish_tool, set_request_id
 from .world_activity import add_packet, fish_for, raw_text
 from .world_choices import IDENTIFIER, NativeMenu, PublicMap
+from .trade_memory import ownership_time
 from .world_observation import binding_scope
 from dafeiyu.life import vehicle_trades
 from .world_receipts import COMMANDS, LABELS, ledger_for
@@ -193,6 +194,7 @@ def observe(plugin,event,tool,result,arguments=None):
         text=raw_text(result)
         now=time.time()
         if not failed(result) and mem.see_now(text,now):
+            turn["native_overview"] = (mem.revision,text)
             owner_orders.finish_cancelled_trip(event, turn, mem.view, now)
             menu=NativeMenu(text,full=(arguments or {}).get("full") is True)
             record_body(turn,menu,mem.view)
@@ -203,6 +205,7 @@ def observe(plugin,event,tool,result,arguments=None):
             mem.recent_activity.signals(recent_activity.genuine_signals(event),now,mem.view)
             turn["work_view"]=(mem.revision,now,shift_work.WorkView.from_now(text,now))
         else:
+            turn["native_overview"] = (mem.revision,"")
             turn.pop("menu",None)
             turn.pop("carried_dishes",None)
             turn.pop("work_view",None)
@@ -421,6 +424,21 @@ async def read_order_view(plugin, event, turn):
     return raw, view, menu
 
 
+def current_overview(event, turn):
+    cached = turn.get("native_overview")
+    if cached:
+        return cached[1] if cached[0] == turn["memory"].revision else ""
+    snapshot = event.get_extra("fishworld_heartbeat_snapshot") or {}
+    return raw_text(snapshot.get("result")) or event.get_extra("dafeiyu_prefetched_world_now") or ""
+
+
+async def call_once(tool, context, args):
+    # MCPTool.call reconnects and retries a closed stream. With a lost response
+    # that retry could be a second mutation before the caller sees the error.
+    return await tool.mcp_client.session.call_tool(name=tool.mcp_tool.name, arguments=args,
+                                                  read_timeout_seconds=timedelta(seconds=context.tool_call_timeout))
+
+
 async def dispatch(plugin, event, turn, tool, context, args):
     """Last check after every awaited lookup, immediately before the native write."""
     mem = turn["memory"]
@@ -467,23 +485,35 @@ async def dispatch(plugin, event, turn, tool, context, args):
         if anchored:
             meal = mem.recent_meal.step
             view = ActivityView()
-            raw = shift_work.overview(event)
+            raw = current_overview(event,turn)
             if (not meal or not meal.finished or (meal.action,meal.start)!=(anchored["action"],anchored["start"])
                     or meal.finished > time.time() or not view.snapshot(raw,time.time())
                     or not shift_work.can_start(raw,view,anchored["place"]) or not mem.view.fresh(time.time())
                     or mem.view.place != view.place or mem.view.running):
                 return local_note("饭后这班还没核实可以开始，先看吃完的回执、现在的身体和招工情况。")
+            if getattr(tool.mcp_client,"session",None) is None:
+                return local_note("暂时连不上鱼世界，这次还没申请开班。")
             if not await fish.change_meal_shift(event,row,reserve=True):
                 return local_note("饭后安排已经更新。")
             turn["shift_attempted"] = True
             if "request_id" in tool.parameters.get("properties",{}):
-                args["request_id"] = "shift-" + row["id"]
-            reply = await tool.call(context,**args)
+                args["request_id"] = "shift-" + shift_work.signature(row["id"],event.message_obj.message_id)[:36]
+            try:
+                reply = await call_once(tool,context,args)
+            except Exception:
+                return local_note("开班请求的结果还没核实，先看看鱼世界有没有在上班。")
             current = fish.current_intention(event)
-            if current and current["id"] == row["id"] and shift_work.started(raw_text(reply)) and not failed(reply):
-                await fish.change_meal_shift(event,current)
+            if current and current["id"] == row["id"]:
+                raw = raw_text(reply)
+                if shift_work.started(raw) and not failed(reply):
+                    await fish.change_meal_shift(event,current)
+                elif takeaway.definitive_rejection(raw):
+                    await fish.change_meal_shift(event,current,rejected=True)
             return reply
-    if tool.name == "world_do" and vehicle_trades.product(action):
+    if (tool.name == "world_do" and vehicle_trades.product(action) and args.get("count",1)==1
+            and set(args)<= {"id","count","request_id"}):
+        if getattr(tool.mcp_client,"session",None) is None:
+            return local_note("暂时连不上鱼世界，这次还没提交交易。")
         ledger = ledger_for(plugin)
         if not ledger._bound(plugin.context,event,time.time()):
             return local_note("交易的会话绑定已变化。")
@@ -496,15 +526,23 @@ async def dispatch(plugin, event, turn, tool, context, args):
         fish = fish_for(plugin,event,mem.identity[0])
         if callable(getattr(fish,"capture_trade_tasks",None)) and not event.get_extra("fishworld_trade_tasks"):
             fish.capture_trade_tasks(event,tool,args)
-        note = memory.reserve(action,occasion,time.time(),new_order=new_order)
+        # A fresh, explicit native ownership field can resolve a prior unknown
+        # sale. A shop menu or a missing inventory field cannot establish this.
+        raw_view = current_overview(event,turn)
+        cleared = ownership_time(action,raw_view,time.time()) if new_order else 0
+        note = memory.reserve(action,occasion,time.time(),new_order=new_order,ownership_at=cleared or 0)
         if note:
             return local_note(note)
-        # If a write loses its response, its reservation survives a restart.
-        reply = await tool.call(context,**args)
+        if "request_id" in tool.parameters.get("properties",{}):
+            args.setdefault("request_id","trade-"+shift_work.signature(mem.scope_id,occasion,action)[:36])
+        try:
+            reply = await call_once(tool,context,args)
+        except Exception:
+            return local_note("这笔交易的回执还没收到，先核对库存和流水。")
         if still_bound(plugin,event,turn) and not is_local(reply):
             raw = raw_text(reply)
             trade = vehicle_trades.receipt(action,raw) if not failed(reply) else None
-            if trade or re.match(r"^\[E_(?:RULE|FUNDS|NOT_FOUND|BUSY)\]", raw):
+            if trade or takeaway.definitive_rejection(raw) or re.match(r"^\[E_(?:FUNDS|NOT_FOUND|BUSY)\]", raw):
                 memory.finish(action,occasion,time.time(),trade)
             if trade and callable(getattr(fish,"settle_trade_tasks",None)):
                 fish.settle_trade_tasks(event,tool,args,reply)
@@ -860,7 +898,7 @@ async def resume_shift(plugin,event,req):
     step = mem.recent_meal.step
     if not anchor:
         return
-    raw = shift_work.overview(event)
+    raw = current_overview(event,turn)
     view = ActivityView()
     now = time.time()
     if not view.snapshot(raw,now):

@@ -5,6 +5,23 @@ import re
 import sqlite3
 
 from dafeiyu.life.vehicle_trades import Trade, product
+from .current_activity import HEADER, clock_at
+from .world_observation import personal_fields
+
+
+def ownership_time(command, overview, now):
+    """An explicit ownership field can corroborate a new order after a lost receipt."""
+    lines = overview.splitlines()
+    header = HEADER.match(lines[0]) if lines else None
+    stamp = clock_at(header[2],now) if header else None
+    if not stamp or stamp.strftime("%m-%d") != header[1] or not 0<=now-stamp.timestamp()<=90:
+        return 0
+    value = personal_fields(overview).get(product(command), "")
+    if command.startswith("trade-") and re.fullmatch(r"停在[^？。\n]{1,100}",value):
+        return stamp.timestamp()
+    if not command.startswith("trade-") and value in ("无","没有","未持有"):
+        return stamp.timestamp()
+    return 0
 
 
 class TradeMemory:
@@ -36,13 +53,14 @@ class TradeMemory:
         else:
             db.execute("INSERT OR REPLACE INTO vehicle_trades VALUES(?,?,?,?,?,?,?)", (self.scope,*row))
 
-    def reserve(self, command, occasion, now, *, new_order=False):
+    def reserve(self, command, occasion, now, *, new_order=False, ownership_at=0):
         def claim(db):
             prior = next((r for r in reversed(self.rows(db)) if product(r[0]) == product(command)), None)
             if prior and prior[0] == command:
                 if prior[3] == "pending":
-                    return "上次交易还没拿到确切回执，先核对鱼世界的库存和流水。"
-                if prior[1] == occasion or now - prior[2] < 86400 and not new_order:
+                    if not new_order or prior[1] == occasion or ownership_at <= prior[2]:
+                        return "上次交易还没拿到确切回执，先核对鱼世界的库存和流水。"
+                elif prior[1] == occasion or now - prior[2] < 86400 and not new_order:
                     return self.trade(prior).description() + "。这次没有重复交易。"
             self.write(db, (command,occasion,now,"pending",None,None))
             return ""

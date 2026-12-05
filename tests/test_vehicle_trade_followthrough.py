@@ -78,7 +78,23 @@ class Followthrough(IntentRig, IsolatedAsyncioTestCase):
             await Dialogue.collect_tool_evidence(self.plugin,e,q.func_tool.get_tool("world_do"),args,result)
         self.assertFalse([r for r in ledger_for(self.plugin).facts(self.plugin.context,e,self.clock) if r["action"]=="车辆交易"])
 
-    async def promise(self):
+    async def test_explicit_new_sale_needs_observed_ownership_after_lost_response(self):
+        self.moment("11:09")
+        self.lost = True
+        # A transport reconnect would replay the write. Protected calls use the native session once.
+        from unittest.mock import AsyncMock
+        self.world.call_tool_with_reconnect = AsyncMock(side_effect=AssertionError("unexpected retry transport"))
+        await self.perform(await self.turn_event(),"trade-bike")
+        self.moment("11:12")
+        owner = self.wake(auto=False,human="再卖自行车")
+        self.assertTrue(action.is_local(await self.perform(owner,"trade-bike")))
+        body = self.snapshot(place="车行").replace("你在：车行","你在：车行\n自行车：停在车行")
+        action.observe(self.plugin,owner[0],self.tools.get_tool("world_now"),native.result(body))
+        self.assertFalse(action.is_local(await self.perform(owner,"trade-bike")))
+        self.assertEqual(self.writes,["trade-bike","trade-bike"])
+        self.world.call_tool_with_reconnect.assert_not_awaited()
+
+    async def promise(self, *, deliver=True):
         self.moment("11:16")
         await self.perform(await self.turn_event(), "noodles")
         self.moment("11:17")
@@ -88,8 +104,9 @@ class Followthrough(IntentRig, IsolatedAsyncioTestCase):
         words = "这碗面还剩一半，11:31 吃完。吃完就在面馆上一班，反正人已经在这儿了。"
         await self.answer(e,words)
         self.assertIsNone(self.fish.current_intention(e))
-        await self.deliver(e,words)
-        self.assertEqual(self.fish.current_intention(e)["target"]["id"],"work")
+        if deliver:
+            await self.deliver(e,words)
+            self.assertEqual(self.fish.current_intention(e)["target"]["id"],"work")
         return e
 
     async def slot(self, *, finished=True, offers=OFFERS):
@@ -152,6 +169,16 @@ class Followthrough(IntentRig, IsolatedAsyncioTestCase):
         self.assertEqual(delivery.owner_delivery_source(event),"world_progress")
         event.set_extra("cron_job",True)
         self.assertIsNone(delivery.owner_delivery_source(event))
+
+    async def test_cancellation_wins_over_late_qq_confirmation(self):
+        early = await self.promise(deliver=False)
+        self.moment("11:18")
+        e,q = self.wake(auto=False,place=PLACE,human="不用上班了",task="吃一碗面（11:31 结束）")
+        await FishWorldPlugin.offer_plans(self.fish,e,q)
+        await self.deliver(early,"吃完就在面馆上一班。")
+        self.assertIsNone(self.fish.current_intention(e))
+        await self.slot()
+        self.assertEqual(self.writes,["noodles"])
 
     async def test_cancelled_promise_does_not_start_a_shift(self):
         await self.promise()

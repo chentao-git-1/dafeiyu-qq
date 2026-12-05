@@ -26,12 +26,6 @@ def started(raw):
     return re.match(r"^好的[，。]\s*你在[^。，]{1,35}上了一班[（(]",raw)
 
 
-def overview(event):
-    from .world_activity import raw_text
-    snapshot = event.get_extra("fishworld_heartbeat_snapshot") or {}
-    return raw_text(snapshot.get("result")) or event.get_extra("dafeiyu_prefetched_world_now") or ""
-
-
 def can_start(raw, view, place):
     if view.place != place or view.running:
         return False
