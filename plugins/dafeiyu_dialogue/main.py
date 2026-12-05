@@ -57,7 +57,7 @@ from . import speech_receipt
 from .wardrobe import guard_draw, finish_draw, portrait_prompt, reserve_change
 
 
-@register('dafeiyu_dialogue', 'Local', '自主表达、真实相处记忆与送达后学习', '0.9.0')
+@register('dafeiyu_dialogue', 'Local', '自主表达、真实相处记忆与送达后学习', '0.9.1')
 class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicSharing, RelationshipContext, Star):
     optional_world_share=True
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -894,13 +894,16 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         自行选择相关部分；可表达当下看法，不为凑话题读取旧进度。打算不证明正在做或做完。
 
         Args:
-            section(string): expenses已确认的鱼世界支出；diary自己的私人日记，和主人聊天可读原文，鱼世界自主活动可回想与当前场景相关的感受；publications已发空间动态；agenda行程；thoughts打算与反思；works作品；interests偏好；fiction角色故事
+            section(string): tools按需查操作细则，query填提醒与回访、长期记忆、共同经历、好友准入、数字生活、世界工具、发布空间或读取空间；expenses已确认的鱼世界支出；diary自己的私人日记，和主人聊天可读原文，鱼世界自主活动可回想与当前场景相关的感受；publications已发空间动态；agenda行程；thoughts打算与反思；works作品；interests偏好；fiction角色故事
             query(string): expenses填YYYY-MM-DD，默认今天；diary填日期、昨天、最近一篇或具体话题。thoughts或interests填正在讨论的问题
         """
         try:
             turn=self.identity(event)
-            if not event.get_extra(ACTIVE_KEY,False) or section not in ('expenses','diary','publications','agenda','thoughts','works','interests','fiction'):
+            if not event.get_extra(ACTIVE_KEY,False) or section not in ('tools','expenses','diary','publications','agenda','thoughts','works','interests','fiction'):
                 raise ValueError('Self lookup not authorized')
+            if section=='tools':
+                from dafeiyu.dialogue.tool_reference import TOOL_REFERENCE
+                return json.dumps({'sections':list(TOOL_REFERENCE),'rules':TOOL_REFERENCE.get(query.strip(),'')},ensure_ascii=False)
             if section=='diary':
                 if not event.get_extra('dafeiyu_provider_json_mode',False):return '{"available":false}'
                 req=event.get_extra('dafeiyu_native_request',None)
@@ -1041,7 +1044,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
 
     async def status(self):
         relationship_state=await asyncio.to_thread(self.relationship_store().status) if self.relationship_enabled() else {}
-        return json_response({'version': '0.9.0', 'mode': self.config.get('mode', 'shadow'),
+        return json_response({'version': '0.9.1', 'mode': self.config.get('mode', 'shadow'),
             'relationship_memory':dict(enabled=self.relationship_enabled(),**relationship_state,
                 numeric_scores=False,count_based_levels=False,extra_model_calls=0,confirmed_delivery_only=True,
                 mutable_views=True,scope='same_person_same_conversation'),
