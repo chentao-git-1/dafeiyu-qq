@@ -10,10 +10,11 @@ from astrbot.api import logger
 from astrbot.core.agent.run_context import ContextWrapper
 
 from . import live_progress as progress, peer_history as peers
-from . import action_continuity, personal_actions, transit_scene
+from . import action_continuity, personal_actions, shop_followup, transit_scene
 from .route_receipts import ROUTE, current_route, fish_tool
 from .world_activity import FLOW, add_packet, raw_text
 from .world_observation import SHANGHAI, binding_scope
+from .world_receipts import ledger_for
 
 
 KEY = "dafeiyu_private_fact_check"
@@ -30,7 +31,7 @@ def bound(plugin, event, check):
 
 def private_inspection(event):
     check = event.get_extra(KEY) or {}
-    return bool(check.get("social") or check.get("personal"))
+    return bool(check.get("social") or check.get("personal") or check.get("shop"))
 
 
 def prior_reply(contexts):
@@ -225,7 +226,11 @@ async def prepare(plugin, event, req, source):
                      last_reply=prior_reply(getattr(req,"contexts",None)), native_peers={})
         event.set_extra(KEY, check)
         personal = personal_actions.classify(human, getattr(req, "contexts", None), event)
-        if personal:
+        shop = await shop_followup.prepare(plugin, event, req, check, source, read)
+        if shop:
+            check["shop"] = shop
+            check["packet"]["眼前的购物追问"] = dict(shop, 说明="只接眼前这件事。核实到可用的询问选项才实际去问，换货要遵从本人的原意。")
+        elif personal:
             view = await view_for(plugin, event, check, check_sleep=personal["kind"] == "sleep")
             check["personal"] = personal
             check["packet"]["本轮生活动作"] = await personal_actions.prepare(plugin, event, check, personal, view, read)
@@ -242,12 +247,12 @@ async def prepare(plugin, event, req, source):
             check["packet"]["鱼友往来"] = dict(查询成功=s["read"], 对象=s["name"], 所问日期=str(s["target"]),
                                                已核实的原话=[peers.quote(r,s["name"]) for r in s["selected"]],
                                                其他日期的线索=[peers.quote(r,s["name"]) for r in s.get("earlier",[])[-1:]])
-        elif not personal and (focus := progress.status_question(human)):
+        elif not shop and not personal and (focus := progress.status_question(human)):
             check["focus"] = focus
             view = await view_for(plugin,event,check)
             check["packet"]["本轮现状"] = compact(view, focus) if view else None
     if bound(plugin,event,check) and check["packet"]:
-        if event.get_extra("dafeiyu_provider_json_mode", True) or check.get("personal"):
+        if event.get_extra("dafeiyu_provider_json_mode", True) or check.get("personal") or check.get("shop"):
             add_packet(req, PACKET, check["packet"])
         if check.get("personal"):
             personal_actions.restrict_request(req, check["personal"])
@@ -275,6 +280,21 @@ def observe(plugin, event, tool, args, result):
     check = event.get_extra(KEY)
     if not check or getattr(tool, "mcp_server_name", None) != "fish-world" or not bound(plugin,event,check):
         return
+    shop = check.get("shop") or {}
+    if (shop.get("kind") == "exchange" and tool.name == "world_do" and (args or {}).get("id") in shop["options"]
+            and not failed(result) and not action_continuity.is_local(result)):
+        head = raw_text(result).partition("\n")[0].removeprefix("好的，")
+        if (head.startswith(("店员", "柜员", "售货员")) or
+                head.startswith(("你", "已")) and re.search(r"问了|问过|问到|办[好完]|退了|退回|换了|换成|换好|答复", head)):
+            shop["answer"] = ("我" + head[1:] if head.startswith("你") else head)[:200]
+            ledger_for(plugin).counter_reply(plugin.context, event, shop["place"], time.time(), shop["answer"])
+    elif shop.get("kind") == "exchange" and tool.name == "world_now" and not failed(result):
+        menu = shop_followup.exchange_options(raw_text(result))
+        if menu["place"]:
+            if menu["place"] != shop["place"]:
+                shop.pop("answer", None)
+            shop.update(menu)
+
     if check.get("personal") and not failed(result):
         personal_actions.observe(check["personal"], tool.name, args or {}, raw_text(result))
     if tool.name in ("world_go", "world_do", "world_update"):
@@ -332,6 +352,9 @@ async def wording(plugin, event, text):
 
 async def _verified_wording(plugin, event, text):
     from . import handovers
+    shopping = event.get_extra(KEY) or {}
+    if shopping.get("shop"):
+        return shop_followup.wording(shopping["shop"], text) if bound(plugin, event, shopping) else "这次店里的情况我还没核实。"
     memory=await handovers.wording(plugin,event,text)
     if memory is not None:return memory
     crew = await action_continuity.crew_wording(plugin,event,text)

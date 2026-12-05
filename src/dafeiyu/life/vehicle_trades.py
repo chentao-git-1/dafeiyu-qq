@@ -34,6 +34,14 @@ def receipt(command, text):
         return Trade("sell" if sell else "buy", item, int(match[2]), int(match[3]))
 
 
+SAVINGS = r"(?:等)?(?:攒|存|凑)够(?:了)?钱(?:以后|之后)?[，,]?再?"
+
+
+def satisfied_inspection(task, owned):
+    match = re.fullmatch(SAVINGS + r"(?:去车行|去)?看看?(?:那辆|一辆)?(电动车|自行车)", task.strip(" 。！"))
+    return bool(match and match[1] in owned)
+
+
 def settles(task, trade):
     # Cover a purchase already achieving a savings/inspection goal. Another
     # person's errand, a compound task or a subsequent repair still has work left.
@@ -41,5 +49,5 @@ def settles(task, trade):
     if trade.direction == "sell":
         pattern = rf"(?:去车行)?(?:把)?(?:旧的?|我的)?{item}(?:卖掉|卖了|卖出)|(?:去车行)?(?:卖掉|卖出|卖)(?:那辆|我的)?(?:旧的?)?{item}"
     else:
-        pattern = rf"(?:(?:等)?(?:攒|存|凑)够(?:了)?钱(?:以后|之后)?[，,]?再?)?(?:去车行|去)?(?:看看?|买下?|购买|入手)(?:那[辆把]|一[辆把]|那台)?{item}"
+        pattern = rf"(?:{SAVINGS})?(?:去车行|去)?(?:看看?|买下?|购买|入手)(?:那[辆把]|一[辆把]|那台)?{item}"
     return bool(re.fullmatch(pattern, task.strip(" 。！")))

@@ -15,7 +15,7 @@ from dafeiyu.memory.interaction import SENSITIVE, privacy_time
 from dafeiyu.memory.retrieval import FILLER, TZ
 from dafeiyu.dialogue.generation import Generation,empty_learning
 from . import photo_reply, world_prefetch
-from .purchase_evidence import CHECK as PURCHASE, asks_purchase, supported_answer
+from .purchase_evidence import BARE_BUY, CHECK as PURCHASE, asks_purchase, supported_answer
 from .world_observation import binding_scope
 
 
@@ -154,10 +154,20 @@ def _world_topic(plugin,event):
     return ' '.join(line.partition('：')[2][:120] for line in overview.splitlines() if line.startswith(('你在：','在做：','同时：')))
 
 
+def diary_purchase(query, previous):
+    return bool(BOOK.search(query) or WROTE.search(query) or
+                (BOOK.search(previous) and not OTHER.search(previous) and
+                 (BARE_BUY.fullmatch(query) or re.search(r'那天|那晚|那件事|那一趟|日记里|当时', query))))
+
+
 def lookup(root,origin,query,previous,mode,now,*,asked=False):
     today=datetime.fromtimestamp(now,TZ).date()
     if not query or outward(query) or OTHER.search(query) or SENSITIVE.search(query):return None
-    related=bool(BOOK.search(previous) and not OTHER.search(previous) and FOLLOW.search(query))
+    purchase = mode == 'owner' and asks_purchase(query)
+    if purchase and not asked and not diary_purchase(query, previous):
+        return None
+    related=bool(BOOK.search(previous) and not OTHER.search(previous) and
+                 (FOLLOW.search(query) or purchase and diary_purchase(query, previous)))
     if not asked and not BOOK.search(query) and WROTE.search(query):
         if OTHER.search(previous) or re.search(r'代码|文案|说说|小说|剧本|歌曲|论文|留言',query+' '+previous):return None
     explicit=mode=='owner' and bool(asked or BOOK.search(query) or WROTE.search(query) or related)
@@ -217,6 +227,8 @@ async def prepare(plugin,event,req,source,*,asked=False):
     human=str(event.message_str or '')
     if mode=='owner' and (outward(human) or OTHER.search(human) or SENSITIVE.search(human)
             or (event.get_extra('dafeiyu_world_activity') or {}).get('intent')):return None
+    if mode == 'owner' and asks_purchase(human) and not diary_purchase(human, previous):
+        return None
     packet=await asyncio.to_thread(lookup,plugin.root,event.unified_msg_origin,query,previous,mode,time.time(),asked=asked)
     if not packet or audience(plugin,event)!=mode:return None
     existing=getattr(req,'_dafeiyu_diary_pages',()) or ()

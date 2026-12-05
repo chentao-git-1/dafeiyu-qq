@@ -69,6 +69,17 @@ def create(db,ctx,text,mid,now):
     return ident
 
 
+# “问了吗” can also refer to the counter, a meal, or a completely different errand.
+ASK_ONLY = re.compile(r"^(?:你|那|都|已经|刚才|到底|所以|现在|去|有没(?:有)?)*问(?:过|好|完)?了?[没吗嘛么][有呀啊呢了？?。！!\s]*$")
+PHOTO_SUBJECT = re.compile(r"拍|照片|合影|入镜|出镜|镜头|肖像")
+
+
+def progress_query(text, previous):
+    if ASK_ONLY.fullmatch(text) or GENERIC.fullmatch(text):
+        return bool(PHOTO_SUBJECT.search(previous))
+    return bool(PROGRESS.search(text))
+
+
 def request_turn(db,ctx,text,previous,mid,now):
     jobs=job_rows(db,ctx["scope"],now)
     current=[j for j in jobs if now-j["touched"]<2*3600]
@@ -77,7 +88,9 @@ def request_turn(db,ctx,text,previous,mid,now):
         if re.search(r"昨天|前天",text):
             days=2 if "前天" in text else 1
             current=[j for j in jobs if (datetime.fromtimestamp(now,SHANGHAI).date()-datetime.fromtimestamp(j["created"],SHANGHAI).date()).days==days]
-    inquiry=bool(PROGRESS.search(text) or GENERIC.fullmatch(text))
+    inquiry=progress_query(text, previous)
+    if (ASK_ONLY.fullmatch(text) or GENERIC.fullmatch(text)) and not inquiry:
+        return
     specific=topic_job(text,current)
     if inquiry and not specific and not re.search(r"昨天|前天",text):
         older=topic_job(text,jobs)

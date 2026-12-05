@@ -267,10 +267,11 @@ class DafeiyuDraw(Star):
                 scene = event.get_extra("dafeiyu_shutter_scene")
                 if scene:
                     verdict = await compare_frame(self.context, event.unified_msg_origin, raw, scene)
-                    if verdict == "mismatch" or (scene.get("travel") and verdict != "match"):
+                    if verdict == "mismatch" or ((scene.get("travel") or scene.get("accessory_focus")) and verdict != "match"):
                         event.set_extra("dafeiyu_photo_withheld", True)
                         return ("这张图和现在的取景不符，没发出去。" if verdict == "mismatch"
-                                else "这张路上的照片没能核实画面，先不发了。")
+                                else "这张路上的照片没能核实画面，先不发了。" if scene.get("travel")
+                                else "手上或身上的配饰没看清，这张先不发了。")
                 path = self.image_dir / ("drawing-" + tag + uuid.uuid4().hex + suffix)
                 descriptor = os.open(
                     str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
@@ -295,7 +296,9 @@ class DafeiyuDraw(Star):
                     latest,reason=await check(event,sending=True)
                     if scene and scene.get("travel") and (not latest or not latest.get("photo_place") or latest.get("boarding_unverified")):
                         reason = "发送时没有核实这段行程，这张先不发了。"
-                    elif scene and latest and (latest.get("look") != scene.get("look") or
+                    elif scene and scene.get("accessory_focus") and not latest:
+                        reason = "发送前没能确认当前的配饰，这张先不发了。"
+                    elif scene and latest and (latest.get("accessories") != scene.get("accessories") or latest.get("look") != scene.get("look") or
                             (scene.get("travel") or latest.get("travel")) and latest.get("photo_place") != scene.get("photo_place")):
                         reason = "取景时的穿着或行程已经变化，这张先不发了。"
                     if reason:
@@ -403,6 +406,11 @@ class DafeiyuDraw(Star):
                 return "这次照片的穿着暂时无法核实。"
             wardrobe,reason=await controller.photo_before_draw(event)
             if reason:return reason
+            if wardrobe and (focus := wardrobe.get("accessory_focus")) and not any(
+                    focus in name for name in wardrobe.get("accessories", ())):
+                event.set_extra("dafeiyu_photo_withheld", True)
+                await controller.photo_after_draw(event, False)
+                return "还没核实现在戴着的" + focus + "，这张先不发了。"
             event.set_extra("dafeiyu_verified_photo",True)
             event.set_extra("dafeiyu_shutter_scene",wardrobe)
         event.set_extra("dafeiyu_draw_tool_called", True)

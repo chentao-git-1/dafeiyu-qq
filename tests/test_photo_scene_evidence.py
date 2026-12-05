@@ -168,6 +168,38 @@ class PhotoSceneEvidence(IsolatedAsyncioTestCase):
             self.assertEqual(len(second.sent), 1)
             self.assertEqual(generated.await_count, 2)
 
+    async def test_equipped_mittens_are_checked_as_worn_through_generation_and_send(self):
+        from data.plugins.dafeiyu_dialogue import wardrobe
+        import time
+        app, _, world = native.app(self.root)
+        app.root = self.root
+        world.now = lambda: datetime.now(SHANGHAI).strftime("%m-%d 周六 %H:%M") + " · 晴\n你在：织岸服装店\n穿着：黑棉服"
+        tool = native.NS(name="world_update", mcp_server_name="fish-world")
+        args = {"outfit":"acc-glove-blue"}
+        first = native.Event("买件衣服")
+        ledger = ledger_for(app)
+        ledger.observe(app.context, first, tool, args, "好的，你戴上了雾蓝雪花连指手套。在外面暖和一些。", False, time.time())
+        del app.world_receipts
+        drawer = native.draw_fixture(app, self.root)
+        photo = "看看你戴在手上的手套"
+        self.assertEqual(wardrobe.photo_intent(photo), "current")
+        gen = AsyncMock(return_value=(b"frame", ".jpg", (32, 32)))
+        with patch.object(native.drawing, "generate", gen), patch.object(native.drawing, "compare_frame",
+                AsyncMock(side_effect=["unknown", "mismatch","match"])) as verify:
+            for verdict in ("unknown", "mismatch", "match"):
+                event, _ = await native.prepare(app, world, photo)
+                await native.drawing.DafeiyuDraw.draw_tool(drawer, event, "她拎着雾蓝手套，站在店里")
+                self.assertEqual(bool(event.sent), verdict == "match")
+                self.assertEqual(verify.await_args.args[3]["accessories"], ("雾蓝雪花连指手套",))
+                self.assertNotIn("拎着", gen.await_args.args[1])
+                self.assertIn("同一个指袋", gen.await_args.args[1])
+            ledger_for(app).observe(app.context, first, tool, args, "好的，你摘下了雾蓝雪花连指手套。", False, time.time())
+            event, _ = await native.prepare(app, world, photo)
+            await native.drawing.DafeiyuDraw.draw_tool(drawer, event, "手套近景")
+            self.assertFalse(event.sent)
+            self.assertFalse(app.active_portraits)
+            self.assertEqual(gen.await_count, 3)
+
     async def test_frame_verifier_uses_only_the_configured_provider_and_actual_pixels(self):
         image = BytesIO()
         Image.new("RGB", (32, 32)).save(image, format="PNG")

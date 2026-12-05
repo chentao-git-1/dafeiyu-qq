@@ -10,7 +10,7 @@ import sqlite3
 from astrbot.api import logger
 
 from .world_observation import SHANGHAI, binding_scope
-from . import meal_receipts, world_expenses
+from . import accessories, meal_receipts, world_expenses
 from .trade_memory import TradeMemory
 from dafeiyu.life import vehicle_trades
 
@@ -31,7 +31,7 @@ OUTCOMES = (
     ('cancel', re.compile(r'(?:已取消订单|订单已取消)[：:]\s*[「“]?(?P<item>'+ITEM+r')[」”]?(?=[。，；！]|$)')),
 )
 COMMANDS = (('fridge-', 'store'), ('throw-', 'discard'), ('order-', 'order'))
-LABELS = {'store':'放进冰箱','discard':'扔掉','remove':'取出','order':'下单','cancel':'取消订单','operation':'世界操作','sleep':'开始睡觉', **meal_receipts.LABELS}
+LABELS = {'store':'放进冰箱','discard':'扔掉','remove':'取出','order':'下单','cancel':'取消订单','operation':'世界操作','sleep':'开始睡觉', 'accessory_on':'戴上','accessory_off':'摘下','shop_answer':'柜台答复', **meal_receipts.LABELS}
 NATIVE_SLEEP_START = re.compile(r"(?:好的[，,]\s*)?你开始睡觉了[。！!]?$")
 SLEEP_FOOTER = re.compile(r"^—— 现在 ((?:[01]\d|2[0-3]):[0-5]\d) · [^\n]*在做：睡觉(?:$|[ ·（(])", re.M)
 CLAUSE = re.compile(r'[^，,。！？!?；;\n]+[，,。！？!?；;\n]*|[，,。！？!?；;\n]+')
@@ -427,6 +427,31 @@ class WorldReceipts:
             for entry in world_expenses.read("world_do",{"id":command},raw,occurred):
                 self._remember_expense(entry)
 
+    def counter_reply(self, context, event, place, now, answer=None):
+        if not place or not self._bound(context, event, now):
+            return None
+        if answer:
+            when = datetime.fromtimestamp(now, SHANGHAI).isoformat(timespec="microseconds")
+            self._add("shop_answer", answer, "confirmed", now, when, place)
+        return next((r.item for r in reversed(self.completed) if r.action == "shop_answer" and r.command == place
+                     and 0 <= now - r.observed < TTL), None)
+
+    def worn_accessories(self, context, event, now, field=None, observed=0):
+        if not self._bound(context, event, now):
+            return ()
+        current = accessories.visible(field) if 0 <= now-observed < 90 else None
+        since = observed if current is not None else now-TTL
+        worn = dict(current or {})
+        for row in self.completed:
+            if row.action not in ('accessory_on','accessory_off') or not since <= row.observed <= now:
+                continue
+            slot = accessories.SLOTS.search(row.item)[0]
+            if row.action == 'accessory_on':
+                worn[slot] = row.item
+            else:
+                worn.pop(slot, None)
+        return tuple(sorted(worn.values()))
+
     def last_inventory_action(self,context,event,command,now):
         if not event.get_extra('fishworld_wake_id') or not self._bound(context,event,now):
             return None
@@ -445,7 +470,7 @@ class WorldReceipts:
             return self.rows[-1]
         self.rows.append(entry)
         if status=='confirmed' and when[:10]==self.day and (action in meal_receipts.LABELS or
-                command and action in ('store','remove','discard','sleep')):
+                command and action in ('store','remove','discard','sleep','accessory_on','accessory_off','shop_answer')):
             if not any((r.action,r.item,r.when)==(action,item,when) for r in self.completed):
                 self.completed.append(entry)
                 self._journal(entry)
@@ -453,7 +478,7 @@ class WorldReceipts:
 
     def pending(self, context, event, tool, args, now):
         name=getattr(tool,'name',None)
-        if name not in ('world_do','world_go','world_history') or getattr(tool,'mcp_server_name',None) != 'fish-world':
+        if name not in ('world_do','world_go','world_history','world_update') or getattr(tool,'mcp_server_name',None) != 'fish-world':
             return
         if not self._bound(context,event,now):
             event.set_extra('dafeiyu_world_action_scope',None)
@@ -480,13 +505,17 @@ class WorldReceipts:
 
     def observe(self, context, event, tool, args, text, failed, now):
         name = getattr(tool,'name','')
-        if getattr(tool,'mcp_server_name',None) != 'fish-world' or name not in ('world_do','world_go','world_history','world_now'):
+        if getattr(tool,'mcp_server_name',None) != 'fish-world' or name not in ('world_do','world_go','world_history','world_now','world_update'):
             return
         if not self._bound(context,event,now):
             return
         command = str((args or {}).get('id') or '')[:80] if name=='world_do' else ''
         local = datetime.fromtimestamp(now,SHANGHAI)
         when_now=local.isoformat(timespec='minutes')[:16]
+        if name == 'world_update':
+            if not failed and isinstance(text, str) and (change := accessories.change((args or {}).get("outfit"), text)):
+                self._add(*change, 'confirmed', now, local.isoformat(timespec='microseconds'), args["outfit"])
+            return
         if not failed and (trade := vehicle_trades.receipt(command, text)):
             self.trades.finish(command, str(event.message_obj.message_id), now, trade)
         if not failed:

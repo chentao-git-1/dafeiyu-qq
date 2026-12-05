@@ -11,7 +11,7 @@ from dafeiyu.life import vehicle_trades
 from . import board, growth_actions, heartbeat_pace, wording_trial
 from .core import BEIJING, heartbeat_prompt, in_quiet_hours
 from .heartbeat_notes import HeartbeatNotes
-from .heartbeat_world import leisure_time, overview_text
+from .heartbeat_world import leisure_time, overview_minute, overview_text, parked_vehicles
 from .self_mood import MAX_TURN_FEELINGS, TONES, audience, mood_view, number
 
 
@@ -198,9 +198,20 @@ class HeartbeatTasks:
                     except (OSError, ValueError) as error:
                         logger.warning("[鱼世界] 已成交，更新对应待办失败（%s）",type(error).__name__)
 
-    def heartbeat_prompt_for(self, binding, now, cfg):
+    def heartbeat_prompt_for(self, binding, now, cfg, *, overview=None):
         notes = self._heartbeat_notes(binding)
         tasks = notes.pending()
+        raw = overview_text(overview)
+        if (tasks and overview_minute(raw, datetime.fromtimestamp(now, BEIJING))
+                and binding == self.store.data.get("binding")):
+            # Older installations can already own the bike without a local trade receipt.
+            # Possession satisfies an inspection/savings goal, never an order for another vehicle.
+            owned = parked_vehicles(raw)
+            matches = [task for task in tasks if vehicle_trades.satisfied_inspection(task["text"], owned)]
+            for task in matches:
+                notes.complete(task["id"], task["text"])
+            if matches:
+                tasks = notes.pending()
         # A very large hand-edited file must not displace the current world view.
         # Rows stay in the file and appear in priority order on subsequent rounds.
         offered = []

@@ -10,6 +10,7 @@ from .world_observation import SHANGHAI
 
 # These are fields in the world's Chinese receipt format, not phrases from QQ.
 DEBIT = re.compile(r"(?:^|[。，,；;：:])\s*(?:你)?(?:进场付了|付了|花了|支付了|扣了|车费)\s*(\d{1,12})\s*贝(?=[。，,；;\s]|$)")
+PURCHASE = re.compile(r"^(?:好的[，。]\s*)?(?:你)?买了\s*([^，,。；;\n]{1,58})[，,]\s*花了\s*\d+\s*贝")
 BALANCE = re.compile(r"[，,]\s*(?:还剩|剩余)\s*\d+\s*贝")
 PACK_HEAD = r"(?:好的[，。]\s*)?你打包了(?P<meal>[^，,。；;\n]+)[，,]\s*(?P<amount>\d{1,12})\s*贝[，,]\s*"
 PACK_TAIL = r"带在身上(?:（吃[：:]\s*(?P<dish>[\w-]+)）)?[。.]?"

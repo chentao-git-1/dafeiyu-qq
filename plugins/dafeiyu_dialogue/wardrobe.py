@@ -6,7 +6,8 @@ import hashlib
 import re
 import time
 
-from . import transit_scene
+from . import accessories, transit_scene
+from .world_receipts import ledger_for
 from .live_progress import fresh
 from .route_receipts import current_route, fish_tool, latest_role
 from .world_activity import EXT, FLOW, fish_for
@@ -60,7 +61,7 @@ def photo_intent(text):
                  for part in re.split(r"[，。！？,!?\n]",text))
     if re.fullmatch(r"(?:我想|让我|给我)?(?:看看|看一下|看一眼)你那边(?:现在的样子|的样子)?[呀吧呢啊。！？!?\s]*", text.strip()):
         return "scene"
-    if changing or SELF_PHOTO.search(text):
+    if changing or SELF_PHOTO.search(text) or accessories.requested(text):
         return "change" if changing else "current"
     return None
 
@@ -98,12 +99,17 @@ def portrait_prompt(prompt, worn):
     item = "(?:" + "|".join([*map(re.escape, names), legacy]) + ")"
     outfit = item + r"(?:(?:搭配|和|与|配|、)" + item + ")*"
     wearing = re.compile(r"(^[她我]?|陈听澜|听澜)(?:正?穿着|身穿|穿的是|穿了|以前的|原先的)" + outfit)
+    equipped = worn.get("accessories") or ()
     scene = []
     for part in re.split(r"[，,。；;\n]+", str(prompt or "")):
         part = part.strip()
         if not part or part in names or _BARE_GARMENT.fullmatch(part):
             continue
         if re.search(r"换成|换了身|改穿|换穿|这里换|是家里的", part) and re.search(_GARMENT + r"|阔腿裤|拖鞋", part):
+            continue
+        if (not re.search(r"朋友|别人|店员|鱼友", part)
+                and any(accessories.SLOTS.search(name)[0] in part for name in equipped)
+                and re.search(r"拿着|拎|抱|提着|握着|捧|摘下|五指|分指", part)):
             continue
         part = wearing.sub(r"\1", part)
         if not look:
@@ -112,6 +118,7 @@ def portrait_prompt(prompt, worn):
             scene.append(part)
     wardrobe = ("听澜的实际穿着是" + look + "。" if look else "衣着细节留在画面外。")
     brief = "陈听澜此刻的生活照。" + ("取景地点：" + place + "。" if place else "") + wardrobe
+    brief += accessories.guidance(equipped, worn.get("accessory_focus"))
     return (brief + ("动作与场景：" + "，".join(scene) if scene else ""))[:1500]
 
 
@@ -499,7 +506,20 @@ def camera_scene(plugin, event, flow, worn, names):
     if leg or waiting:
         place = re.sub(r"（[^（）]*）", "", place).partition("，")[0] + "（" + (leg or "等" + waiting) + "）"
     travel = view.get("kind") == "trip"
-    return dict(worn, wardrobe_names=names, photo_place=place, waiting_for=waiting, travel=travel,
+    facts = flow.get("facts") or {}
+    scene_only = flow.get("intent") == "scene"
+    field = facts.get("配饰") or facts.get("佩戴") or accessories.in_look(facts.get("穿着"))
+    observed = flow.get("observed", 0)
+    # The viewer can describe a worn accessory as part of the outfit itself.
+    view_field = accessories.in_look((view.get("outfit") or {}).get("look"))
+    if view_field and view.get("time"):
+        viewed = datetime.fromisoformat(view["time"]).timestamp()
+        if viewed >= observed:
+            field, observed = view_field, viewed
+    equipped = () if scene_only else ledger_for(plugin).worn_accessories(plugin.context, event, now, field, observed)
+    focus = "" if scene_only else accessories.requested(flow.get("human", ""))
+    return dict(worn, accessories=equipped, accessory_focus=focus,
+                wardrobe_names=names, photo_place=place, waiting_for=waiting, travel=travel,
                 boarding_unverified=bool(view.get("boarding_unverified")),
                 in_vehicle=bool(travel and not (leg or waiting or view.get("boarding_unverified")) and transit_scene.VEHICLE.search(place)),
                 scene_only=flow.get("intent") == "scene")

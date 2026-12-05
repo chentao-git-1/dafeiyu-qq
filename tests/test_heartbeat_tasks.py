@@ -67,6 +67,22 @@ class HeartbeatTasksTest(unittest.TestCase):
         self.assertEqual(log.count("已办好"), 1)
         self.assertIn(ack, log)
 
+    def test_legacy_savings_note_settles_only_on_current_own_vehicle(self):
+        from datetime import datetime
+        from astrbot_plugin_fishworld.core import BEIJING
+        stamp = datetime.fromtimestamp(self.now, BEIJING).strftime("%m-%d 周六 %H:%M")
+        self.notes.add("P1", "攒够钱再去看那辆电动车")
+        other = self.notes.add("P1", "给朋友买一辆电动车")
+        def rows(state):
+            part = SimpleNamespace(type="text", text=state)
+            result = SimpleNamespace(isError=False, content=[part])
+            return self.fish.heartbeat_prompt_for(self.binding, self.now, {}, overview=result)[1]
+        self.assertEqual(len(rows(stamp+" · 晴\n你在：车行\n\n报价：电动车 800 贝")), 2)
+        self.assertEqual(len(rows(stamp+" · 晴\n你在：面馆\n未读：鱼友说\n电动车：停在面馆")), 2)
+        self.assertEqual(len(rows("01-01 周四 03:00 · 晴\n你在：车行\n电动车：停在车行")), 2)
+        self.assertEqual([r["id"] for r in rows(stamp+" · 晴\n你在：面馆\n电动车：停在面馆（电还有 98%）")], [other])
+        self.assertEqual([r["id"] for r in self.notes.pending()], [other])
+
     def test_target_stage_and_scope_are_checked(self):
         self.assertFalse(proves_task("去图书馆见面", "已到达图书馆", Receipt("已到达图书馆","arrive")))
         self.assertFalse(proves_task("到图书馆", "已出发去图书馆", Receipt("已出发去图书馆","progress")))

@@ -264,7 +264,7 @@ async def tick(plugin, cfg, now):
         if len(inbox) != len(previous_inbox) or has_count_only:
             plugin._save()
         heartbeat_pace.observe(record, result, observed)
-        task_prompt, tasks = plugin.heartbeat_prompt_for(binding, observed, cfg)
+        task_prompt, tasks = plugin.heartbeat_prompt_for(binding, observed, cfg, overview=result)
         p0 = {task["p0_key"]: task["due"] for task in tasks if "p0_key" in task}
         # Anchor dates at observation, but keep new/due tasks pending until a turn accepts them.
         presented = set(record.get("p0_seen", ())).intersection(p0)
