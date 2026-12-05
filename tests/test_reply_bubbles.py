@@ -4,6 +4,8 @@ import copy
 import importlib
 import inspect
 import json
+import re
+import time
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock,Mock,patch
@@ -208,13 +210,16 @@ class OwnerBubbleDelivery(unittest.IsolatedAsyncioTestCase):
                 self.after.assert_awaited_once()
                 self.context.get_using_provider_async.return_value.text_chat.assert_not_awaited()
                 self.assertEqual(self.decorator.split_mode, 'regex')
+        examples = re.findall(r'"reply":\s*("(?:\\.|[^"\\])*")', req.system_prompt)
+        self.assertTrue(any(len(json.loads(value).splitlines()) >= 3 for value in examples))
 
-    async def test_ordinary_owner_chat_can_choose_one_two_or_three_bubbles_without_metadata(self):
+    async def test_ordinary_owner_chat_can_vary_bubble_count_without_metadata(self):
         for body, parts in [
             ("在呀。", ["在呀。"]),
             ("嗯。你说。", ["嗯。你说。"]),
             ("那最后一口归我。\n给你留半块饼干。", ["那最后一口归我。", "给你留半块饼干。"]),
             ("等等\r\n\r\n你管这个叫小鱼？\r\n桶都快装不下了！", ["等等", "你管这个叫小鱼？", "桶都快装不下了！"]),
+            ("你赢了\n牌给我看看\n……就差那张三\n再来一局", ["你赢了", "牌给我看看", "……就差那张三", "再来一局"]),
             ("那半块饼干我可记着呢。你选巧克力还是海盐的？", ["那半块饼干我可记着呢。", "你选巧克力还是海盐的？"]),
             ("我投海盐一票。咸甜配着吃有意思。", ["我投海盐一票。咸甜配着吃有意思。"]),
         ]:
@@ -242,6 +247,7 @@ class OwnerBubbleDelivery(unittest.IsolatedAsyncioTestCase):
             ("按 `Esc` 退出。\n再点保存。", "help", {}, None),
             ("地址是 https://example.test/?q=fish。你能打开吗？", "help", {}, None),
             ("一共三份。你想知道哪一份的价格？", "action", {}, None),
+            ("账单已核对。\n总额见原件。", "action", {"split_bubbles":True}, None),
         ]:
             with self.subTest(body=body, fields=fields):
                 if focus == "action":
@@ -364,7 +370,7 @@ class OwnerBubbleDelivery(unittest.IsolatedAsyncioTestCase):
         companion.initiative.arm_reply_wait.assert_called_once_with(
             'chat:' + event.message_obj.message_id, receipts[-1]['at'], 4, after_minutes=17)
 
-    async def send_with_arrivals(self, event, body, arrivals, *, delay=0, send_effect=None):
+    async def send_with_arrivals(self, event, body, arrivals, *, delay=0, send_effect=None, arrival_age=0):
         runtime = NS(allowed=lambda _: True, replies=self.reliability, flow=ChatFlow(quiet=0))
         await DafeiyuRuntime.incoming(runtime, event)
         tasks = []
@@ -374,6 +380,8 @@ class OwnerBubbleDelivery(unittest.IsolatedAsyncioTestCase):
             intervals.append(part.text)
             if not tasks:
                 for incoming in arrivals:
+                    # OneBot timestamps the incoming message when it arrives between bubbles.
+                    incoming.message_obj.raw_message['time'] = int(time.time()) - arrival_age
                     tasks.append(asyncio.create_task(DafeiyuRuntime.incoming(runtime, incoming)))
             return delay
 
@@ -489,29 +497,31 @@ class OwnerBubbleDelivery(unittest.IsolatedAsyncioTestCase):
                 if source == 'cron': incoming.set_extra('cron_job', True)
                 if source == 'notice': incoming.message_obj.raw_message['post_type'] = 'notice'
                 if source == 'duplicate': incoming.message_obj.message_id = event.message_obj.message_id
-                if source == 'stale': incoming.message_obj.raw_message['time'] -= 30
-                texts, _ = await self.send_with_arrivals(event, body, [incoming])
+                texts, _ = await self.send_with_arrivals(event, body, [incoming], arrival_age=30 if source == 'stale' else 0)
                 self.assertEqual(texts, parts)
 
     async def test_checked_tool_results_keep_their_last_bubble(self):
-        parts = ['我看了一眼。', '我在家。']
-        body = '\n\n'.join(parts)
-        self.plugin.reviewed = AsyncMock(return_value=NS(segments=[body]))
-        for key in ('dafeiyu_flow_write', 'jingjing_any_tool', 'dafeiyu_action_facts', 'action_focus'):
-            with self.subTest(key=key):
+        parts = ['有点想去车行', '又有点想赖着', '我还在家。']
+        for key, focus, separator in (
+            ('dafeiyu_flow_write', 'social', '\n\n'), ('jingjing_any_tool', 'social', '\n\n'),
+            ('dafeiyu_action_facts', 'social', '\n\n'), ('world_now', 'action', '\n\n'),
+            ('world_now', 'self', '\n'),
+        ):
+            with self.subTest(key=key, focus=focus):
+                body = separator.join(parts)
+                self.plugin.reviewed = AsyncMock(return_value=NS(segments=[body]))
                 self.turn += 1
                 event, _ = await self.ready('结果呢？', message_id=str(self.turn))
                 claims = []
-                if key == 'action_focus':
+                if key == 'world_now':
                     event.set_extra('dafeiyu_dialogue_tool_evidence',
                                     [dict(tool='world_now', result='现在 10:00 · 在家', complete=True)])
-                    claims = [dict(kind='external_action', span=parts[1], evidence_ids=['tool:world_now'])]
+                    claims = [dict(kind='external_action', span=parts[-1], evidence_ids=['tool:world_now'])]
                 elif key == 'dafeiyu_action_facts':
                     event.set_extra(key, [dict(id='local_action:0', action='text_mode', status='confirmed')])
                 else:
                     event.set_extra(key, True)
-                obj = dict(json.loads(base.envelope(body, claims=claims)), split_bubbles=True,
-                           focus=['action' if key == 'action_focus' else 'social'])
+                obj = dict(json.loads(base.envelope(body, claims=claims)), split_bubbles=True, focus=[focus])
                 response = NS(completion_text=json.dumps(obj, ensure_ascii=False), tools_call_name=[])
                 await self.plugin.review_response(event, response)
                 self.assertTrue(event.get_extra(OWNER_BUBBLES))
