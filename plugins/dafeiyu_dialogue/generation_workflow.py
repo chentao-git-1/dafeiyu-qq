@@ -594,7 +594,8 @@ class GenerationWorkflow:
                 parts = ()
                 if trusted_generation and body == generated.reply and 'fiction' not in focus:
                     casual = plain_chat and focus <= {'social', 'self', 'help', 'feedback'}
-                    parts = plan_bubbles(body, generated.split_bubbles, casual=casual)
+                    chat_lines = bool(focus & {'social', 'self', 'feedback'}) and 'help' not in focus
+                    parts = plan_bubbles(body, generated.split_bubbles, casual=casual, chat_lines=chat_lines)
                 event.set_extra(OWNER_BUBBLES, bool(parts))
                 if parts:
                     event.set_extra(BUBBLE_PLAN, (body, parts))
