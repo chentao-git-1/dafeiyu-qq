@@ -1,6 +1,9 @@
 """Shared, event-local record of QQ deliveries confirmed by the sender."""
 import time
 import logging
+from astrbot.api import logger
+from dafeiyu.runtime.provenance import build
+from dafeiyu.runtime.outbound import BOT, PREFIX
 from dafeiyu.dialogue.bubbles import reply_text as reply_text
 
 RECEIPTS_KEY = 'dafeiyu_confirmed_delivery'
@@ -10,6 +13,26 @@ def receipts(event):
     return event.get_extra(RECEIPTS_KEY, []) or []
 
 
+def owner_delivery_source(event, media=()):
+    owner = "7000000001"
+    if getattr(event,"unified_msg_origin",None) != PREFIX + owner or any(event.get_extra(k) for k in
+            ("cron_job","cron_payload","fishworld_manual_test","fishworld_manual_wake","dafeiyu_semantic_forgetting")):
+        return None
+    message = getattr(event,"message_obj",None)
+    raw = getattr(message,"raw_message",None)
+    if (not callable(getattr(raw,"get",None)) or raw.get("post_type")!="message"
+            or str(raw.get("self_id"))!=BOT or str(raw.get("user_id"))!=owner):
+        return None
+    if event.get_extra("fishworld_wake_id") and str(message.message_id).startswith("fishworld_"):
+        flow = event.get_extra("dafeiyu_world_activity") or {}
+        if (event.get_extra("fishworld_confirmed_progress") or flow.get("image_done")
+                or "image" in media and flow.get("resume")):
+            return "world_progress"
+        return "world_share"
+    if event.get_extra("dafeiyu_generation_contract"):
+        return "owner_reply"
+
+
 def append_receipt(event, text, kind='reply',media_types=()):
     confirmed = list(receipts(event))
     row={'kind': kind, 'text': text, 'at': time.time()}
@@ -17,6 +40,11 @@ def append_receipt(event, text, kind='reply',media_types=()):
     if media:row['media_types']=media
     confirmed.append(row)
     event.set_extra(RECEIPTS_KEY, confirmed[-128:])
+    if kind == "reply" and (text or media) and not event.get_extra("dafeiyu_owner_delivery_logged"):
+        source = owner_delivery_source(event,media)
+        if source:
+            event.set_extra("dafeiyu_owner_delivery_logged",True)
+            logger.info("[owner-delivery] source=%s %s",source,build())
     if kind == 'reply' and event.get_extra('dafeiyu_activity_input', None):
         try:
             from data.plugins.dafeiyu_social.access import record_delivery

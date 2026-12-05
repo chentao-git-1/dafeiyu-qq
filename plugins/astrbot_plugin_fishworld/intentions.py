@@ -84,7 +84,34 @@ def explicit_clause(sentence,next_step):
     return False
 
 
+WORK_TARGET = {"tool":"world_do", "id":"work"}
+SHIFT_PROMISE = re.compile(r"^(?:那|我|等我|等|好[啊呀的]?[，,]\s*)*吃完(?:了|饭|面|这碗面)?[，,]?\s*"
+                           r"(?:我)?(?:就|再)(?P<next>(?:去|在[\w·]{1,12}?)?(?:打(?:打|个|份)?零工|上(?:一|个)?班))"
+                           r"(?=$|[，,。！!])")
+STOP_SHIFT = re.compile(r"^(?:(?:那|今天|先|你|吃完(?:饭|面)?)[，, ]*)*(?:别|不用|不要|不必|不去|别再)"
+                        r"(?:再|去|在[\w·]{1,12})?(?:上(?:一|个)?班|打(?:打|个|份)?零工)(?:了|啦|吧|哈)?[。！! ]*$")
+
+
+def meal_shift(event, step):
+    if not step or step["finished"] or not step["label"].startswith("吃") or not step.get("place"):
+        return None
+    for row in event.get_extra("dafeiyu_confirmed_delivery", []) or ():
+        if row.get("kind") != "reply" or not isinstance(row.get("text"),str):
+            continue
+        for sentence in re.split(r"[。！!\n]", row["text"]):
+            if REPORTED.search(sentence) or re.search(r"[?？]|也许|可能|如果|要是|再说|开玩笑",sentence):
+                continue
+            match = SHIFT_PROMISE.match(sentence.strip())
+            if match:
+                venue = re.match(r"在(.+?)(?:上(?:一|个)?班|打(?:打|个|份)?零工)",match["next"])
+                if venue and venue[1] not in ("这儿","这里","这家店") and venue[1] not in step["place"]:
+                    continue
+                return match["next"], "私聊已说出口", step, WORK_TARGET, row.get("at")
+
+
 def proposed(event,change,step,auto):
+    if not auto and (promise := meal_shift(event, event.get_extra("fishworld_meal_step") or step)):
+        return promise
     if isinstance(change,dict) and change.get("op")!="intend":return None
     next_step=change.get("next") if change else None
     target=target_of(change.get("target")) if change else None
@@ -124,6 +151,8 @@ def native_started(target,name,args,text):
     if not all(args.get(k)==v for k,v in target.items() if k!="tool"):return False
     head=text.partition("\n")[0]
     if re.search(r"失败|不能|无法|没有这|取消|找不到|未开始",head):return False
+    if name=="world_do" and target.get("id")=="work":
+        return bool(re.match(r"^好的[，。]\s*你在[^。，]{1,35}上了一班[（(]",head))
     if name=="world_go":return bool(args.get("by") and re.match(r"^好的[，。].{0,35}出发",head))
     if name=="world_update":return bool(re.match(r"^(?:好的[，。]\s*)?(?:你|已|开始|正在).{0,16}(?:换上|换衣|换成|开始换|正在换|换好)",head))
     return bool(re.match(r"^好的[，。]\s*你(?:又)?(?:开始|打包了|买了|吃了|把|完成了)",head))
@@ -152,6 +181,8 @@ class Intentions:
         row=offer["previous"]
         now=time.time()
         old=visible(row,scope,offer["epoch"],now)
+        if auto and old and old.get("attempted"):
+            return
         if old and isinstance(change,dict) and change.get("op")=="clear" and change.get("id")==old["id"]:
             new=retired(old,event,offer,now)
         else:
@@ -170,6 +201,18 @@ class Intentions:
                      at=at,source_at=source_at,source=source,next=next_step,after=anchor,target=target)
             if isinstance(row,dict) and row.get("id")==new["id"]:return
         await self.swap_intention(event,offer,new)
+
+    async def change_meal_shift(self, event, row, *, reserve=False):
+        if not row or self.current_intention(event) != row or row.get("target") != WORK_TARGET:
+            return False
+        now = time.time()
+        state = self.store.data
+        offer = dict(previous=row, binding=state["binding"], key_hash=state["key_hash"],
+                     epoch=event.get_extra("dafeiyu_context_epoch"), observed_at=now)
+        new = dict(row, attempted=True) if reserve else retired(row,event,offer,now)
+        if reserve and row.get("attempted"):
+            return False
+        return await self.swap_intention(event,offer,new)
 
     async def swap_intention(self,event,offer,new):
         async with self.lock:

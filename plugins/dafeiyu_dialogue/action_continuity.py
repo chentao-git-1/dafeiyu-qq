@@ -12,12 +12,13 @@ from functools import partial
 from mcp.types import CallToolResult, TextContent
 
 from .current_activity import ActivityView, ADDITIVE, FOOTER, clock_at
-from . import owner_orders, locker, companion_scene, meeting_eta, recent_activity, shift_work, speech_receipt, takeaway, turn_audit
+from . import owner_orders, locker, companion_scene, meeting_eta, meal_receipts, recent_activity, shift_work, speech_receipt, takeaway, turn_audit
 from .live_progress import fresh
 from .route_receipts import ROUTE, current_route, fish_tool, set_request_id
 from .world_activity import add_packet, fish_for, raw_text
 from .world_choices import IDENTIFIER, NativeMenu, PublicMap
 from .world_observation import binding_scope
+from dafeiyu.life import vehicle_trades
 from .world_receipts import COMMANDS, LABELS, ledger_for
 
 
@@ -70,6 +71,7 @@ class ActionMemory:
         self.db = plugin.root / "plugin_data/dafeiyu_dialogue/world_invites.db"
         self.shift_work = shift_work.ShiftWork(self.db,self.scope_id)
         self.recent_activity = recent_activity.RecentActivity(self.db,self.scope_id)
+        self.recent_meal = recent_activity.RecentActivity(self.db,self.scope_id + "-meal")
         self.orders = takeaway.Orders(self.db,self.scope_id)
         self.invites = {}
         if self.db.is_file():
@@ -109,6 +111,7 @@ class ActionMemory:
         if not self.view.snapshot(text,now):
             return
         self.recent_activity.snapshot(text,self.view,now)
+        self.recent_meal.snapshot(text,self.view,now)
         self.scene = (self.revision, companion_scene.parse_scene(text,now))
         # Only native timeline entries, never quoted chat. A signed result that
         # an offer lapsed releases the deduplication even at the same location.
@@ -159,6 +162,7 @@ def begin(plugin,event,source):
     signals = recent_activity.genuine_signals(event)
     now = time.time()
     mem.recent_activity.signals(signals, now)
+    mem.recent_meal.signals(signals, now)
     if signals:
         from .world_receipts import ledger_for
         ledger_for(plugin).meal_signals(plugin.context, event, signals, now)
@@ -449,6 +453,57 @@ async def dispatch(plugin, event, turn, tool, context, args):
         if mark and (mark[1] < mark[0].stopped.get("travel",-1) or
                      mark[2] and (mark[2] not in mark[0].holding or mark[0].stopped.get(mark[2]) != mark[1])):
             return local_note("本人更新了安排，这步没有执行。")
+    if tool.name == "world_do" and action == "work":
+        if mem.view.fresh(time.time()) and any("打零工" in name or "上班" in name for name in mem.view.running):
+            return local_note("这班已经开工了，可以继续处理班上的活。")
+        fish = fish_for(plugin,event,mem.identity[0])
+        row = fish.current_intention(event) if callable(getattr(fish,"current_intention",None)) else None
+        planned = turn.get("resume_shift")
+        anchored = shift_work.meal_anchor(row)
+        if planned and (not row or row["id"] != planned):
+            return local_note("之前答应的饭后安排已经更新。")
+        if turn.get("shift_attempted") or anchored and row.get("attempted"):
+            return local_note("这一班已经申请过，进度看鱼世界的上班回执和当前活动。")
+        if anchored:
+            meal = mem.recent_meal.step
+            view = ActivityView()
+            raw = shift_work.overview(event)
+            if (not meal or not meal.finished or (meal.action,meal.start)!=(anchored["action"],anchored["start"])
+                    or not (0 <= time.time() - meal.finished < 3600) or not view.snapshot(raw,time.time())
+                    or not shift_work.can_start(raw,view,anchored["place"]) or not mem.view.fresh(time.time())
+                    or mem.view.place != view.place or mem.view.running):
+                return local_note("饭后这班还没核实可以开始，先看吃完的回执、现在的身体和招工情况。")
+            if not await fish.change_meal_shift(event,row,reserve=True):
+                return local_note("饭后安排已经更新。")
+            turn["shift_attempted"] = True
+            if "request_id" in tool.parameters.get("properties",{}):
+                args["request_id"] = "shift-" + row["id"]
+            reply = await tool.call(context,**args)
+            current = fish.current_intention(event)
+            if current and current["id"] == row["id"] and shift_work.started(raw_text(reply)) and not failed(reply):
+                await fish.change_meal_shift(event,current)
+            return reply
+    if tool.name == "world_do" and vehicle_trades.product(action):
+        ledger = ledger_for(plugin)
+        if not ledger._bound(plugin.context,event,time.time()):
+            return local_note("交易的会话绑定已变化。")
+        memory = ledger.trades
+        occasion = str(event.message_obj.message_id)
+        human = turn.get("human","")
+        new_order = not turn["auto"] and bool(re.fullmatch(
+            r"(?:麻烦你|请你?|帮我|你)?(?:去)?(?:再买|另买|新买|再卖|重新买|再购)(?:一[辆把]|那[辆把])?"
+            + vehicle_trades.product(action) + r"(?:吧|呀|谢谢)?[。！!]?",human.strip()))
+        note = memory.reserve(action,occasion,time.time(),new_order=new_order)
+        if note:
+            return local_note(note)
+        # If a write loses its response, its reservation survives a restart.
+        reply = await tool.call(context,**args)
+        if still_bound(plugin,event,turn) and not is_local(reply):
+            raw = raw_text(reply)
+            trade = vehicle_trades.receipt(action,raw) if not failed(reply) else None
+            if trade or re.match(r"^\[E_(?:RULE|FUNDS|NOT_FOUND|BUSY)\]", raw):
+                memory.finish(action,occasion,time.time(),trade)
+        return reply
     return await tool.call(context,**args)
 
 
@@ -593,6 +648,8 @@ async def execute(plugin,event,turn,tool,context,/,**args):
             if not failed(reply) and isinstance(action,str):
                 mem.view.finished_books.discard(action)
                 if still_bound(plugin,event,turn) and not packed:
+                    if meal_receipts.START.match(raw_text(reply)):
+                        mem.recent_meal.started(action,raw_text(reply),mem.view.menu.get(action),time.time())
                     track=not (work or action.startswith("read-") or ADDITIVE.match(action))
                     mem.recent_activity.started(action,raw_text(reply),mem.view.menu.get(action),time.time(),repeat=repeat,track=track)
                 if work and still_bound(plugin,event,turn):
@@ -664,6 +721,7 @@ async def execute(plugin,event,turn,tool,context,/,**args):
             raw=raw_text(reply)
             if tool.name=="world_go" and args.get("by") and re.match(r"^好的[。，].{0,25}出发",raw):
                 mem.recent_activity.save(None)
+                mem.recent_meal.save(None)
                 mark = turn.get("order")
                 if mark and mark[1] >= mark[0].stopped.get("travel", -1) and mark[0].replacement == args["by"]:
                     mark[0].replacement = ""
@@ -735,10 +793,14 @@ def attach(plugin,event,req):
     mem=turn["memory"]
     now=time.time()
     recent=mem.recent_activity.step
+    meal=mem.recent_meal.step
+    if meal and not meal.finished and meal.start<=now<meal.due and not turn["auto"]:
+        event.set_extra("fishworld_meal_step",dict(action=meal.action,label=meal.label,start=meal.start,finished=0,
+                                                   place=meal.place))
     step=None
     if (recent and recent_activity.local_day(recent.finished or recent.start)==recent_activity.local_day(now)
             and (not mem.view.fresh(now) or recent.in_place(mem.view.place))):
-        step=dict(action=recent.action,label=recent.label,start=recent.start,finished=recent.finished)
+        step=dict(action=recent.action,label=recent.label,start=recent.start,finished=recent.finished,place=recent.place)
     event.set_extra("fishworld_local_step",step)
     if turn["auto"]:
         fish=fish_for(plugin,event,mem.identity[0])
@@ -764,6 +826,9 @@ def attach(plugin,event,req):
         done=ledger_for(plugin).wake_completions(plugin.context,event,time.time())
         if done:
             packet["今天已办妥的操作"]=done
+        ledger = ledger_for(plugin)
+        if ledger._bound(plugin.context,event,now) and (trades := ledger.trade_facts()):
+            packet["已成交的车辆交易"] = trades
         pending=[f"#{i}" for i in turn["memory"].invites if (x:=turn["memory"].recent(i,time.time())) and x[0]=="pending"]
         if pending:
             packet["近期发出过邀请，同行以当前名单为准"]=pending
@@ -771,6 +836,59 @@ def attach(plugin,event,req):
             local_places=menu.local_places if menu else ()
             turn_audit.prepare_choice(event,packet,mem.view.menu,local_places)
             add_packet(req,"WORLD_CONTINUITY",packet)
+
+
+async def resume_shift(plugin,event,req):
+    from astrbot.core.agent.run_context import ContextWrapper
+    from types import SimpleNamespace
+    turn = event.get_extra(KEY)
+    snapshot = event.get_extra("fishworld_heartbeat_snapshot")
+    if (not turn or not turn["auto"] or not snapshot or not event.get_extra("fishworld_heartbeat_admitted")
+            or event.get_extra("fishworld_manual_wake") or not still_bound(plugin,event,turn)):
+        return
+    mem = turn["memory"]
+    fish = fish_for(plugin,event,mem.identity[0])
+    if not fish or not fish._heartbeat_running(event,snapshot):
+        return
+    row = fish.current_intention(event)
+    anchor = shift_work.meal_anchor(row)
+    step = mem.recent_meal.step
+    if not anchor:
+        return
+    raw = shift_work.overview(event)
+    view = ActivityView()
+    now = time.time()
+    if not view.snapshot(raw,now):
+        return
+    signals = recent_activity.genuine_signals(event)
+    interrupted = any(r.get("kind")=="done" and isinstance(r.get("text"),str)
+                      and type(r.get("t")) is int and anchor["start"] <= r["t"]/1000 <= now
+                      and r["text"].startswith(anchor["label"]) and "没吃完" in r["text"] for r in signals)
+    if (interrupted or view.place!=anchor["place"] or step and step.start>anchor["start"]
+            or step and step.finished and now-step.finished>=3600):
+        await fish.change_meal_shift(event,row)
+        return
+    if (row.get("attempted") or not step or not step.finished or step.finished>now or
+            (step.action,step.start,step.place)!=(anchor["action"],anchor["start"],anchor["place"])
+            or not shift_work.can_start(raw,view,step.place)):
+        return
+    if event.get_extra("fishworld_due_p0") or event.get_extra("fishworld_plan_reminders", ([],[]))[0]:
+        return
+    tool = fish_tool(req.func_tool,"world_do")
+    if not tool or getattr(tool,"_action_turn",None) is not turn:
+        return
+    turn["resume_shift"] = row["id"]
+    ctx = ContextWrapper(context=SimpleNamespace(event=event), tool_call_timeout=8)
+    args = {"id":"work"}
+    try:
+        result = await tool.call(ctx,**args)
+    except Exception:
+        add_packet(req,"WORLD_FOLLOWUP",{"饭后安排":"上班请求没有取得回执，先查现状。"})
+        return
+    if not is_local(result) and callable(getattr(fish,"heartbeat_receipt",None)):
+        await fish.heartbeat_receipt(event,tool,args,result)
+    await plugin.collect_tool_evidence(event,tool,args,result)
+    add_packet(req,"WORLD_FOLLOWUP",{"饭后安排的执行结果":raw_text(result).partition("\n")[0][:300]})
 
 
 def formal_question(human, previous=""):

@@ -788,8 +788,13 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                     )
                     self._save()
 
+    @filter.on_using_llm_tool()
+    async def before_trade(self, event, tool, arguments):
+        self.capture_trade_tasks(event, tool, arguments)
+
     @filter.on_llm_tool_respond()
     async def heartbeat_receipt(self, event, tool, arguments, result):
+        self.settle_trade_tasks(event, tool, arguments, result)
         if getattr(tool, "mcp_server_name", None) == "fish-world":
             name = getattr(tool, "name", "")
             if name == "world_now" and (raw := heartbeat_scheduler.overview_text(result)):
@@ -885,6 +890,10 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
         if not any(event.get_extra(k) for k in ("cron_job","cron_payload","fishworld_manual_wake","dafeiyu_semantic_forgetting")):
             intent_offer=dict(binding=binding,key_hash=state["key_hash"],epoch=event.get_extra("dafeiyu_context_epoch"),
                 observed_at=offer["observed_at"],previous=state.get("world_intention"))
+            from .intentions import STOP_SHIFT
+            if not event.get_extra(MARKER) and STOP_SHIFT.fullmatch((getattr(event,"message_str","") or "").strip()):
+                await self.change_meal_shift(event,self.current_intention(event))
+                intent_offer["previous"] = state.get("world_intention")
             await self.remember_finished_step(event,intent_offer)
             intent_offer["previous"]=state.get("world_intention")
             event.set_extra("fishworld_intent_offer",intent_offer)

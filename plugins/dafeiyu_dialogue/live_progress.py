@@ -186,7 +186,7 @@ def conflicts(text, view, names=()):
                 if re.search(r"车上(?:没有|没|找不到)(?:座|位)|站着晃回来",part):
                     # A route receipt describes transport, not which seats are occupied.
                     return True
-                if view.get("waiting_for") or view.get("kind") != "trip" or re.search(r"等(?:公交|车|出租|地铁)|步行|准备出发|步行去", place):
+                if view.get("waiting_for") or view.get("before_boarding") or view.get("boarding_unverified") or view.get("kind") != "trip" or re.search(r"等(?:公交|车|出租|地铁)|步行|准备出发|步行去", place):
                     return True
                 if "骑" in part:
                     if "骑" not in place and not re.search(r"（(?:自行车|单车|电动车)）", place):

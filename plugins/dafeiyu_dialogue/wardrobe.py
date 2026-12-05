@@ -429,7 +429,20 @@ async def guard_draw(plugin,event,*,sending=False):
         if not fish_for(plugin, event, scope) or f.get("cancelled"):
             await finish_draw(plugin, event, False)
             return None, "拍照请求已更新。"
-        return camera_scene(plugin, event, f, current_look(f), names), ""
+        if not fresh(f.get("view"), now):
+            trip = transit_scene.departure_fallback(plugin,event,now)
+            if trip:
+                if not fresh(trip,now):
+                    event.set_extra("dafeiyu_photo_withheld",True)
+                    await finish_draw(plugin,event,False)
+                    return None,"这一程的取景位置还没核实，这张先不拍。"
+                f["view"] = trip
+        scene = camera_scene(plugin, event, f, current_look(f), names)
+        if scene.get("boarding_unverified"):
+            event.set_extra("dafeiyu_photo_withheld",True)
+            await finish_draw(plugin,event,False)
+            return None,"还没核实坐上了哪一段车，这张先等等。"
+        return scene, ""
     row=f.get("offer")
     if not row:
         return None,"这次照片的约定已失效。"
@@ -487,7 +500,8 @@ def camera_scene(plugin, event, flow, worn, names):
         place = re.sub(r"（[^（）]*）", "", place).partition("，")[0] + "（" + (leg or "等" + waiting) + "）"
     travel = view.get("kind") == "trip"
     return dict(worn, wardrobe_names=names, photo_place=place, waiting_for=waiting, travel=travel,
-                in_vehicle=bool(travel and not (leg or waiting) and transit_scene.VEHICLE.search(place)),
+                boarding_unverified=bool(view.get("boarding_unverified")),
+                in_vehicle=bool(travel and not (leg or waiting or view.get("boarding_unverified")) and transit_scene.VEHICLE.search(place)),
                 scene_only=flow.get("intent") == "scene")
 
 

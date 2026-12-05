@@ -15,6 +15,35 @@ EMPTY_OFFER = re.compile(r"^班上有活[：:]\s*(?:无|暂无|没有)[。.]?$")
 PROGRESS = re.compile(r"^(?:在做|同时)：(.+?)（(\d\d:\d\d) 下班[；;，,]\s*处理了\s*(\d+)\s*件活[，,]\s*没顾上\s*(\d+)\s*件")
 
 
+def meal_anchor(row):
+    anchor = (row or {}).get("after") or {}
+    if (row and row.get("source")=="私聊已说出口" and row.get("target")=={"tool":"world_do","id":"work"}
+            and anchor.get("place") and anchor.get("label","").startswith("吃")):
+        return anchor
+
+
+def started(raw):
+    return re.match(r"^好的[，。]\s*你在[^。，]{1,35}上了一班[（(]",raw)
+
+
+def overview(event):
+    from .world_activity import raw_text
+    snapshot = event.get_extra("fishworld_heartbeat_snapshot") or {}
+    return raw_text(snapshot.get("result")) or event.get_extra("dafeiyu_prefetched_world_now") or ""
+
+
+def can_start(raw, view, place):
+    if view.place != place or view.running:
+        return False
+    for line in raw.splitlines():
+        if line.startswith("身体：") and re.search(r"很累|困了|很困|筋疲力尽|不舒服|生病",line):
+            return False
+    offer = next((line for line in raw.splitlines() if line.startswith("打零工（world_do 填 work 上一班）：")), "")
+    capacity = re.search(r"同一时间招\s*(\d+)\s*个，现在\s*(\d+)\s*个在上班",offer)
+    quota = re.search(r"今天还能上\s*(\d+)\s*班",offer)
+    return bool(capacity and int(capacity[1])>int(capacity[2]) and quota and int(quota[1])>0)
+
+
 def signature(*parts):
     return sha256(repr(parts).encode()).hexdigest()
 

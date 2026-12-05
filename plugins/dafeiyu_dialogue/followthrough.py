@@ -92,6 +92,8 @@ async def attach(plugin,event,req):
             activities=[task["name"] for task in view.get("activities",[]) if task.get("name")]
             if activities:
                 photo["当前活动"]=activities
+            if view.get("leg"):
+                photo["拍摄时的行程"] = view["leg"]
             if view.get("waiting_for"):
                 photo["拍摄时的行程"] = transit_scene.waiting_text(view)
         packet["本次生活照"]=photo
@@ -143,6 +145,12 @@ async def tool_result(plugin,event,tool,args,result):
             f["facts"].pop("在做",None)
             f["observed"]=0
             f.pop("photo_lookup_at", None)
+            footer = re.fullmatch(r"—— 现在 (\d\d:\d\d) · 在([^\n]+?)(?: · .*)?",text.rstrip().splitlines()[-1])
+            if footer and "的路上" in footer[2]:
+                now = time.time()
+                stamp = transit_scene.clock_at(footer[1],now)
+                if stamp and 0 <= now-stamp.timestamp() <= 90:
+                    f["view"] = dict(time=stamp.isoformat(),kind="trip",text=footer[2],to=args.get("place"))
         f["change"]="出发 "+str(args.get("place",""))
         self_mood.record_action(event,tool.name,args,text)
     elif tool.name=="world_say" and args.get("text") and text and not re.search(r"失败|不能|无法|未发送",text[:100]):

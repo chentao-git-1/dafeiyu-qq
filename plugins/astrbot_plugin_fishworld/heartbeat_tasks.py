@@ -6,6 +6,7 @@ import re
 import time
 
 from astrbot.api import logger
+from dafeiyu.life import vehicle_trades
 
 from . import board, growth_actions, heartbeat_pace, wording_trial
 from .core import BEIJING, heartbeat_prompt, in_quiet_hours
@@ -78,6 +79,10 @@ def tool_receipt(tool, arguments, result):
     head = lines[0].strip()
     if not head or len(head) > 500 or head.startswith(("[E_", "错误", "Error")):
         return None
+    if name == "world_do" and vehicle_trades.receipt(arguments.get("id"), head):
+        return Receipt(head, "trade", arguments["id"])
+    if name == "world_do" and arguments.get("id") == "work" and re.match(r"^好的[，。]\s*你在[^。，]{1,35}上了一班[（(]",head):
+        return Receipt(head, "progress")
     if name == "world_say" and SPEECH.match(head):
         # A nearby recipient can hear an in-person utterance. A sent letter proves only delivery.
         in_person = head.startswith("已说出")
@@ -99,6 +104,9 @@ def proves_task(task, evidence, receipt):
         return False
     if evidence.strip() not in receipt.text or receipt.kind == "progress":
         return False
+    if receipt.kind == "trade":
+        trade = vehicle_trades.receipt(receipt.context, receipt.text)
+        return bool(trade and vehicle_trades.settles(task, trade))
     # The model picks the relevant task and quotes the observation. Also check the
     # stage locally: arrival alone cannot settle a meeting, purchase or delivery.
     if MEETING.search(task) and receipt.kind != "face":
@@ -159,6 +167,29 @@ class HeartbeatTasks:
     def _heartbeat_notes(self, binding):
         return HeartbeatNotes(self.path.parent, binding, self.store.data["key_hash"])
 
+    def capture_trade_tasks(self, event, tool, arguments):
+        if (getattr(tool, "mcp_server_name", None) != "fish-world" or tool.name != "world_do"
+                or not vehicle_trades.product(arguments.get("id")) or event.get_extra("fishworld_manual_test")
+                or event.get_extra("dafeiyu_semantic_forgetting") or self.store is None or self.store.data.get("paused")):
+            return
+        scope = self.follow_scope(event)
+        if scope:
+            notes = self._heartbeat_notes(self.store.data["binding"])
+            event.set_extra("fishworld_trade_tasks", (scope, event.get_extra("dafeiyu_context_epoch"), notes, notes.pending()))
+
+    def settle_trade_tasks(self, event, tool, args, result):
+        offered = event.get_extra("fishworld_trade_tasks")
+        if not offered or event.get_extra("dafeiyu_semantic_forgetting") or self.store.data.get("paused"):
+            return
+        scope, epoch, notes, tasks = offered
+        if scope != self.follow_scope(event) or epoch != event.get_extra("dafeiyu_context_epoch"):
+            return
+        receipt = tool_receipt(tool, args, result)
+        if receipt and receipt.kind == "trade":
+            for task in tasks:
+                if proves_task(task["text"], receipt.text, receipt):
+                    notes.complete(task["id"], task["text"])
+
     def heartbeat_prompt_for(self, binding, now, cfg):
         notes = self._heartbeat_notes(binding)
         tasks = notes.pending()
@@ -192,6 +223,7 @@ class HeartbeatTasks:
 
     def heartbeat_prepare(self, event, result, now, cfg, *, tasks):
         binding = self.store.data["binding"]
+        event.set_extra("fishworld_due_p0", any(t["priority"]=="P0" and (t.get("due") is None or t["due"]<=now) for t in tasks))
         turn = HeartbeatTurn(self._heartbeat_notes(binding), (binding["umo"], self.store.data["key_hash"]),
                              event.get_extra("fishworld_wake_id"), {r["id"]: r["text"] for r in tasks},
                              p0_keys=[r["p0_key"] for r in tasks if "p0_key" in r],
@@ -295,8 +327,9 @@ class HeartbeatTasks:
                       or (tool.name == "world_do" and arguments.get("id"))):
                     turn.free_to_browse = False
             receipt = tool_receipt(tool, arguments, result)
-            if receipt and receipt.kind in ("progress", "arrive", "done"):
+            if receipt and receipt.kind in ("progress", "arrive", "done", "trade"):
                 turn.last_action = receipt.kind
+                event.set_extra("fishworld_confirmed_progress",True)
             if receipt and receipt not in turn.receipts:
                 turn.receipts.append(receipt)
 
