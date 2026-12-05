@@ -49,6 +49,9 @@ class ExchangeStore:
                 human TEXT NOT NULL,reply TEXT NOT NULL,at REAL NOT NULL,UNIQUE(qq,origin,message_id));
                 CREATE INDEX IF NOT EXISTS exchange_scope ON exchanges(qq,origin,at);
                 CREATE TABLE IF NOT EXISTS exchange_cleanup(id INTEGER PRIMARY KEY,at REAL,removed INTEGER);''')
+            db.execute('BEGIN IMMEDIATE')
+            if 'confirmed' not in {r[1] for r in db.execute('PRAGMA table_info(exchanges)')}:
+                db.execute('ALTER TABLE exchanges ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0')
         self.path.chmod(0o600)
         self._last_prune=None
         self.prune(force=True)
@@ -69,7 +72,7 @@ class ExchangeStore:
     def cleanup_status(self):
         with self.connect() as db:row=db.execute('SELECT at,removed FROM exchange_cleanup WHERE id=1').fetchone()
         return {'last_cleanup_at':row['at'] if row else None,'last_cleanup_removed':row['removed'] if row else 0}
-    def record(self,qq,origin,mid,human,reply,append=False,observed_at=None):
+    def record(self,qq,origin,mid,human,reply,append=False,observed_at=None,*,confirmed=False):
         if observed_at is not None and observed_at<privacy_time(self.path,origin):return False
         self.prune()
         if (not mid or not human.strip() or not reply.strip() or len(human)>1200 or len(reply)>1200
@@ -77,16 +80,21 @@ class ExchangeStore:
                 or forget_request(human) is not None):
             return False
         with self.connect() as db:
-            previous=db.execute('SELECT reply FROM exchanges WHERE qq=? AND origin=? AND message_id=?',(str(qq),str(origin),str(mid))).fetchone()
+            db.execute('BEGIN IMMEDIATE')
+            previous=db.execute('SELECT reply,confirmed FROM exchanges WHERE qq=? AND origin=? AND message_id=?',(str(qq),str(origin),str(mid))).fetchone()
             if append and previous:
                 old=previous['reply']
+                if confirmed and reply==old and not previous['confirmed']:
+                    db.execute('UPDATE exchanges SET confirmed=1 WHERE qq=? AND origin=? AND message_id=?',
+                               (str(qq),str(origin),str(mid)))
                 joined=reply if old in reply else old if reply in old else old+'\n'+reply
                 if len(joined)<=1200 and joined!=old:
-                    db.execute('UPDATE exchanges SET reply=? WHERE qq=? AND origin=? AND message_id=?',(joined,str(qq),str(origin),str(mid)))
+                    db.execute('UPDATE exchanges SET reply=?,confirmed=? WHERE qq=? AND origin=? AND message_id=?',
+                               (joined,int(confirmed and (previous['confirmed'] or joined==reply)),str(qq),str(origin),str(mid)))
                     return True
                 return False
-            added=db.execute('INSERT OR IGNORE INTO exchanges(qq,origin,message_id,human,reply,at) VALUES(?,?,?,?,?,?)',
-                (str(qq),str(origin),str(mid),human,reply,self.clock())).rowcount
+            added=db.execute('INSERT OR IGNORE INTO exchanges(qq,origin,message_id,human,reply,at,confirmed) VALUES(?,?,?,?,?,?,?)',
+                (str(qq),str(origin),str(mid),human,reply,self.clock(),int(confirmed))).rowcount
             db.execute('DELETE FROM exchanges WHERE at<?',(self.clock()-30*86400,))
             db.execute('DELETE FROM exchanges WHERE qq=? AND id NOT IN (SELECT id FROM exchanges WHERE qq=? ORDER BY at DESC,id DESC LIMIT 100)',(str(qq),str(qq)))
             db.execute('DELETE FROM exchanges WHERE id NOT IN (SELECT id FROM exchanges ORDER BY at DESC,id DESC LIMIT 2000)')

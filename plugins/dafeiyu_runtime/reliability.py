@@ -323,6 +323,9 @@ class ReplyReliability:
                 await self._notice(event, system_notice('reply', dict(status='failed', retry=False)))
         finally:
             self.stats["active"] -= 1
+            flush = event.get_extra('dafeiyu_flush_experience')
+            if flush is not None:
+                await flush()
 
     async def close(self):
         tasks = list(self.tasks)

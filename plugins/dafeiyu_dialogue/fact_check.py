@@ -11,6 +11,7 @@ import time
 from astrbot.api import logger
 from astrbot.core.agent.run_context import ContextWrapper
 
+from .experience import tool_started
 from . import live_progress as progress, peer_history as peers
 from . import action_continuity, old_quotes, personal_actions, shop_followup, transit_scene
 from .route_receipts import ROUTE, current_route, fish_tool
@@ -72,6 +73,7 @@ async def read(plugin, event, check, name, args):
     if name == "world_history" and "fish" in args:
         plugin.review_stats["peer_history_reads"] += 1
     try:
+        tool_started(event)
         value = await asyncio.wait_for(tool.call(ContextWrapper(context=None, tool_call_timeout=4), **args), 4.5)
     except Exception as exc:
         logger.info("[world-check] %s unavailable (%s)", name, type(exc).__name__)
