@@ -75,6 +75,8 @@ PHOTO_SUBJECT = re.compile(r"拍|照片|合影|入镜|出镜|镜头|肖像")
 
 
 def progress_query(text, previous):
+    if re.search(r"店员|售货员|柜台|退换|换货", text) and not PHOTO_SUBJECT.search(text):
+        return False
     if ASK_ONLY.fullmatch(text) or GENERIC.fullmatch(text):
         return bool(PHOTO_SUBJECT.search(previous))
     return bool(PROGRESS.search(text))

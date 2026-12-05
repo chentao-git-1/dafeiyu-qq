@@ -14,7 +14,6 @@ from . import action_continuity, personal_actions, shop_followup, transit_scene
 from .route_receipts import ROUTE, current_route, fish_tool
 from .world_activity import FLOW, add_packet, raw_text
 from .world_observation import SHANGHAI, binding_scope
-from .world_receipts import ledger_for
 
 
 KEY = "dafeiyu_private_fact_check"
@@ -280,21 +279,8 @@ def observe(plugin, event, tool, args, result):
     check = event.get_extra(KEY)
     if not check or getattr(tool, "mcp_server_name", None) != "fish-world" or not bound(plugin,event,check):
         return
-    shop = check.get("shop") or {}
-    if (shop.get("kind") == "exchange" and tool.name == "world_do" and (args or {}).get("id") in shop["options"]
-            and not failed(result) and not action_continuity.is_local(result)):
-        head = raw_text(result).partition("\n")[0].removeprefix("好的，")
-        if (head.startswith(("店员", "柜员", "售货员")) or
-                head.startswith(("你", "已")) and re.search(r"问了|问过|问到|办[好完]|退了|退回|换了|换成|换好|答复", head)):
-            shop["answer"] = ("我" + head[1:] if head.startswith("你") else head)[:200]
-            ledger_for(plugin).counter_reply(plugin.context, event, shop["place"], time.time(), shop["answer"])
-    elif shop.get("kind") == "exchange" and tool.name == "world_now" and not failed(result):
-        menu = shop_followup.exchange_options(raw_text(result))
-        if menu["place"]:
-            if menu["place"] != shop["place"]:
-                shop.pop("answer", None)
-            shop.update(menu)
-
+    if check.get("shop") and not failed(result) and not action_continuity.is_local(result):
+        shop_followup.observe(plugin, event, check["shop"], tool.name, args or {}, raw_text(result))
     if check.get("personal") and not failed(result):
         personal_actions.observe(check["personal"], tool.name, args or {}, raw_text(result))
     if tool.name in ("world_go", "world_do", "world_update"):

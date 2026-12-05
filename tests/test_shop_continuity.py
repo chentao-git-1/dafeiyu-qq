@@ -87,6 +87,10 @@ class Shop(ContinuityRig, IsolatedAsyncioTestCase):
         e, req = await native.prepare(app, world, "买了吗")
         await fact_check.prepare(app, e, req, {"text":"买了吗","previous_text":"薄外套还没挑好吗"})
         self.assertNotIn("买了", await fact_check.wording(app, e, "买了毛衣。"))
+        tool = native.NS(name="world_do", mcp_server_name="fish-world")
+        receipt = "你买了 1 件薄外套，花了 60 贝，还剩 118 贝。\n—— 现在 20:46 · 在" + STORE
+        fact_check.observe(app, e, tool, {"id":"wear-coat"}, native.result(receipt))
+        self.assertIn("60 贝", await fact_check.wording(app, e, "还没买"))
 
     async def test_question_about_shop_counter_does_not_reopen_old_photo_tasks(self):
         app, _, world = native.app(Path(self.temp.name))
@@ -95,7 +99,8 @@ class Shop(ContinuityRig, IsolatedAsyncioTestCase):
             e = native.Event(text)
             await handovers.begin(app, e, {"text":text})
         world.now = lambda: self.snapshot(place=STORE)
-        for text, previous in (("还能换吗？", "砖红这件毛衣已经有了"), ("问了吗", "去柜台问问能不能换色")):
+        for text, previous in (("还能换吗？", "砖红这件毛衣已经有了"), ("问了吗", "去柜台问问能不能换色"),
+                               ("你问过店员了没？", "我去柜台问问换色")):
             e, req = await native.prepare(app, world, text)
             source = {"text":text, "previous_text":previous}
             await handovers.begin(app, e, source)

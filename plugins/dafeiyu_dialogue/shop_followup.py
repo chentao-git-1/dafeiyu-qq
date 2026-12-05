@@ -12,9 +12,10 @@ from .purchase_evidence import BARE_BUY, CHECK, prepare_purchase
 from .route_receipts import fish_tool
 from .world_observation import SHANGHAI, personal_fields
 from .world_receipts import ledger_for
-from .world_expenses import PURCHASE
+from .world_expenses import PURCHASE, read as expenses_from
 
 EXCHANGE = re.compile(r"退换|退货|换货|换色|换.{0,5}颜色|换(?:成|件|个)别的色|能(?:不?能)?换[啊吗么嘛？?]|还能换|能退[吗么嘛？?]")
+CLERK_QUERY = re.compile(r"(?:问(?:过|了)?(?:柜台|店员|售货员).{0,3}(?:没|吗)|(?:柜台|店员|售货员)(?:那边)?怎么说)")
 CHASE = re.compile(r"(?:你|那|所以|都|去|到底|柜台|店员)*(?:问(?:过|完|好)?了?[吗没嘛么]|怎么样了|有结果了?[吗没]|然后呢|所以呢|[？?]+)[有了啊呀呢？?。！!\s]*")
 ACK = re.compile(r"(?:嗯+|哦+|好[的吧呀]?|行[吧呀]?|知道了|买了吗|问了吗|怎么样了|[？?]+)[呀啊呢吧？?。！!\s]*")
 GOODS = re.compile(r"买|挑|逛店|衣服|衣架|衣柜|毛衣|外套|手套|围巾|裤子|服装店|柜台|店员|报账|退换")
@@ -28,7 +29,7 @@ def question(human):
         return ""
     if BARE_BUY.fullmatch(human):
         return "purchase"
-    if EXCHANGE.search(human) or CHASE.fullmatch(human):
+    if EXCHANGE.search(human) or CLERK_QUERY.search(human) or CHASE.fullmatch(human):
         return "exchange"
     return ""
 
@@ -82,7 +83,7 @@ async def prepare(plugin, event, req, check, source, read):
         return None
     topic = await asyncio.to_thread(recent_topic, plugin, event, source, check)
     if kind == "exchange" and not (EXCHANGE.search(human) and GOODS.search(human + topic) or
-                                   CHASE.fullmatch(human) and (EXCHANGE.search(topic) or DESK.search(topic))):
+                                   (CHASE.fullmatch(human) or CLERK_QUERY.search(human)) and (EXCHANGE.search(topic) or DESK.search(topic))):
         return None
     previous = str(source.get("previous_text") or "").strip()
     if kind == "purchase" and HISTORY.search(previous) and not topic:
@@ -106,10 +107,8 @@ async def prepare(plugin, event, req, check, source, read):
                 for item in history.get("items", [])[:3]:
                     paid.append((item, None))
         targets = set(APPAREL.findall(human + " " + topic))
-        if len(targets) == 1:
-            target = targets.pop()
-            paid = [(item, price) for item, price in paid if target in item]
-        return {"kind": kind, "place": place, "paid": paid[:3]}
+        target = targets.pop() if len(targets) == 1 else ""
+        return {"kind": kind, "place": place, "target": target, "paid": [p for p in paid if target in p[0]][:3]}
     shop = exchange_options(raw)
     if shop["place"] and CHASE.fullmatch(human):
         reply = ledger_for(plugin).counter_reply(plugin.context, event, shop["place"], time.time())
@@ -125,6 +124,29 @@ def exchange_options(raw):
                for code, unavailable in codes.items() if not unavailable} if menu else {}
     desks = sorted(room for room in menu.local_places if DESK.search(room)) if menu else []
     return {"kind": "exchange", "place": place, "options": options, "desks": desks}
+
+
+def observe(plugin, event, shop, tool, args, raw):
+    if shop["kind"] == "purchase":
+        if tool == "world_do" and (item := PURCHASE.match(raw)):
+            for row in expenses_from(tool, args, raw, time.time()):
+                name = item[1].strip()
+                if row.place == shop["place"] and shop["target"] in name:
+                    paid = (name, row.amount)
+                    shop["paid"] = [paid, *(p for p in shop["paid"] if p != paid)][:3]
+        return
+    if tool == "world_now":
+        menu = exchange_options(raw)
+        if menu["place"]:
+            if menu["place"] != shop["place"]:
+                shop.pop("answer", None)
+            shop.update(menu)
+    elif tool == "world_do" and args.get("id") in shop["options"]:
+        head = raw.partition("\n")[0].removeprefix("好的，")
+        if (head.startswith(("店员", "柜员", "售货员")) or
+                head.startswith(("你", "已")) and re.search(r"问了|问过|问到|办[好完]|退了|退回|换了|换成|换好|答复", head)):
+            shop["answer"] = ("我" + head[1:] if head.startswith("你") else head)[:200]
+            ledger_for(plugin).counter_reply(plugin.context, event, shop["place"], time.time(), shop["answer"])
 
 
 def wording(shop, draft):
