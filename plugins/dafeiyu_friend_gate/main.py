@@ -36,7 +36,7 @@ def social_can_notify(uid):
         return True
 
 
-from dafeiyu.runtime.atomic import write_json_atomic
+from dafeiyu.runtime.atomic import write_json_atomic, write_text_atomic
 from dafeiyu.social.contact_policy import friend_allowed
 
 
@@ -56,6 +56,13 @@ class FriendGate(Star):
 
     def save(self):
         write_json_atomic(self.path, self.state)
+
+    async def _save_async(self):
+        if type(self).save is not FriendGate.save or 'save' in vars(self):
+            self.save()
+            return
+        payload = json.dumps(self.state, ensure_ascii=False, indent=2)
+        await asyncio.to_thread(write_text_atomic, self.path, payload)
 
     async def initialize(self):
         self.attach()
@@ -154,12 +161,12 @@ class FriendGate(Star):
         if not self.state.get('welcome_baseline_initialized'):
             known.update({uid: time.time() for uid in users})
             self.state['welcome_baseline_initialized'] = True
-            self.save()
+            await self._save_async()
             return
         for uid in users - set(known):
             known[uid] = time.time()
             welcomes.setdefault(uid, {'status': 'queued', 'observed_at': time.time()})
-        self.save()
+        await self._save_async()
         queued = [uid for uid in sorted(welcomes) if uid in users and welcomes[uid]['status'] == 'queued']
         if not queued:
             return
@@ -173,12 +180,12 @@ class FriendGate(Star):
             preference = social_profile(uid)
             if not preference['proactive']:
                 row.update({'status':'skipped_preference','updated_at':time.time()})
-                self.save()
+                await self._save_async()
                 continue
             if not social_can_notify(uid):
                 continue
             row['status'] = 'sending'
-            self.save()
+            await self._save_async()
             try:
                 message = ([{'type':'text','data':{'text':'你好呀，我是听澜，很高兴认识你～'}}]
                            if preference['voice'] == 'text' else
@@ -190,7 +197,7 @@ class FriendGate(Star):
                 row.update({'status': 'unknown', 'error_type': type(error).__name__, 'updated_at': time.time()})
             else:
                 row.update({'status': 'sent', 'message_id': result['message_id'], 'sent_at': time.time()})
-            self.save()
+            await self._save_async()
             if index == 0 and len(queued) > 1:
                 await asyncio.sleep(2)
 
@@ -241,7 +248,7 @@ class FriendGate(Star):
                     for item in oldest[:len(oldest) - 512]:
                         if self.state['requests'][item]['status'] != 'approving':
                             self.state['requests'].pop(item)
-                self.save()
+                await self._save_async()
                 if self.can_approve(uid):
                     await self.approve_for(uid)
         except Exception as error:
@@ -259,7 +266,7 @@ class FriendGate(Star):
                 if row['qq'] == uid and row['status'] in ('pending', 'approving', 'unknown'):
                     row['status'] = 'already_friend'
                     row.pop('flag', None)
-            self.save()
+            await self._save_async()
             await self.sync_whitelist({uid})
             return '对方已经是好友。'
         pending = [row for row in self.state['requests'].values() if row['qq'] == uid and row['status'] == 'pending']
@@ -270,13 +277,13 @@ class FriendGate(Star):
         if not self.can_approve(uid):
             return '当前策略未放行这位联系人。'
         row['status'] = 'approving'
-        self.save()
+        await self._save_async()
         try:
             await asyncio.wait_for(self.bot.set_friend_add_request(flag=row['flag'], approve=True, remark=''), timeout=25)
         except Exception as error:
             row['status'] = 'unknown'
             row['error_type'] = type(error).__name__
-            self.save()
+            await self._save_async()
             return '处理结果不明，已避免重复提交，请在QQ里核对。'
         for other in self.state['requests'].values():
             if other['qq'] == uid and other['status'] == 'pending':
@@ -285,7 +292,7 @@ class FriendGate(Star):
         row['status'] = 'approved'
         row['processed_at'] = time.time()
         row.pop('flag', None)
-        self.save()
+        await self._save_async()
         await self.sync_whitelist({uid})
         return 'QQ接口已确认通过好友申请。'
 
@@ -312,11 +319,11 @@ class FriendGate(Star):
             if action == 'remove':
                 self.state['allowed'].pop(qq, None)
                 self.state.setdefault('denied', {})[qq] = {'authorized_by': OWNER, 'denied_at': time.time()}
-                self.save()
+                await self._save_async()
                 return '已取消QQ ' + qq + '的自动通过资格；现有好友关系和聊天白名单不变。'
             self.state.setdefault('denied', {}).pop(qq, None)
             self.state['allowed'][qq] = {'authorized_by': OWNER, 'allowed_at': time.time()}
-            self.save()
+            await self._save_async()
             try:
                 result = await self.approve_for(qq)
             except Exception:

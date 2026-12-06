@@ -66,7 +66,7 @@ class PrivateOutbound:
             receipt = await original(action, **params)
             if capture:
                 try:
-                    if self.store.record(target, outgoing_text(params.get('message')), receipt, conversation, 'interim' if interim else 'private_api'):
+                    if await asyncio.to_thread(self.store.record, target, outgoing_text(params.get('message')), receipt, conversation, 'interim' if interim else 'private_api'):
                         self.stats['recorded'] += 1
                 except Exception as error:
                     self.stats['record_failures'] += 1
@@ -83,14 +83,15 @@ class PrivateOutbound:
             return
         try:
             from dafeiyu.balance.reply_context import notice_records, latest_notice
-            state = json.loads(path.read_text(encoding='utf-8-sig'))
+            state = json.loads(await asyncio.to_thread(path.read_text, encoding='utf-8-sig'))
             now = time.time()
             for qq in {r['qq'] for r in notice_records(state, None, now)}:
                 if not self.allowed(qq):
                     continue
                 row = latest_notice(state, qq, now)
                 if row:
-                    self.store.record(qq, row['text'], {'message_id': row['id']}, await self.cid(qq), 'balance_legacy', row['at'])
+                    cid = await self.cid(qq)
+                    await asyncio.to_thread(self.store.record, qq, row['text'], {'message_id': row['id']}, cid, 'balance_legacy', row['at'])
         except Exception as error:
             self.stats['record_failures'] += 1
             LOG.warning('Legacy private history not imported: %s', type(error).__name__)
@@ -123,22 +124,24 @@ class PrivateOutbound:
         from dafeiyu.memory.exchanges import forget_spec
         forgetting = forget_spec(human)
         if forgetting and not event.get_extra('jingjing_outbound_forgotten', False):
-            self.store.forget(uid, None if forgetting['across'] else conversation,
-                              forgetting.get('query', ''), forgetting['mode'] == 'latest')
+            await asyncio.to_thread(
+                self.store.forget, uid, None if forgetting['across'] else conversation,
+                forgetting.get('query', ''), forgetting['mode'] == 'latest'
+            )
             event.set_extra('jingjing_outbound_forgotten', True)
         if forgetting:
             event.set_extra('jingjing_outbound_managed', True)
             return
-        rows = self.store.recent(uid, conversation, stamp)
+        rows = await asyncio.to_thread(self.store.recent, uid, conversation, stamp)
         event.set_extra('dafeiyu_confirmed_outgoing',rows)
-        event.set_extra('jingjing_outbound_managed', self.store.manages_peer(uid))
+        event.set_extra('jingjing_outbound_managed', await asyncio.to_thread(self.store.manages_peer, uid))
         history = event.get_extra('jingjing_actual_chat', []) or []
         for row in rows:
             contexts, added = bridge(getattr(req, 'contexts', None), row, history)
             if added:
                 req.contexts = contexts
                 self.stats['history_added'] += 1
-            self.store.bind(uid, row['id'], conversation)
+            await asyncio.to_thread(self.store.bind, uid, row['id'], conversation)
         if rows and not event.get_extra('dafeiyu_generation_contract',False):
             parts.append(TextPart(text=reply_note(rows, human, history)))
 

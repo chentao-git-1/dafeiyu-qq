@@ -57,6 +57,7 @@ class UXGuard(Star):
         self.path = Path(get_astrbot_data_path()) / "plugin_data/dafeiyu_ux_guard/guard.db"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._conn() as con:
+            con.execute("PRAGMA journal_mode=WAL")
             con.execute(
                 "CREATE TABLE IF NOT EXISTS replies("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, umo TEXT, text TEXT, ts REAL)"
@@ -68,7 +69,6 @@ class UXGuard(Star):
     @contextmanager
     def _conn(self):
         with closing(sqlite3.connect(self.path, timeout=10)) as con, con:
-            con.execute("PRAGMA journal_mode=WAL")
             yield con
 
     def _recent(self, umo: str, limit: int = 3):
@@ -160,7 +160,7 @@ class UXGuard(Star):
                 or event.get_extra("dafeiyu_dialogue_tool_evidence") or event.get_extra("jingjing_any_tool")):
             return text
         try:
-            recent = self._recent(event.unified_msg_origin)
+            recent = await asyncio.to_thread(self._recent, event.unified_msg_origin)
             if not recent or self._similarity(text, recent) < SIMILAR:
                 return text
             provider = await self.context.get_using_provider_async(event.unified_msg_origin)
@@ -186,7 +186,7 @@ class UXGuard(Star):
         if not event.is_private_chat():
             return
         umo = event.unified_msg_origin
-        recent = self._recent(umo)
+        recent = await asyncio.to_thread(self._recent, umo)
         request.system_prompt = (request.system_prompt or "") + STYLE
         if recent:
             data = json.dumps(recent, ensure_ascii=False)
@@ -275,4 +275,4 @@ class UXGuard(Star):
             if new != text:
                 self._sync_history(run_context, text, new)
                 response.completion_text = text = new
-        self._save(event.unified_msg_origin, text)
+        await asyncio.to_thread(self._save, event.unified_msg_origin, text)

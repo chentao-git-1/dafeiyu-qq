@@ -1,11 +1,12 @@
 """An immediate intention shares the plan lifecycle but never schedules a wake."""
+import asyncio
 import hashlib
 import math
 import re
 import time
 from datetime import datetime
 
-from .core import BEIJING, day_at
+from .core import BEIJING, StateStore, day_at
 
 WINDOW=86400  # The existing event-plan default horizon for an undated intention.
 REPORTED=re.compile(r"[“”「」]|(?:听说|据说)|[^，,；;]{1,20}(?:说|问|提到|告诉我)[，,:：]")
@@ -165,6 +166,20 @@ def native_started(target,name,args,text):
 
 
 class Intentions:
+    async def _save_async(self):
+        default_save = getattr(type(self), "_default_save", None)
+        if (default_save is None or getattr(type(self), "_save", None) is not default_save
+                or "_save" in vars(self) or type(self.store).save is not StateStore.save
+                or "save" in vars(self.store)):
+            self._save()
+            return
+        try:
+            payload = self.store.serialize()
+            await asyncio.to_thread(self.store.write_serialized, payload)
+        except (OSError, ValueError, TypeError):
+            self.storage_error = True
+            raise RuntimeError("状态写入失败，已停止投递，请检查磁盘权限并重载插件") from None
+
     def intention_view(self,event,step):
         row=self.current_intention(event)
         return decision(row,step) if row else None
@@ -268,7 +283,8 @@ class Intentions:
                     or event.get_extra("dafeiyu_context_epoch")!=offer["epoch"]
                     or state.get("world_intention")!=offer["previous"]):return
             state["world_intention"]=new
-            try:self._save()
+            try:
+                await self._save_async()
             except Exception:
                 state["world_intention"]=offer["previous"]
                 raise

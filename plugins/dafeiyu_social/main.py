@@ -23,6 +23,7 @@ from dafeiyu.dialogue.action_facts import record_action
 from data.plugins.dafeiyu_runtime.natural_output import notification_text
 
 QUOTED = re.compile(r'```.*?```|`[^`]*`|“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"',re.S)
+PREFERENCES_BLOCK = re.compile(r'\n?<!-- BEGIN_DAFEIYU_PREFERENCES -->\n.*?\n<!-- END_DAFEIYU_PREFERENCES -->', re.S)
 
 
 def setting_change(text):
@@ -240,10 +241,15 @@ class DafeiyuSocial(Star):
     @filter.on_llm_request(priority=100000)
     async def preference_context(self,event,request):
         if event.get_platform_id()!='dafeiyu-qq':return
-        p=self.db.profile(str(event.get_sender_id()))
-        request.system_prompt=(request.system_prompt or '')+'\n【当前真实发言者的聊天偏好】'+profile_text(p)+'。这些设置只属于当前 QQ，不能套给其他人。'
-        if p['memes']=='off':request.system_prompt+=' 本轮用正常文字表达，不用自动表情标签代替回答。'
-        if not p['proactive']:request.system_prompt+=' 本人已关闭主动消息，不创建自动关心回访；本人明确安排的定时提醒照常处理。'
+        p=await asyncio.to_thread(self.db.profile, str(event.get_sender_id()))
+        block='【当前真实发言者的聊天偏好】'+profile_text(p)+'。这些设置只属于当前 QQ，不能套给其他人。'
+        if p['memes']=='off':block+=' 本轮用正常文字表达，不用自动表情标签代替回答。'
+        if not p['proactive']:block+=' 本人已关闭主动消息，不创建自动关心回访；本人明确安排的定时提醒照常处理。'
+        prompt=PREFERENCES_BLOCK.sub('', request.system_prompt or '')
+        if event.get_extra('dafeiyu_generation_contract', False):
+            request.system_prompt=prompt+'\n<!-- BEGIN_DAFEIYU_PREFERENCES -->\n'+block+'\n<!-- END_DAFEIYU_PREFERENCES -->'
+        else:
+            request.system_prompt=prompt+'\n'+block
 
     @filter.on_decorating_result(priority=99998)
     async def filter_automatic_memes(self,event):
@@ -251,8 +257,9 @@ class DafeiyuSocial(Star):
         automatic=event.get_extra('dafeiyu_automatic_meme_components',[]) or []
         pending=event.get_extra('meme_manager_pending_images',[]) or []
         if not automatic and not pending:return
-        p=self.db.profile(str(event.get_sender_id()))
-        if self.db.allow_meme(str(event.get_sender_id()),p['memes']):return
+        uid=str(event.get_sender_id())
+        p=await asyncio.to_thread(self.db.profile, uid)
+        if await asyncio.to_thread(self.db.allow_meme, uid, p['memes']):return
         result=event.get_result()
         if result:
             result.chain=[part for part in result.chain if not any(part is image for image in automatic)]
@@ -273,7 +280,7 @@ class DafeiyuSocial(Star):
         if not match:return
         uid=match[1]
         own=uid==str(event.get_sender_id()) and self.real_event(event)
-        p=self.db.profile(uid)
+        p=await asyncio.to_thread(self.db.profile, uid)
         payload=event.get_extra('cron_payload',{}) or {}
         explicit_reminder=payload.get('dafeiyu_companion') and payload.get('dafeiyu_kind')=='reminder'
         if not own and not explicit_reminder and not can_notify_profile(p,time.time()):

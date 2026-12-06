@@ -1,10 +1,12 @@
 """Small durable records scoped to the fish and the bound private conversation."""
+import asyncio
 import copy
 from dataclasses import dataclass
 import math
 import re
 import time
 
+from .core import StateStore
 from .self_mood import apply_feelings, audience, mood_view, number
 from . import mood_history
 from .intentions import Intentions
@@ -104,12 +106,34 @@ class Followthrough(Intentions):
             if not scope or self.mood_scope(event)!=scope:
                 event.set_extra("dafeiyu_mood_write_result","scope_changed")
                 return False
-            status, count = self._store_feelings(scope, event.unified_msg_origin, turn, changes, time.time())
+            status, count = await self._store_feelings_async(scope, event.unified_msg_origin, turn, changes, time.time())
             if not count:
                 event.set_extra("dafeiyu_mood_write_result", status)
                 return False
             event.set_extra("dafeiyu_mood_accepted", count)
             return True
+
+    async def _store_feelings_async(self, scope, origin, turn, changes, now):
+        if type(self.store).save is not StateStore.save or "save" in vars(self.store):
+            return self._store_feelings(scope, origin, turn, changes, now)
+        old = self.store.data.get("self_mood")
+        accepted = []
+        new = apply_feelings(old, turn, changes, now, audience(origin), accepted=accepted)
+        if new is None:
+            seen = (old or {}).get("seen", [])
+            duplicate = any(t == turn for _, t, _ in seen) or bool(changes) and all(
+                isinstance(c, dict) and any(s == c.get("source") for _, _, s in seen) for c in changes)
+            return ("duplicate" if duplicate else "rejected"), 0
+        previous = self.store.data.get("mood_journal")
+        journal = mood_history.append(previous, scope, old, new, accepted, now)
+        self.store.data.update(self_mood=new, mood_journal=journal)
+        try:
+            payload = self.store.serialize()
+            await asyncio.to_thread(self.store.write_serialized, payload)
+        except Exception:
+            self.store.data.update(self_mood=old, mood_journal=previous)
+            raise
+        return "updated", len(accepted)
 
     def _store_feelings(self, scope, origin, turn, changes, now):
         """Commit the mood and its journal together under the caller's binding lock."""
@@ -171,7 +195,7 @@ class Followthrough(Intentions):
             turn = audience("reply-wait-turn:" + source)
             changes = [{"source": source, "at": now, "tone": tone, "strength": strength,
                         "delta": REPLY_WAIT_POLARITY[tone] * strength, "span": "短"}]
-            _, count = self._store_feelings((origin, current.key_hash), origin, turn, changes, now)
+            _, count = await self._store_feelings_async((origin, current.key_hash), origin, turn, changes, now)
             return bool(count)
 
     def owner_mood_history(self, scope, cutoff=0):
@@ -193,7 +217,7 @@ class Followthrough(Intentions):
                 return True
             self.store.data["outfit_photo"]=copy.deepcopy(new)
             try:
-                self._save()
+                await self._save_async()
             except Exception:
                 self.store.data["outfit_photo"]=expected
                 raise
@@ -210,7 +234,7 @@ class Followthrough(Intentions):
                 return
             self.store.data["world_shares"]=[*old[-5:],row]
             try:
-                self._save()
+                await self._save_async()
             except Exception:
                 self.store.data["world_shares"]=old
                 raise

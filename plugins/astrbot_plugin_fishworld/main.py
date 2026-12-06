@@ -202,6 +202,8 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             self.storage_error = True
             raise RuntimeError("状态写入失败，已停止投递，请检查磁盘权限并重载插件") from None
 
+    _default_save = _save
+
     async def _loop(self):
         while True:
             try:
@@ -229,7 +231,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             if busy and now - busy["started"] >= cfg["busy_timeout_seconds"]:
                 state["busy"] = None
                 state["last_delivery"] = "上次唤醒等待超时，执行结果未知；不会自动重试该批事件"
-                self._save()
+                await self._save_async()
             binding = state["binding"] if cfg["enabled"] and not state["paused"] else None
             self.mcp_recovery.tick(self.context, binding.get("umo") if binding else None)
             if not binding:
@@ -253,7 +255,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
             if disabled or plans != state["world_plans"]:
                 self.store.consume(disabled)
                 state["world_plans"] = plans
-                self._save()
+                await self._save_async()
             if time.time() >= self.next_delivery or heartbeat_scheduler.active(cfg, state):
                 await self._deliver(cfg, time.time())
 
@@ -579,7 +581,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                 raise RuntimeError("绑定的平台不存在")
             self.store.consume(notify)
             state["last_delivery"] = "普通 QQ 提醒已发送"
-            self._save()
+            await self._save_async()
         if agent or due or idle:
             batch = list({row["id"]: row for row in (*agent, *signals)}.values())
             self._dispatch(cfg, now, batch, idle=idle, due=due, missed=missed)
@@ -652,7 +654,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                     self.store.data["last_delivery"] = (
                         "模型已开始处理，使用此会话原有的人格、历史和工具配置"
                     )
-                    self._save()
+                    await self._save_async()
 
     @filter.on_llm_request(priority=-sys.maxsize - 101)
     async def heartbeat_admit(self, event, request):
@@ -793,7 +795,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                     self.store.data["last_delivery"] = (
                         "模型已返回最终响应（世界操作是否成功以工具结果为准）"
                     )
-                    self._save()
+                    await self._save_async()
 
     @filter.on_using_llm_tool()
     async def before_trade(self, event, tool, arguments):
@@ -847,7 +849,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                 state = self.store.data
                 state["busy"] = None
                 state["last_delivery"] = "心跳模型轮次已结束" if valid else "本轮未取得有效答复，未确认的输入保留"
-                self._save()
+                await self._save_async()
 
     @filter.on_decorating_result(priority=sys.maxsize)
     async def quiet_background_result(self,event):
@@ -941,7 +943,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                 if not event.get_extra(MARKER) and has_world_activity(evidence):
                     state["world_active_day"] = day_at(now)
                 if state["world_plans"] != previous or state["world_active_day"] != activity_day:
-                    self._save()
+                    await self._save_async()
         finally:
             if self._active_plan_offer is offer:
                 self._active_plan_offer = None
@@ -962,7 +964,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                             and getattr(event, "unified_msg_origin", None) == scope[0]
                             and not event.get_extra("fishworld_share_counted")):
                         if heartbeat_scheduler.count_event(record, time.time(), "shares", snapshot["wake_id"]):
-                            self._save()
+                            await self._save_async()
                         event.set_extra("fishworld_share_counted", True)
         if not event.get_extra("fishworld_wake_id") and event.get_extra("dafeiyu_generation_valid"):
             await self.remember_next(event)
@@ -1168,7 +1170,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                     if key in old:
                         self.store.data[key] = old[key]
                 self.store.data["key_hash"] = old.get("key_hash", "")
-                self._save()
+                await self._save_async()
                 self.storage_error = False
                 self.last_error = ""
                 self.next_fetch = 0
@@ -1195,7 +1197,7 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                             "group_id": event.get_group_id() or "",
                         }
                         self.store.data["growth_actions"] = growth_actions.bound_ledger(self.store.data, time.time())
-                        self._save()
+                        await self._save_async()
                         reply = "已绑定当前会话。配置 fwr_ 观看密钥后自动轮询；首次仅建立基准。"
             elif action == "解绑":
                 if self.store.data["busy"]:
@@ -1207,11 +1209,11 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                     self.store.data.pop("recent_instant", None)
                     self.store.data.pop("board_submission", None)
                     self.store.data.update(binding=None, world_plans=[], world_intention=None, world_active_day="", outfit_photo=None, world_shares=[], self_mood=None,mood_journal=None,growth_actions=None,sleep_wake=None)
-                    self._save()
+                    await self._save_async()
                     reply = "已解绑，停止轮询。已有待处理事件保留，重新绑定后可能投递到新会话。"
             elif action in ("暂停", "继续", "恢复"):
                 self.store.data["paused"] = action == "暂停"
-                self._save()
+                await self._save_async()
                 reply = (
                     "已暂停自动轮询和唤醒。已经开始的一轮会照常结束。"
                     if action == "暂停"
