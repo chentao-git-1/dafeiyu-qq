@@ -45,7 +45,7 @@ assert not any(name.startswith('astrbot') for name in sys.modules)
 print(len(names))
 ''', ROOT / 'src')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertGreater(int(result.stdout.strip()), 50)
+        self.assertGreater(int(result.stdout.strip()), 75)
 
     def test_no_hidden_runtime_imports_in_core_functions(self):
         violations = []
@@ -66,6 +66,12 @@ print(len(names))
         import data.plugins
         data.plugins.__path__ = [str(ROOT / 'plugins'), *data.plugins.__path__]
         pairs = [('dafeiyu_dialogue.contracts', 'dafeiyu.dialogue.contracts'),
+                 ('dafeiyu_dialogue.prompt_cache', 'dafeiyu.dialogue.prompt_cache'),
+                 ('dafeiyu_dialogue.turn_audit', 'dafeiyu.dialogue.turn_audit'),
+                 ('dafeiyu_dialogue.world_observation', 'dafeiyu.world.observation'),
+                 ('dafeiyu_dialogue.world_receipts', 'dafeiyu.world.receipts'),
+                 ('dafeiyu_dialogue.world_prefetch', 'dafeiyu.world.prefetch'),
+                 ('dafeiyu_dialogue.live_progress', 'dafeiyu.world.live_progress'),
                  ('dafeiyu_runtime.diagnostics', 'dafeiyu.runtime.diagnostics'),
                  ('dafeiyu_life.planning', 'dafeiyu.life.planning')]
         for old, new in pairs:
