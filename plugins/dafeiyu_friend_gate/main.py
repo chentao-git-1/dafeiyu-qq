@@ -36,6 +36,7 @@ def social_can_notify(uid):
         return True
 
 
+from dafeiyu.runtime.atomic import write_json_atomic
 from dafeiyu.social.contact_policy import friend_allowed
 
 
@@ -54,11 +55,7 @@ class FriendGate(Star):
         context.register_web_api('/dafeiyu_friend_gate/status', self.status, ['GET'], '好友申请管理状态')
 
     def save(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix('.tmp')
-        temporary.write_text(json.dumps(self.state, ensure_ascii=False, indent=2), encoding='utf-8')
-        temporary.chmod(0o600)
-        os.replace(temporary, self.path)
+        write_json_atomic(self.path, self.state)
 
     async def initialize(self):
         self.attach()

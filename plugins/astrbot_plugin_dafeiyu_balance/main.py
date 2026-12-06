@@ -30,6 +30,11 @@ QUERY = re.compile(
     r'|余额(?:是多少|有多少)|(?:你|自己)?(?:现在|目前)?(?:还有|还剩|剩下|剩余)多少(?:钱|余额)'
     r'|(?:帮我|请)?查(?:一下|查)?(?:deepseek)?(?:账户|账号)?余额)', re.I
 )
+EXPLICIT_BALANCE_COMMAND = re.compile(
+    r'/(?:余额|查余额|查询余额|查看余额|查查余额|看看余额|账户余额|账号余额|deepseek余额|balance'
+    r'|余额(?:是多少|有多少)|(?:帮我|请)?查(?:一下|查)?(?:deepseek)?(?:账户|账号)?余额)'
+    r'|(?:查|查询|查看|查查|看看)?deepseek余额', re.I
+)
 
 
 def balance_text(data):
@@ -420,7 +425,8 @@ class DafeiyuBalance(Star):
         if not QUERY.fullmatch(text):
             return
         if not self._allowed(event):
-            event.stop_event()
+            if EXPLICIT_BALANCE_COMMAND.fullmatch(text):
+                event.stop_event()
             return
         config = self.context.get_config(event.unified_msg_origin)
         try:

@@ -86,6 +86,13 @@ async def read(plugin, event, check, name, args):
     return text
 
 
+def _fish_contacts(plugin):
+    meta = plugin.context.get_registered_star("astrbot_plugin_fishworld")
+    fish = getattr(meta, "star_cls", None) if meta is not None and getattr(meta, "activated", True) else None
+    data = getattr(getattr(fish, "store", None), "data", None)
+    return (data.get("talk_at") or {}) if isinstance(data, dict) else {}
+
+
 def start_social(plugin, event, check, source):
     human = check["human"]
     if action_continuity.formal_question(human,str(source.get("previous_text") or "")):
@@ -100,8 +107,7 @@ def start_social(plugin, event, check, source):
             or peers.DIRECTIVE.search(human) or re.search(r"^(?:嗯[，,]?)?我(?:已经|和|跟|刚才|刚刚|也|自己|今天)?(?:约|回复)|你回我",human)):
         plugin._last_peer_question = None
         return None
-    fish = plugin.context.get_registered_star("astrbot_plugin_fishworld").star_cls
-    contacts = list(fish.store.data.get("talk_at") or {})
+    contacts = list(_fish_contacts(plugin))
     aliases = peers.name_matches(human, contacts)
     codes = set(peers.ID.findall(human))
     ambiguous = len(codes) > 1 or (not codes and len(aliases) > 1) or bool(
@@ -388,7 +394,7 @@ async def _verified_wording(plugin, event, text):
     if check.get("personal"):
         text = personal_actions.wording(check["personal"], text)
     social = check["social"]
-    contacts = plugin.context.get_registered_star("astrbot_plugin_fishworld").star_cls.store.data.get("talk_at") or {}
+    contacts = _fish_contacts(plugin)
     names = tuple(n.partition("#")[0] for n in contacts if n.partition("#")[0])
     if social:
         # On a direct disputed fact, the utterance and its author/time are the

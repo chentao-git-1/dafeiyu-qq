@@ -17,6 +17,7 @@ from astrbot.api.web import json_response
 from astrbot.core.cron.manager import _normalize_crontab_day_of_week
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 from dafeiyu.dialogue.bubbles import reply_text
+from dafeiyu.runtime.atomic import write_json_atomic
 from dafeiyu.initiative.spontaneous_store import InitiativeStore, valid_reply_review_minutes
 from .spontaneous import InitiativeEngine
 from .social import SocialEngine
@@ -156,9 +157,7 @@ class Companion(Star):
         self.initiative.observe_outgoing()
 
     def save(self):
-        self.path.parent.mkdir(parents=True,exist_ok=True)
-        tmp=self.path.with_name('state-'+uuid.uuid4().hex+'.tmp')
-        tmp.write_text(json.dumps(self.state,ensure_ascii=False,indent=2),encoding='utf-8');tmp.chmod(0o600);os.replace(tmp,self.path)
+        write_json_atomic(self.path, self.state)
 
     def actor(self,event):
         raw=getattr(event.message_obj,'raw_message',None)

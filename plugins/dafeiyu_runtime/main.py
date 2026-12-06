@@ -216,7 +216,7 @@ class DafeiyuRuntime(Star):
         summary = {"unconfirmed_actions": 0, "next_runs": []}
         if not path.exists():
             return summary
-        with sqlite3.connect("file:" + str(path) + "?mode=ro", uri=True) as connection:
+        with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
             tables = {
                 row[0]
                 for row in connection.execute(

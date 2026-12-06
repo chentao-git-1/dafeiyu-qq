@@ -69,7 +69,10 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         self.review_stats = Counter()
         self._learning = None
         self._index = None
-        self.provider_contracts=ProviderContracts(is_current=lambda: self.current_dialogue() is self)
+        self.provider_contracts=ProviderContracts(
+            is_current=lambda: self.current_dialogue() is self,
+            thinking_switches=config.get('private_thinking_switches') if isinstance(config, dict) else None,
+        )
         self.world_observation = WorldObservation()
         self.active_portraits = {}
         self._growth=None;self.growth_task=None;self.growth_lock=asyncio.Lock()

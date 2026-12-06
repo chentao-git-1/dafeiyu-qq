@@ -1,5 +1,6 @@
 """Exercise the native QQ generation and FishWorld store with fictional, isolated turns."""
 import asyncio
+import contextlib
 import json
 from pathlib import Path
 import sqlite3
@@ -355,7 +356,7 @@ class CharacterMood(unittest.IsolatedAsyncioTestCase):
         self.assertIn("记录时间", visible.system_prompt)
         learning = directory / "dafeiyu_dialogue"
         learning.mkdir(exist_ok=True)
-        with sqlite3.connect(learning / "learning.db") as db:
+        with contextlib.closing(sqlite3.connect(learning / "learning.db")) as db, db:
             db.execute("CREATE TABLE privacy_barriers(platform TEXT, at REAL)")
             db.execute("INSERT INTO privacy_barriers VALUES(?,?)", ("dafeiyu-qq", time.time()+1))
         _, withdrawn = await self.begin("最近呢")

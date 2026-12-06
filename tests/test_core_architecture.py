@@ -130,6 +130,28 @@ assert self_profile()['name'] == '陈听澜' and world_profile()
             with self.assertRaises(ValueError):
                 installer.install(target, {}, target / 'dafeiyu')
             self.assertEqual(list(runtime.iterdir()), [])
+            with self.assertRaises(ValueError):
+                installer.install(target, {}, platform_id='bad platform!')
+            self.assertEqual(list(runtime.iterdir()), [])
+
+    def test_custom_platform_id_is_rendered_during_install(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Path(temporary) / 'runtime'
+            target = runtime / 'data/plugins'
+            installer.install(target, {'7000000001': '7000000002'}, platform_id='my-qq-bot')
+            result = isolated('''
+from dafeiyu.runtime.outbound import PREFIX
+assert PREFIX == 'my-qq-bot:FriendMessage:', PREFIX
+''', runtime)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_write_json_atomic_persists_clean_json_without_stray_temp_files(self):
+        from dafeiyu.runtime.atomic import write_json_atomic
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / 'sub/state.json'
+            write_json_atomic(target, {'ok': True, 'label': '听澜'})
+            self.assertEqual(json.loads(target.read_text(encoding='utf-8')), {'ok': True, 'label': '听澜'})
+            self.assertEqual([p.name for p in target.parent.iterdir()], ['state.json'])
 
     def test_life_store_reopens_without_repeating_an_unknown_action(self):
         from dafeiyu.life.store import LifeStore

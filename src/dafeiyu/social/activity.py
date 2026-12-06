@@ -1,5 +1,5 @@
 """Confirmed dialogue metadata and revocable public inspiration, without transcripts."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import datetime as dt
 import hashlib
 import json
@@ -203,7 +203,7 @@ class ActivityStore(PublicInspiration):
         """Erase revoked, unpublished drafts; never touch confirmed public posts."""
         if not Path(qzone_path).is_file():
             return
-        with sqlite3.connect(str(qzone_path), timeout=3) as db:
+        with closing(sqlite3.connect(str(qzone_path), timeout=3)) as db, db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='qzone_editorial_candidates'").fetchone():
                 return
             rows = db.execute('SELECT text_key,plan FROM qzone_editorial_candidates').fetchall()

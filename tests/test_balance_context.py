@@ -150,5 +150,23 @@ class Native(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(persisted['cycle']['notices']['help:'+FRIEND]['status'],'sent')
         bot.send_private_msg.assert_not_awaited();self.assertEqual(bot.call_action.await_args.kwargs['user_id'],int(FRIEND))
 
+    async def test_non_owner_casual_money_question_is_not_swallowed_while_explicit_command_is_blocked(self):
+        with patch.object(b, 'query_balance', AsyncMock()) as query:
+            casual = self.event(text='你现在还有多少钱？', uid=FRIEND)
+            await self.obj.check_balance(casual)
+            self.assertFalse(casual.is_stopped())
+            casual.send.assert_not_awaited()
+
+            explicit = self.event(text='/余额', uid=FRIEND)
+            await self.obj.check_balance(explicit)
+            self.assertTrue(explicit.is_stopped())
+            explicit.send.assert_not_awaited()
+
+            api_probe = self.event(text='查deepseek余额', uid=FRIEND)
+            await self.obj.check_balance(api_probe)
+            self.assertTrue(api_probe.is_stopped())
+            api_probe.send.assert_not_awaited()
+            query.assert_not_awaited()
+
 
 if __name__=='__main__':unittest.main()

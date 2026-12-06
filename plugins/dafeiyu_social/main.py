@@ -160,7 +160,7 @@ class DafeiyuSocial(Star):
         path=self.data/'plugin_data/astrbot_plugin_memory_system/memory_system.db'
         if path.exists():
             try:
-                with sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=1) as db:
+                with contextlib.closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
                     rows=db.execute('SELECT content FROM memories WHERE user_id=? AND merged_into IS NULL ORDER BY id LIMIT 1000',(OWNER,)).fetchall()
                 for (content,) in rows:
                     match=re.fullmatch(r'QQ\s*([1-9]\d{4,11})\s*(?:被称作|被称为|称为|叫作|叫)\s*([^\s。.!！?？,，:：;；]{1,16})[。.]?',str(content).strip())

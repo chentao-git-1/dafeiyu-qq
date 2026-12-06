@@ -108,7 +108,7 @@ def portrait_prompt(prompt, worn):
         if re.search(r"换成|换了身|改穿|换穿|这里换|是家里的", part) and re.search(_GARMENT + r"|阔腿裤|拖鞋", part):
             continue
         if (not re.search(r"朋友|别人|店员|鱼友", part)
-                and any(accessories.SLOTS.search(name)[0] in part for name in equipped)
+                and any((m := accessories.SLOTS.search(name)) and m[0] in part for name in equipped)
                 and re.search(r"拿着|拎|抱|提着|握着|捧|摘下|五指|分指", part)):
             continue
         part = wearing.sub(r"\1", part)

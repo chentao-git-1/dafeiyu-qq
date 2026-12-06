@@ -1,4 +1,5 @@
 """Bounded, attributed episodes. Conversation mood is deliberately ephemeral."""
+from contextlib import contextmanager
 import datetime as dt
 import hashlib
 import json
@@ -59,10 +60,15 @@ class Episodes:
             c.execute('CREATE INDEX IF NOT EXISTS episode_owner_updated ON episodes(owner,updated)')
         path.chmod(0o600)
 
+    @contextmanager
     def connect(self):
         c = sqlite3.connect(str(self.path), timeout=3)
         c.row_factory = sqlite3.Row
-        return c
+        try:
+            with c:
+                yield c
+        finally:
+            c.close()
 
     def prune(self):
         now = time.time()

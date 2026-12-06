@@ -114,13 +114,42 @@ def isolate_background(payload):
     if changed:payload['messages']=messages
 
 
+DEFAULT_THINKING_SWITCHES = {
+    ('aliyun-bailian', 'deepseek-v4.1-flash'): ('enable_thinking', True),
+    ('deepseek', 'deepseek-flash'): ('thinking', {'type': 'enabled'}),
+}
+
+
+def _normalize_thinking_switches(custom=None):
+    switches = dict(DEFAULT_THINKING_SWITCHES)
+    if isinstance(custom, dict):
+        for target, spec in custom.items():
+            if isinstance(target, tuple) and len(target) == 2 and all(isinstance(x, str) and x for x in target):
+                key_pair = target
+            elif isinstance(target, str) and '/' in target:
+                route, _, model = target.partition('/')
+                if not route or not model:
+                    continue
+                key_pair = (route, model)
+            else:
+                continue
+            if spec is None:
+                switches.pop(key_pair, None)
+            elif isinstance(spec, (tuple, list)) and len(spec) == 2 and isinstance(spec[0], str) and spec[0]:
+                switches[key_pair] = (spec[0], spec[1])
+            elif isinstance(spec, dict) and isinstance(spec.get('key'), str) and spec['key'] and 'value' in spec:
+                switches[key_pair] = (spec['key'], spec['value'])
+    return switches
+
+
 class ProviderContracts:
-    def __init__(self, is_current=None):
+    def __init__(self, is_current=None, thinking_switches=None):
         self.installed = []
         self.runner_adapter = None
         self.capture_adapter = None
         self.closed = False
         self.is_current = is_current
+        self.thinking_switches = _normalize_thinking_switches(thinking_switches)
         self.private_low_requests = 0
 
     def install_runner(self):
@@ -353,9 +382,7 @@ class ProviderContracts:
                     config=getattr(provider,'provider_config',{})
                     model=payload.get('model') or config.get('model')
                     route=config.get('provider_source_id')
-                    switches={('aliyun-bailian','deepseek-v4.1-flash'):('enable_thinking',True),
-                              ('deepseek','deepseek-flash'):('thinking',{'type':'enabled'})}
-                    switch=switches.get((route,model))
+                    switch=self.thinking_switches.get((route,model))
                     if switch:
                         key,value=switch
                         payload.pop(key,None)
