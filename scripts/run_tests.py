@@ -30,6 +30,7 @@ def main():
         if not args.core:
             paths.append(ROOT / 'framework')
         env = dict(os.environ, ASTRBOT_ROOT=str(work), REFACTOR_STAGE=str(ROOT / 'plugins'),
+                   DAFEIYU_CORE_ONLY='1' if args.core else '',
                    PYTHONIOENCODING='utf-8', PYTHONPATH=os.pathsep.join(map(str, paths)))
         for name in names:
             result = subprocess.run(

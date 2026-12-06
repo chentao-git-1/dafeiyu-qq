@@ -1,7 +1,8 @@
 """Small persistent operation state and deduplicated owner-only failure notices."""
-import json,os,time,uuid
+import json,time
 from pathlib import Path
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+from dafeiyu.runtime.atomic import write_json_atomic
 
 MESSAGES={
  'QZONE_LOGIN':'QQ空间登录状态失效，需要检查登录。',
@@ -20,9 +21,7 @@ def load_state():
     except (OSError,ValueError):return {}
 
 def save_state(state):
-    path=state_path(); temporary=path.with_name('status-'+uuid.uuid4().hex+'.tmp')
-    temporary.write_text(json.dumps(state,ensure_ascii=False,indent=2),encoding='utf-8')
-    temporary.chmod(0o600); os.replace(temporary,path)
+    write_json_atomic(state_path(), state)
 
 def result(category,status,**details):
     state=load_state()

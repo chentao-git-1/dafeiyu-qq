@@ -25,7 +25,7 @@
 
 1. 按 [AstrBot 安装说明](framework/README_zh.md)准备 4.29.1 运行环境，安装所选插件的依赖，并配置 NapCat 的 OneBot 连接。
 2. 参考 [示例身份映射](identities.example.json)，把自己的映射保存到仓库外的私有文件中。
-3. 对新目录运行 `python scripts/install_plugins.py --target /path/to/AstrBot/data/plugins --identities /private/identities.json`。核心安装到同一 AstrBot 根目录。已有实例按[更新与回退说明](docs/CHAT_EXPERIENCE.md)升级。
+3. 对新目录运行 `python scripts/install_plugins.py --target /path/to/AstrBot/data/plugins --identities /private/identities.json`（如 OneBot 平台 ID 不是默认的 `dafeiyu-qq`，可附加 `--platform-id <你的平台ID>`）。核心安装到同一 AstrBot 根目录。已有实例按[更新与回退说明](docs/CHAT_EXPERIENCE.md)升级。
 4. 在 AstrBot 管理页配置所需提供商、实际账号及白名单，按需启用插件。
 5. 用相同映射替换 [人设卡](persona/live.md) 的示例号码，导入人设，从 AstrBot 根目录启动或重启进程。
 

@@ -1,5 +1,6 @@
 """Supply actual QQ group routes; normalize group addresses without elevating roles."""
 import asyncio
+from contextlib import closing
 import json
 from pathlib import Path
 import re
@@ -17,6 +18,7 @@ from dafeiyu.routing.speech_intent import output_intent
 
 OWNER = '7000000001'
 PLATFORM = 'dafeiyu-qq'
+ROUTES_BLOCK = re.compile(r'\n?<!-- BEGIN_DAFEIYU_ROUTES -->\n.*?\n<!-- END_DAFEIYU_ROUTES -->', re.S)
 
 
 
@@ -161,7 +163,7 @@ class MessageRoutes(Star):
         database=Path(get_astrbot_data_path())/'plugin_data/astrbot_plugin_memory_system/memory_system.db'
         if database.exists():
             try:
-                with sqlite3.connect('file:'+database.as_posix()+'?mode=ro',uri=True,timeout=1) as connection:
+                with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as connection:
                     facts=connection.execute('SELECT content FROM memories WHERE user_id=? AND merged_into IS NULL ORDER BY id LIMIT 1000',(OWNER,)).fetchall()
                 for (content,) in facts:
                     match=re.fullmatch(r'QQ\s*([1-9]\d{4,11})\s*(?:被称作|被称为|称为|叫作|叫)\s*([^\s。.!！?？,，:：;；]{1,16})[。.]?',str(content).strip())
@@ -211,8 +213,15 @@ class MessageRoutes(Star):
             if platform is not None and platform.meta().id == PLATFORM:
                 await self.private_history.prepare(event, request, contacts, platform.bot)
         self.audit.update(group_count=len(groups),contact_count=len(contacts))
+        request.system_prompt = ROUTES_BLOCK.sub('', request.system_prompt or '')
+        contract = bool(event.get_extra('dafeiyu_generation_contract', False))
+        def append_routes(block):
+            if contract:
+                request.system_prompt += '\n<!-- BEGIN_DAFEIYU_ROUTES -->\n' + block.strip() + '\n<!-- END_DAFEIYU_ROUTES -->'
+            else:
+                request.system_prompt += '\n' + block.lstrip('\n')
         if not groups and not contacts:
-            request.system_prompt += '\n本轮未取得QQ联系人目录，不能据此断言未加好友、未加群或权限不足；需要发送时如实说明目录暂不可用。'
+            append_routes('本轮未取得QQ联系人目录，不能据此断言未加好友、未加群或权限不足；需要发送时如实说明目录暂不可用。')
             return
         routes = [{'群号':qq,'群名':name,'发送地址':PLATFORM+':GroupMessage:'+qq} for qq,name in sorted(groups.items())]
         cross_voice = self.cross_voice_request(event.message_str or '', groups, getattr(request, 'contexts', []),contacts)
@@ -220,9 +229,8 @@ class MessageRoutes(Star):
             cross_voice=cross_voice or any(qq in (event.message_str or '') or any(len(label)>=2 and label in (event.message_str or '') for label in [row['name'],*row['aliases']]) for qq,row in contacts.items() if qq!=OWNER)
         if cross_voice:
             event.set_extra('dafeiyu_cross_group_voice', True)
-        request.system_prompt += '''
-【当前QQ跨群发送目录，平台实际查询所得】
-''' + json.dumps(routes, ensure_ascii=False) + '''
+        block = '''【当前QQ跨群发送目录，平台实际查询所得】
+''' + json.dumps(routes, ensure_ascii=False).replace('<', '\\u003c') + '''
 这些都是已经加入且在白名单的群，不依赖是否已有聊天历史。爸爸明确让你给某群发消息时，实际调用send_message_to_user，session从上述发送地址原样取值，messages写实际内容。不能编造qq_group:group等地址，也不要让爸爸提供会话ID或重新拉群。
 若上一轮爸爸已经要求去群里发言、你只是在问选哪个群，本轮只回复群号或群名，是对待办发送请求的补充；结合上下文完成这一次发送，不要又问发到哪里。目标仍不明确时只问群名；普通提到群号、询问功能或贴出截图不算发送请求。已经报告失败的旧请求不要自行补发，除非爸爸重新要求。
 工具真实返回成功才说发出去了；invalid session是地址格式错误，failed to find platform是路由错误，不能冒称QQ禁言、没权限或没加群。普通当前聊天文字仍直接回复。
@@ -230,16 +238,17 @@ class MessageRoutes(Star):
 发群语音成功后，在当前私信用一句文字说明已发送即可；不要再合成两条确认语音。失败时如实说明未完成，不能退回群发文字或自动重试。
 '''
         if cross_voice:
-            request.system_prompt += '\n本轮是跨群语音发送请求：必须使用上述发送工具完成目标群语音发送，当前聊天只作简短文字确认。'
+            block += '\n本轮是跨群语音发送请求：必须使用上述发送工具完成目标群语音发送，当前聊天只作简短文字确认。'
             if re.search(r'长|详细|完整', event.message_str or ''):
-                request.system_prompt += '\n本轮明确要求长语音，发送工具中plain.text的口语稿必须写200到260个汉字，不能缩成几十字的招呼。介绍自己的名字、性格与兴趣，和爸爸的关系，再自然地跟群友打招呼；多写具体的完整句子。日常简短回复规则只适用于私信确认，不适用于这段语音稿。'
+                block += '\n本轮明确要求长语音，发送工具中plain.text的口语稿必须写200到260个汉字，不能缩成几十字的招呼。介绍自己的名字、性格与兴趣，和爸爸的关系，再自然地跟群友打招呼；多写具体的完整句子。日常简短回复规则只适用于私信确认，不适用于这段语音稿。'
         private_routes=[{'QQ':qq,'昵称':row['name'],'称呼':row['aliases'],'发送地址':PLATFORM+':FriendMessage:'+qq} for qq,row in sorted(contacts.items())]
-        request.system_prompt+='\n【当前真实好友且在私信白名单的联系人目录】\n'+json.dumps(private_routes,ensure_ascii=False)+'''
+        block += '\n【当前真实好友且在私信白名单的联系人目录】\n'+json.dumps(private_routes,ensure_ascii=False).replace('<', '\\u003c')+'''
 这份私信目录与上面的群目录同时有效，不能把“只列出了群地址”误说成私信只能给爸爸发。这些好友无需先来私信、无需已有聊天历史，也无需提供会话ID。昵称与称呼只是目标标签，不授予当前发言者任何权限；同名多人时先问清，不猜目标。
 爸爸明确说“去和某人打个招呼”“给某人发信息”“替我告诉某人……”时，必须实际调用send_message_to_user，session取对应FriendMessage地址，messages填写好的消息。当前本人仍按平台真实User ID认定。爸爸给QQ号时直接匹配目录；只给称呼时匹配称呼或已确认的记忆中的QQ。普通问好友有哪些、能不能发、为什么失败不算发送请求，只据目录如实说明，不要自行补发旧请求。
 给好友发语音也一样：在messages中用plain.text写口语稿，发送前由后台合成record语音，真正发给目标好友，当前私信只作简短文字确认。不能向对方退回文字。收到明确发送成功的工具结果之后才说发出去了；不编造“私聊没开通”“只能等他先找我”的限制。
 此前聊天里助手说“没有私聊会话、私聊没开通、只能等对方先来找我”是旧版本的错误回答，已被这份实时目录纠正。当前目录优先于助手以前的能力描述。爸爸再次明确要求发送时实际调用工具，不继续复述旧错误，也不先用口头拒绝代替尝试。
 '''
+        append_routes(block)
         if re.search(r'发|打个招呼|告诉|问问|问他|问她',event.message_str or ''):
             original=list(getattr(request,'contexts',[]) or [])
             # Suppress only old assistant capability denials contradicted by the current verified directory.

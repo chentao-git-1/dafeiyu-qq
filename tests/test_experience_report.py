@@ -1,3 +1,4 @@
+from contextlib import closing
 import csv
 import io
 from pathlib import Path
@@ -51,7 +52,7 @@ class Experience(unittest.TestCase):
     def test_old_database_requires_matching_delivery_receipt(self):
         path=self.root/'plugin_data/dafeiyu_natural_chat/interaction.db'
         path.parent.mkdir(parents=True)
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.executescript("""CREATE TABLE exchanges(qq,origin,message_id,human,reply);
                 CREATE TABLE replies(qq,origin,message_id,body);
                 INSERT INTO exchanges VALUES ('7000000001','dafeiyu-qq:FriendMessage:7000000001','1','甲','乙');

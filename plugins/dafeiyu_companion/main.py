@@ -17,6 +17,7 @@ from astrbot.api.web import json_response
 from astrbot.core.cron.manager import _normalize_crontab_day_of_week
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 from dafeiyu.dialogue.bubbles import reply_text
+from dafeiyu.runtime.atomic import write_json_atomic, write_text_atomic
 from dafeiyu.initiative.spontaneous_store import InitiativeStore, valid_reply_review_minutes
 from .spontaneous import InitiativeEngine
 from .social import SocialEngine
@@ -93,7 +94,7 @@ class Companion(Star):
                 except asyncio.CancelledError:raise
                 except Exception as error:
                     logger.warning('Initiative check failed: %s',type(error).__name__)
-                    try:self.initiative.diagnose('error',type(error).__name__)
+                    try:await asyncio.to_thread(self.initiative.diagnose,'error',type(error).__name__)
                     except Exception as diagnostic_error:logger.warning('Initiative diagnostics unavailable: %s',type(diagnostic_error).__name__)
             await asyncio.sleep(60)
 
@@ -113,23 +114,23 @@ class Companion(Star):
             if (self.owner_message(event) and not event.get_extra('fishworld_manual_test')
                     and not event.get_extra('fishworld_manual_wake')):
                 # A real owner-directed share can open a wait. The internal wake never answers it.
-                event.set_extra('dafeiyu_reply_wait_epoch', self.initiative.epoch())
+                event.set_extra('dafeiyu_reply_wait_epoch', await asyncio.to_thread(self.initiative.epoch))
             return  # An internal wake uses the owner's QQ session but the owner did not reply.
         peer=self.social_engine.trusted_peer(event) if getattr(self,'social_engine',None) else None
         if peer:
-            self.social_engine.store.incoming(peer,str(getattr(event.message_obj,'message_id','') or ''),event.message_obj.raw_message.get('time'))
+            await asyncio.to_thread(self.social_engine.store.incoming, peer, str(getattr(event.message_obj,'message_id','') or ''), event.message_obj.raw_message.get('time'))
         if self.owner_message(event):
             raw=event.message_obj.raw_message
             mid = str(getattr(event.message_obj, 'message_id', '') or '')
-            fresh = self.initiative.observe_incoming(mid, raw.get('time'), needs_space=owner_needs_space(event.message_str or ''))
-            epoch = self.initiative.reply_epoch_for(mid) if fresh else None
+            fresh = await asyncio.to_thread(self.initiative.observe_incoming, mid, raw.get('time'), needs_space=owner_needs_space(event.message_str or ''))
+            epoch = await asyncio.to_thread(self.initiative.reply_epoch_for, mid) if fresh else None
             event.set_extra('dafeiyu_reply_wait_epoch', epoch)
 
     @filter.after_message_sent()
     async def initiative_outgoing(self,event):
         rows = confirmed_receipts(event)
         peer=self.social_engine.trusted_peer(event) if getattr(self,'social_engine',None) else None
-        if peer and rows:self.social_engine.store.outgoing(peer)
+        if peer and rows:await asyncio.to_thread(self.social_engine.store.outgoing, peer)
         if not rows or not self.owner_message(event):
             return
         epoch = event.get_extra('dafeiyu_reply_wait_epoch')
@@ -152,13 +153,18 @@ class Companion(Star):
                 sent_at = max(row['at'] for row in replies)
                 minutes = event.get_extra('dafeiyu_reply_after_minutes') if matching and not wake else None
                 after_minutes = minutes if valid_reply_review_minutes(minutes, sent_at) else None
-                self.initiative.arm_reply_wait(key, sent_at, epoch, after_minutes=after_minutes)
-        self.initiative.observe_outgoing()
+                await asyncio.to_thread(self.initiative.arm_reply_wait, key, sent_at, epoch, after_minutes=after_minutes)
+        await asyncio.to_thread(self.initiative.observe_outgoing)
 
     def save(self):
-        self.path.parent.mkdir(parents=True,exist_ok=True)
-        tmp=self.path.with_name('state-'+uuid.uuid4().hex+'.tmp')
-        tmp.write_text(json.dumps(self.state,ensure_ascii=False,indent=2),encoding='utf-8');tmp.chmod(0o600);os.replace(tmp,self.path)
+        write_json_atomic(self.path, self.state)
+
+    async def _save_async(self):
+        if type(self).save is not Companion.save or 'save' in vars(self):
+            self.save()
+            return
+        payload = json.dumps(self.state, ensure_ascii=False, indent=2)
+        await asyncio.to_thread(write_text_atomic, self.path, payload)
 
     def actor(self,event):
         raw=getattr(event.message_obj,'raw_message',None)
@@ -189,7 +195,7 @@ class Companion(Star):
         jobs=await self.context.cron_manager.list_jobs()
         ours=[j for j in jobs if (j.payload or {}).get('dafeiyu_companion')]
         reviewer = self.initiative_engine.review_provider
-        return json_response({**self.initiative.status(),'version':'0.9.2','spontaneous_owner_only':False,
+        return json_response({**(await asyncio.to_thread(self.initiative.status)),'version':'0.9.2','spontaneous_owner_only':False,
             'general_initiative_owner_only':True,
             'comment_followthrough_allowed_contacts':True,
             'initiative_semantic_fact_and_novelty_review':True,
@@ -240,12 +246,12 @@ class Companion(Star):
                 count=0
                 if action!='care_on':
                     if target == OWNER:
-                        self.initiative.cancel_reply_wait()
+                        await asyncio.to_thread(self.initiative.cancel_reply_wait)
                     for job in jobs:
                         payload=job.payload or {}
                         if payload.get('dafeiyu_kind')=='followup' and payload.get('dafeiyu_target')==target:
                             await mgr.delete_job(job.job_id);count+=1
-                self.save()
+                await self._save_async()
                 return ('已恢复主动关心。' if action=='care_on' else '已取消{}项待回访。'.format(count)+('以后也不再自动安排，明确说恢复后再开启。' if action=='care_off' else ''))
             if action!='create':raise ValueError('action应为create/list/cancel/care_on/care_off/care_cancel。')
             if kind not in ('reminder','followup'):raise ValueError('kind应为reminder或followup。')
@@ -316,7 +322,7 @@ class Companion(Star):
             if kind=='followup':
                 reserved.append(day)
                 self.state['reserved_days'][uid]=sorted(set(reserved))[-60:]
-                self.save()
+                await self._save_async()
             next_run=mgr.get_next_run_time(job.job_id) or due
             if next_run and next_run.tzinfo is None:next_run=next_run.replace(tzinfo=datetime.timezone.utc)
             when=next_run.astimezone(TZ).strftime('%Y-%m-%d %H:%M') if next_run else '按规则执行'
@@ -432,12 +438,12 @@ class Companion(Star):
                 suppress=suppress or not social_can_notify(target)
             if suppress:
                 tool_args.clear();tool_args.update({'session':session,'messages':[]});return
-            if payload.get('dafeiyu_kind')=='followup' and target==OWNER and not self.initiative.claim_automatic_care():
+            if payload.get('dafeiyu_kind')=='followup' and target==OWNER and not await asyncio.to_thread(self.initiative.claim_automatic_care):
                 tool_args.clear();tool_args.update({'session':session,'messages':[]});return
             claims[claim]=int(now.timestamp())
             self.state['delivery_claims']={key:value for key,value in claims.items() if now.timestamp()-value<30*86400}
             if payload.get('dafeiyu_kind')=='followup':care_days[target]=now.date().isoformat()
-            self.save()
+            await self._save_async()
             tool_args.clear();tool_args.update({'session':session,'messages':[{'type':'plain','text':payload['dafeiyu_body']}]})
 
     @filter.command('任务列表')

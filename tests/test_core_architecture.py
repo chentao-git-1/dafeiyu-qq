@@ -45,7 +45,7 @@ assert not any(name.startswith('astrbot') for name in sys.modules)
 print(len(names))
 ''', ROOT / 'src')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertGreater(int(result.stdout.strip()), 50)
+        self.assertGreater(int(result.stdout.strip()), 75)
 
     def test_no_hidden_runtime_imports_in_core_functions(self):
         violations = []
@@ -66,6 +66,12 @@ print(len(names))
         import data.plugins
         data.plugins.__path__ = [str(ROOT / 'plugins'), *data.plugins.__path__]
         pairs = [('dafeiyu_dialogue.contracts', 'dafeiyu.dialogue.contracts'),
+                 ('dafeiyu_dialogue.prompt_cache', 'dafeiyu.dialogue.prompt_cache'),
+                 ('dafeiyu_dialogue.turn_audit', 'dafeiyu.dialogue.turn_audit'),
+                 ('dafeiyu_dialogue.world_observation', 'dafeiyu.world.observation'),
+                 ('dafeiyu_dialogue.world_receipts', 'dafeiyu.world.receipts'),
+                 ('dafeiyu_dialogue.world_prefetch', 'dafeiyu.world.prefetch'),
+                 ('dafeiyu_dialogue.live_progress', 'dafeiyu.world.live_progress'),
                  ('dafeiyu_runtime.diagnostics', 'dafeiyu.runtime.diagnostics'),
                  ('dafeiyu_life.planning', 'dafeiyu.life.planning')]
         for old, new in pairs:
@@ -130,6 +136,28 @@ assert self_profile()['name'] == '陈听澜' and world_profile()
             with self.assertRaises(ValueError):
                 installer.install(target, {}, target / 'dafeiyu')
             self.assertEqual(list(runtime.iterdir()), [])
+            with self.assertRaises(ValueError):
+                installer.install(target, {}, platform_id='bad platform!')
+            self.assertEqual(list(runtime.iterdir()), [])
+
+    def test_custom_platform_id_is_rendered_during_install(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Path(temporary) / 'runtime'
+            target = runtime / 'data/plugins'
+            installer.install(target, {'7000000001': '7000000002'}, platform_id='my-qq-bot')
+            result = isolated('''
+from dafeiyu.runtime.outbound import PREFIX
+assert PREFIX == 'my-qq-bot:FriendMessage:', PREFIX
+''', runtime)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_write_json_atomic_persists_clean_json_without_stray_temp_files(self):
+        from dafeiyu.runtime.atomic import write_json_atomic
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / 'sub/state.json'
+            write_json_atomic(target, {'ok': True, 'label': '听澜'})
+            self.assertEqual(json.loads(target.read_text(encoding='utf-8')), {'ok': True, 'label': '听澜'})
+            self.assertEqual([p.name for p in target.parent.iterdir()], ['state.json'])
 
     def test_life_store_reopens_without_repeating_an_unknown_action(self):
         from dafeiyu.life.store import LifeStore

@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -119,7 +120,8 @@ class HeartbeatTasksTest(unittest.TestCase):
         state = StateStore(self.fish.path, self.now)
         state.data["heartbeat"] = {"inbox": [{"text": "本地测试消息"}]}
         state.save()
-        self.assertEqual(state.path.stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(state.path.stat().st_mode & 0o777, 0o600)
         first = state.path.read_bytes()
         state.data["heartbeat"]["invalid"] = object()
         with self.assertRaises(TypeError):

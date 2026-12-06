@@ -72,11 +72,19 @@ def source_revision(repository):
     return "unknown"
 
 
-def install(target, identities, core_target=None, repository=REPOSITORY):
+DEFAULT_PLATFORM_ID = 'dafeiyu-qq'
+PLATFORM_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{1,63}')
+
+
+def install(target, identities, core_target=None, repository=REPOSITORY, platform_id=DEFAULT_PLATFORM_ID):
     if (not isinstance(identities, dict)
             or not all(str(key).isdigit() and str(value).isdigit() for key, value in identities.items())):
         raise ValueError('Identity mapping must contain numeric identifiers only')
-    identities = {str(key): str(value) for key, value in identities.items()}
+    if not isinstance(platform_id, str) or not PLATFORM_ID_RE.fullmatch(platform_id):
+        raise ValueError('platform_id must be 2-64 ASCII letters, digits, underscores, or hyphens')
+    replacements = {str(key): str(value) for key, value in identities.items()}
+    if platform_id != DEFAULT_PLATFORM_ID:
+        replacements[DEFAULT_PLATFORM_ID] = platform_id
     plan = installation_plan(target, core_target, repository)
     # Render everything before publishing destinations. Never read runtime databases.
     with tempfile.TemporaryDirectory(prefix='dafeiyu-install-') as temporary:
@@ -84,7 +92,7 @@ def install(target, identities, core_target=None, repository=REPOSITORY):
         for index, (source, _) in enumerate(plan):
             prepared = staged / str(index)
             shutil.copytree(source, prepared, ignore=IGNORE)
-            render_tree(prepared, identities)
+            render_tree(prepared, replacements)
             if index == 0:
                 (prepared / "source-revision").write_text(source_revision(repository) + "\n", encoding="ascii")
         for index, (_, destination) in enumerate(plan):
@@ -99,10 +107,12 @@ def main():
     parser.add_argument('--target', required=True, help='<AstrBot>/data/plugins')
     parser.add_argument('--identities', required=True, help='Private JSON identity mapping')
     parser.add_argument('--core-target', help='Optional <Python import root>/dafeiyu directory')
+    parser.add_argument('--platform-id', default=DEFAULT_PLATFORM_ID,
+                        help='AstrBot OneBot platform ID to render (default: dafeiyu-qq)')
     args = parser.parse_args()
     try:
         identities = json.loads(Path(args.identities).read_text(encoding='utf-8'))
-        destinations = install(args.target, identities, args.core_target)
+        destinations = install(args.target, identities, args.core_target, platform_id=args.platform_id)
     except (OSError, ValueError) as error:
         parser.exit(1, f'Installation stopped: {error}\n')
     print(f'Copied core and {len(destinations) - 1} plugins. Core: {destinations[0]}')

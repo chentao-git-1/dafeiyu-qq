@@ -178,8 +178,7 @@ class StateStore:
     def _mood_anchor(mood):
         return hashlib.sha256(json.dumps(mood, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
-    def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+    def serialize(self) -> str:
         # Older plugins can still load and update the scalar state after a rollback.
         stored = self.data
         mood = stored.get("self_mood")
@@ -187,16 +186,23 @@ class StateStore:
             scalar = {key: value for key, value in mood.items() if key != "feelings"}
             stored = dict(stored, self_mood=scalar, self_mood_details={
                 "anchor": self._mood_anchor(scalar), "entries": mood["feelings"]})
+        return json.dumps(stored, ensure_ascii=False, indent=2, allow_nan=False)
+
+    def write_serialized(self, text: str) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         # The pending inbox contains private messages. Create even the staging file mode 0600.
         fd, filename = tempfile.mkstemp(dir=self.path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-                json.dump(stored, stream, ensure_ascii=False, indent=2, allow_nan=False)
+                stream.write(text)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(filename, self.path)
         finally:
             Path(filename).unlink(missing_ok=True)
+
+    def save(self) -> None:
+        self.write_serialized(self.serialize())
 
     def use_key(self, key: str, now: float) -> bool:
         digest = hashlib.sha256(key.encode()).hexdigest()
