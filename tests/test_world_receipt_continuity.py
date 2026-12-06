@@ -33,6 +33,50 @@ class Receipts(IsolatedAsyncioTestCase):
         ledger.pending(self.plugin.context,event,tool,args,self.clock)
         ledger.observe(self.plugin.context,event,tool,args,raw,failed,self.clock)
 
+    def test_new_trip_keeps_its_own_destination_phase_and_arrival(self):
+        event,_ = self.turn("去北山买东西", auto=False)
+        self.clock = self.start.replace(hour=11, minute=9, second=33).timestamp()
+        args = {"place": "north-shop", "by": "ebike"}
+        report = ("好的。11:10 出发：骑电动车到北山商店（7 分钟，走湾口街），11:17 到北山商店。"
+                  "\n—— 现在 11:09 · 在去北山商店的路上（准备出发），11:17 到")
+        ledger = ledger_for(self.plugin)
+        def say(draft):
+            return ledger.wording(self.plugin.context, event, draft, event.message_str, self.clock)
+        self.feed(event, "world_go", {"place":"bay-shop","by":"ebike"}, report.replace("北山","湾口"))
+        self.feed(event, "world_go", args, report)
+        wrong = "好，已经出发了，11:17到湾口商店。路上想买点吃的。"
+        corrected = say(wrong)
+        self.assertIn("北山商店", corrected)
+        self.assertIn("准备出发", corrected)
+        self.assertNotIn("已经出发", corrected)
+        self.assertIn("路上想买点吃的", corrected)
+        for free in ("收到了，11:17 到北山商店。", "你说“11:17到湾口商店”。", "如果11:17到湾口商店就来得及。",
+                     "店员11:17到湾口商店。", "爸爸已经出发了。"):
+            self.assertEqual(say(free), free)
+        self.clock += 60
+        self.feed(event, "world_now", {}, "11-25 周三 11:10 · 晴\n你在：去北山商店的路上（骑电动车），11:17 到")
+        self.assertEqual(say("已经出发了，11:17到北山商店。"), "已经出发了，11:17到北山商店。")
+        self.assertEqual(say("我正在去湾口商店的路上。"), "我正在去北山商店的路上。")
+        self.assertNotIn("11:27", say("我11:27到北山商店。"))
+        self.clock += 420
+        self.feed(event, "world_now", {}, "11-25 周三 11:17 · 晴\n你在：北山商店")
+        self.assertEqual(say("我到北山商店了。"), "我到北山商店了。")
+        self.assertNotIn("湾口商店", say("我到湾口商店了。"))
+        self.assertNotIn("路上", say("我还在去湾口商店的路上。"))
+        self.state["key_hash"] = "different"
+        self.assertEqual(say(wrong), wrong)
+
+    def test_preview_failed_move_and_stale_footer_cannot_confirm_a_destination(self):
+        event,_ = self.turn("看看路程", auto=False)
+        self.clock = self.start.replace(hour=11, minute=9).timestamp()
+        report = "好的。11:10 出发：步行到松园，11:17 到松园。\n—— 现在 11:09 · 在去松园的路上（准备出发），11:17 到"
+        for args, raw, failed in (({"place":"park"}, report, False),
+                ({"place":"park","by":"walk"}, report, True),
+                ({"place":"park","by":"walk"}, report.replace("现在 11:09","现在 08:00"), False)):
+            with self.subTest(args=args, failed=failed):
+                self.feed(event, "world_go", args, raw, failed)
+                self.assertIsNone(event.get_extra("dafeiyu_journey"))
+
     def test_native_charges_keep_time_purpose_and_terms(self):
         e,_=self.turn(auto=False)
         self.clock=self.start.replace(hour=11,minute=44).timestamp()

@@ -14,6 +14,7 @@ from dafeiyu.world.observation import SHANGHAI, binding_scope
 from dafeiyu.world import accessories
 from dafeiyu.world import meal_receipts
 from dafeiyu.world import expenses as world_expenses
+from dafeiyu.world import journey
 from dafeiyu.world.trade_memory import TradeMemory
 from dafeiyu.life import vehicle_trades
 
@@ -524,7 +525,19 @@ class WorldReceipts:
         if not failed:
             for payment in world_expenses.read(name,args or {},text,now):
                 self._remember_expense(payment)
-        if name=='world_go':return
+        # Only an executed move can establish a trip. Its later native snapshots can
+        # advance the same turn to travelling or arrived without another world call.
+        current_trip = event.get_extra('dafeiyu_journey')
+        if name == 'world_go':
+            if (args or {}).get('by'):
+                trip = journey.Journey.from_move(args, text, now) if not failed and isinstance(text, str) else None
+                event.set_extra('dafeiyu_journey', (self.scope, trip) if trip else None)
+            return
+        if current_trip and current_trip[0] == self.scope and not failed and isinstance(text, str) and name in ('world_now', 'world_do'):
+            where = journey.location(name, text, now)
+            if where:
+                trip = current_trip[1].update(where, now)
+                event.set_extra('dafeiyu_journey', (self.scope, trip) if trip else None)
         if failed or not text or text.lstrip().lower().startswith(('error:', '错误：','[e_')):
             already=ALREADY_STORED.fullmatch(text.strip()) if isinstance(text,str) and command.startswith('fridge-') else None
             if already:
@@ -685,6 +698,9 @@ class WorldReceipts:
             return text
         if CREATIVE.search(human):
             return text
+        trip = event.get_extra('dafeiyu_journey')
+        if trip and trip[0] == self.scope:
+            text = trip[1].wording(text, now)
         if any(word in text for word in ("自行车","旧车","单车")):
             text = self.trades.wording(text)
         if "吃" in text:
