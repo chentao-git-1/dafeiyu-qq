@@ -8,7 +8,8 @@ import re
 import time
 
 from astrbot.core.agent.message import TextPart
-from .delivery import INTERIM_SEND
+from dafeiyu.runtime.share_receipts import matching
+from .delivery import INTERIM_SEND, WORLD_TURN, owner_delivery_source, append_receipt, send_world
 from dafeiyu.runtime.diagnostics import active
 from dafeiyu.runtime.outbound import BOT, PREFIX, MARKER, OutboundStore, outgoing_text, message_id, bridge, reply_note
 
@@ -48,22 +49,31 @@ class PrivateOutbound:
                 or getattr(original, '_dafeiyu_outbound_owner', None) is self):
             return
 
-        async def call_action(action, **params):
+        async def observe_action(action, **params):
             target = str(params.get('user_id', ''))
             private = action == 'send_private_msg' or action == 'send_msg' and params.get('message_type') == 'private'
             interim = INTERIM_SEND.get() == (PREFIX+target, outgoing_text(params.get('message')))
             capture = False
+            observe_share = False
             try:
                 turn = active()
                 same_agent = (turn is not None and turn.calls.get('agent_runs')
                               and turn.session == hashlib.sha256((PREFIX + target).encode()).hexdigest()[:16])
-                capture = (private and (interim or not same_agent) and self.allowed(target)
-                           and str(params.get('self_id', BOT)) == BOT)
+                permitted = private and self.allowed(target) and str(params.get('self_id', BOT)) == BOT
+                observe_share = permitted and matching(target) is not None
+                capture = permitted and (interim or not same_agent)
             except Exception:
                 self.stats['record_failures'] += 1
             conversation = await self.cid(target) if capture else ''
             # An exception or unknown result never becomes a confirmed entry.
             receipt = await original(action, **params)
+            if observe_share and (mid := message_id(receipt)):
+                matching(target).message_id = mid
+            if observe_share and not capture:
+                try:
+                    await asyncio.to_thread(self.store.record_share, target, receipt)
+                except Exception as error:
+                    LOG.warning('Share receipt storage unavailable: %s', type(error).__name__)
             if capture:
                 try:
                     if await asyncio.to_thread(self.store.record, target, outgoing_text(params.get('message')), receipt, conversation, 'interim' if interim else 'private_api'):
@@ -72,6 +82,27 @@ class PrivateOutbound:
                     self.stats['record_failures'] += 1
                     LOG.warning('Confirmed private history not saved: %s', type(error).__name__)
             return receipt
+
+        async def call_action(action, **params):
+            event = WORLD_TURN.get()
+            target = str(params.get('user_id', ''))
+            private = action == 'send_private_msg' or action == 'send_msg' and params.get('message_type') == 'private'
+            if (event is None or not private or matching(target) or str(params.get('self_id', BOT)) != BOT
+                    or event.unified_msg_origin != PREFIX+target or not event.get_extra('dafeiyu_world_tool_inflight')):
+                return await observe_action(action, **params)
+            parts = params.get('message')
+            media = [p.get('type') for p in parts if isinstance(p,dict)] if isinstance(parts,list) else []
+            media = ['audio' if kind=='record' else kind for kind in media if kind in ('record','image')]
+            source = owner_delivery_source(event,media)
+            if source not in ('world_share','world_progress') or not self.allowed(target):
+                return await observe_action(action, **params)
+            result, mid = await send_world(event, source, lambda: observe_action(action, **params))
+            if mid:
+                text = outgoing_text([p for p in parts if isinstance(p,dict) and p.get('type') in ('plain','text')]
+                                     if isinstance(parts,list) else parts)
+                append_receipt(event,text,'reply',media,mid)
+                event.set_extra('dafeiyu_world_tool_confirmed',True)
+            return result
 
         call_action._dafeiyu_outbound_owner = self
         bot.call_action = call_action

@@ -159,6 +159,68 @@ class Outbound(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TimeoutError):await self.send()
         self.assertFalse(self.obj.store.recent(FRIEND, 'native-one'))
 
+    def world_share(self, key):
+        from dafeiyu.initiative.spontaneous_store import InitiativeStore
+        store = InitiativeStore(self.root/'proactive.db')
+        e = event(uid=OWNER)
+        e.set_extra('fishworld_wake_id', key)
+        e.message_obj.message_id='fishworld_'+key
+        e.set_extra('dafeiyu_contact_store', store)
+        store.reserve_contact('world:'+key)
+        e.set_extra('dafeiyu_contact_reservation','world:'+key)
+        return e, store
+
+    async def test_background_tool_uses_onebot_receipt_and_logs_no_chat_text(self):
+        from data.plugins.dafeiyu_runtime import delivery
+        from dafeiyu.runtime import share_receipts
+        e,store = self.world_share('explicit')
+        e.set_extra('dafeiyu_world_tool_inflight', True)
+        token = delivery.WORLD_TURN.set(e)
+        try:
+            with patch.object(delivery.logger,'info') as log:
+                await self.send('茶泡开了。', uid=FRIEND)
+                self.assertFalse(delivery.receipts(e))
+                await self.send('茶泡开了。', uid=OWNER)
+                await self.send('茶泡开了。', uid=OWNER)
+                self.assertEqual(len(delivery.receipts(e)),1)
+                self.assertEqual(delivery.receipts(e)[0]['message_id'],'123')
+                self.assertNotIn('茶泡开了',str(log.call_args_list))
+        finally:
+            delivery.WORLD_TURN.reset(token)
+        self.assertEqual(store.status()['sent_today'],1)
+        self.assertEqual(len(share_receipts.find(self.obj.store.path,OWNER,['world:explicit'])),1)
+
+    async def test_world_final_without_id_is_reconciled_after_restart_without_resending(self):
+        from astrbot.api.event import MessageChain
+        from data.plugins.dafeiyu_runtime import delivery
+        from data.plugins.dafeiyu_runtime.reliability import ReplyReliability
+        from dafeiyu.initiative.spontaneous_store import InitiativeStore
+        from dafeiyu.runtime.share_receipts import capture
+        e, store = self.world_share('late')
+        send = AsyncMock(return_value=True)
+        replies = ReplyReliability(send)
+        self.assertIs(await replies._send_direct(e,MessageChain([Plain('今天第一次到这条街。')])),False)
+        self.assertFalse(delivery.receipts(e))
+        self.assertEqual(store.status()['sent_today'],0)
+        with capture(OWNER,'world:late'):
+            self.obj.store.record_share(OWNER,{'retcode':0,'data':{'message_id':9876}})
+        restored = InitiativeStore(store.path)
+        self.assertEqual(restored.reconcile_shares(self.obj.store.path,OWNER),['world_share'])
+        self.assertFalse(restored.reconcile_shares(self.obj.store.path,OWNER))
+        self.assertEqual(restored.status()['sent_today'],1)
+        send.assert_awaited_once()
+
+    async def test_world_final_tracks_qq_even_when_astrbot_discards_the_return_value(self):
+        from astrbot.api.event import MessageChain
+        from data.plugins.dafeiyu_runtime import delivery
+        from data.plugins.dafeiyu_runtime.reliability import ReplyReliability
+        e, store = self.world_share('native')
+        async def routed(event, chain):
+            await self.send('骑车真快。',uid=OWNER)
+        self.assertTrue(await ReplyReliability(routed)._send_direct(e, MessageChain([Plain('骑车真快。')])))
+        self.assertEqual([r['message_id'] for r in delivery.receipts(e)],['123'])
+        self.assertEqual(store.status()['sent_today'],1)
+
     async def test_metadata_failure_never_replays_or_changes_confirmed_send(self):
         await self.obj.observe_bot();original = self.obj.wrappers[0][1]
         with patch.object(self.obj.store, 'record', side_effect=OSError('synthetic')):

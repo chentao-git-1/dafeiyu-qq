@@ -117,7 +117,7 @@ def settings(config, binding=None) -> dict:
 
 
 @register(
-    "astrbot_plugin_fishworld", "Fishworld AstrBot Contributors", "鱼的世界轮询与自动唤醒", "0.1.0"
+    "astrbot_plugin_fishworld", "Fishworld AstrBot Contributors", "鱼的世界轮询与自动唤醒", "0.1.2"
 )
 class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -841,6 +841,15 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                 self.heartbeat_standalone_reply(event, response)
             valid = (event.get_extra("fishworld_heartbeat_standalone_valid") if event.get_extra("fishworld_heartbeat_standalone")
                      else event.get_extra("dafeiyu_generation_valid") and not event.get_extra("dafeiyu_generation_failure_kind"))
+            source = event.get_extra('dafeiyu_world_choice') or {}
+            if event.get_extra('fishworld_optional_owner_reply') and not event.get_extra('fishworld_manual_wake'):
+                if not valid:
+                    outcome = 'invalid_decision'
+                elif event.get_extra('dafeiyu_world_share_final') or event.get_extra('dafeiyu_world_tool_confirmed'):
+                    outcome = 'selected'
+                else:
+                    outcome = 'filtered' if source.get('share') in ('chat','progress') else 'no_share_this_turn'
+                logger.info('[initiative-decision] source=world_share outcome=%s', outcome)
             if valid:
                 self._acknowledge_heartbeat(event, snapshot, board_decided=True)
             try:

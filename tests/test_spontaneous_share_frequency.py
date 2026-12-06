@@ -251,6 +251,51 @@ class SpontaneousShareFrequency(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(timing['daily_message_limit'])
         self.assertEqual(timing['initiative_min_gap_minutes'], 0)
 
+    async def test_late_tagged_receipt_survives_restart_and_never_resends(self):
+        from dafeiyu.runtime.share_receipts import capture
+        self.record_receipt = False
+        body = '刚把一本画册看完了。'
+        self.offer('book', 'life', body)
+        await self.tick()
+        self.assertEqual(self.store.status()['last_attempt_status'], 'unknown')
+        self.assertEqual(self.store.recent_sent(), [])
+        key = 'ordinary:' + self.store.day(self.now) + ':0'
+        self.outgoing.record(OWNER, body, {'message_id': 81001})
+        with capture('7000000003', key):
+            self.outgoing.record('7000000003', body, {'message_id': 81002})
+        self.reopen()
+        await self.tick(65)
+        self.assertEqual(self.store.status()['sent_today'], 0)
+        with capture(OWNER, key):
+            self.outgoing.record(OWNER, body, {'message_id': 81003})
+        await self.tick(65)
+        self.assertEqual(self.store.status()['sent_today'], 1)
+        self.assertEqual(self.store.status()['last_attempt_status'], 'sent')
+        self.reopen()
+        await self.tick(65)
+        self.assertEqual(self.store.status()['sent_today'], 1)
+        self.send.assert_awaited_once()
+        self.assertEqual(self.store.recent_sent()[0]['body'],body)
+        await self.tick(17*60)
+        self.assertTrue(self.store.sharing_again_without_reply())
+
+    async def test_diagnostics_distinguish_no_material_decline_and_transport_failure(self):
+        await self.tick()
+        self.assertEqual(self.store.status()['last_skip_reason'], 'no_candidates')
+        self.offer('a','life','今天把画册翻到了最后。')
+        self.drafts['a'] = dict(candidate_id='',text='',source_quote='',activity_day='',related_message_ids=[], reason='想歇一会儿', reconsider_after_minutes=1)
+        await self.tick(60)
+        self.assertEqual(self.store.status()['last_skip_reason'], 'model_no_action')
+        self.sources.clear()
+        self.offer('b','life','画好的后一页颜色更淡。')
+        self.send.side_effect = None
+        self.send.return_value = False
+        await self.tick(61)
+        self.assertEqual(self.store.status()['last_attempt_status'], 'failed')
+        self.assertFalse(self.store.status()['awaiting_reply'])
+        self.assertEqual(self.store.status()['sent_today'], 0)
+        self.send.assert_awaited_once()
+
     async def test_later_share_with_missing_receipt_stops_the_chain_after_restart(self):
         self.offer('sketch', 'life', '画里的树影总算画顺了。', minutes=1)
         await self.tick()

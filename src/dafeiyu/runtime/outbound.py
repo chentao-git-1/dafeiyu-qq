@@ -8,6 +8,8 @@ import re
 import sqlite3
 import time
 
+from dafeiyu.runtime import share_receipts
+
 BOT = '7000000002'
 PREFIX = 'dafeiyu-qq:FriendMessage:'
 MARKER = '【本会话已确认发出的主动消息】'
@@ -61,6 +63,10 @@ class OutboundStore:
                 PRIMARY KEY(qq,message_id))''')
             db.execute('CREATE INDEX IF NOT EXISTS outgoing_peer_time ON outgoing(qq,sent_at)')
             db.execute('CREATE TABLE IF NOT EXISTS forgotten_outgoing (qq TEXT, message_id TEXT, at REAL, PRIMARY KEY(qq,message_id))')
+            db.execute('''CREATE TABLE IF NOT EXISTS wire_share_receipts (
+                qq TEXT NOT NULL, tag TEXT NOT NULL, message_id TEXT NOT NULL, at REAL NOT NULL,
+                PRIMARY KEY(qq,message_id))''')
+            db.execute('CREATE INDEX IF NOT EXISTS share_by_tag ON wire_share_receipts(qq,tag)')
         self.path.chmod(0o600)
 
     @contextmanager
@@ -86,9 +92,24 @@ class OutboundStore:
                 return False
             changed = db.execute('INSERT OR IGNORE INTO outgoing VALUES (?,?,?,?,?,?)',
                 (str(qq), mid, at, text.strip(), str(cid or ''), str(source)[:40])).rowcount
+            attempt = share_receipts.matching(qq)
+            if changed and attempt:
+                share_receipts.record(db, attempt, mid, at)
+                db.execute('DELETE FROM wire_share_receipts WHERE at<?', (self.clock()-RETENTION,))
             db.execute('DELETE FROM outgoing WHERE sent_at<?', (self.clock() - RETENTION,))
             db.execute('DELETE FROM outgoing WHERE rowid NOT IN (SELECT rowid FROM outgoing ORDER BY sent_at DESC LIMIT 5000)')
         return bool(changed)
+
+    def record_share(self, qq, receipt):
+        """Capture a wake's transport ID without duplicating its native chat history."""
+        attempt = share_receipts.matching(qq)
+        mid = message_id(receipt)
+        if not attempt or not mid:
+            return
+        with self.connect() as db:
+            if not db.execute('SELECT 1 FROM forgotten_outgoing WHERE qq=? AND message_id=?', (str(qq),mid)).fetchone():
+                share_receipts.record(db, attempt, mid, self.clock())
+                db.execute('DELETE FROM wire_share_receipts WHERE at<?', (self.clock()-RETENTION,))
 
     def recent(self, qq, cid, before=None):
         before = self.clock() if before is None else before
@@ -112,6 +133,7 @@ class OutboundStore:
             for row in rows[:1] if latest else rows:
                 db.execute('INSERT OR IGNORE INTO forgotten_outgoing VALUES (?,?,?)', (str(qq), row['message_id'], self.clock()))
                 db.execute('DELETE FROM outgoing WHERE qq=? AND message_id=?', (str(qq), row['message_id']))
+                db.execute('DELETE FROM wire_share_receipts WHERE qq=? AND message_id=?', (str(qq), row['message_id']))
 
     def status(self):
         with self.connect() as db:
