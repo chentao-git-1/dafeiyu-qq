@@ -13,7 +13,7 @@ from astrbot.core.message.components import At, Image, Plain, Record
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
     AiocqhttpMessageEvent,
 )
-from .delivery import INTERIM_SEND, RECEIPTS_KEY, append_receipt
+from .delivery import INTERIM_SEND, RECEIPTS_KEY, append_receipt, owner_delivery_source, send_world
 from dafeiyu.runtime.diagnostics import phase
 from dafeiyu.dialogue.action_facts import system_notice
 from .text_pacing import OwnerTextPacing
@@ -90,19 +90,26 @@ class ReplyReliability:
             state["write_started"] = state["write_started"] or mutating
 
     @staticmethod
-    def confirm_delivery(event, components, purpose='reply'):
+    def confirm_delivery(event, components, purpose='reply', mid=None):
         text=' '.join(str(getattr(p,'text','') or '').strip() for p in components if isinstance(p,(Plain,Record))).strip()
         media=['image' if isinstance(p,Image) else 'audio' for p in components if isinstance(p,(Image,Record))]
-        append_receipt(event,text,purpose,media)
+        append_receipt(event,text,purpose,media,mid)
 
     async def _send_direct(self, event, message, purpose='reply'):
         policy=getattr(AiocqhttpMessageEvent,'_dafeiyu_group_reply_policy',None)
         if policy is not None and not policy(event,message):return False
         components=list(getattr(message,'chain',[]) or [])
         with phase('send', event):
-            result=await asyncio.wait_for(
-                self.original_send(event, message), timeout=self.send_timeout
-            )
+            def send():
+                return asyncio.wait_for(self.original_send(event, message), timeout=self.send_timeout)
+            source = owner_delivery_source(event, ['image'] if any(isinstance(p, Image) for p in components) else ())
+            if purpose == 'reply' and source in ('world_share','world_progress'):
+                result, mid = await send_world(event, source, send)
+                if mid:
+                    self.confirm_delivery(event, components, purpose, mid)
+                    return True
+                return False
+            result = await send()
         if result is not False:self.confirm_delivery(event,components,purpose)
         return result
 
@@ -193,6 +200,9 @@ class ReplyReliability:
             logger.warning(
                 "QQ delivery failed: type=%s media=%s", type(error).__name__, has_media
             )
+            if owner_delivery_source(event) in ('world_share','world_progress'):
+                # An ambiguous send may already have reached QQ. Never replay its media as text.
+                return
             if not has_media:
                 if state:
                     state["delivery_failed"] = True
