@@ -1,5 +1,5 @@
 """Bounded, attributed episodes. Conversation mood is deliberately ephemeral."""
-from contextlib import contextmanager
+from contextlib import closing
 import datetime as dt
 import hashlib
 import json
@@ -50,7 +50,7 @@ class Episodes:
     def __init__(self, path):
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute('''CREATE TABLE IF NOT EXISTS episodes(
                 id INTEGER PRIMARY KEY, owner TEXT NOT NULL, kind TEXT NOT NULL,
                 topic TEXT NOT NULL, phase TEXT NOT NULL, detail TEXT NOT NULL,
@@ -60,31 +60,26 @@ class Episodes:
             c.execute('CREATE INDEX IF NOT EXISTS episode_owner_updated ON episodes(owner,updated)')
         path.chmod(0o600)
 
-    @contextmanager
     def connect(self):
         c = sqlite3.connect(str(self.path), timeout=3)
         c.row_factory = sqlite3.Row
-        try:
-            with c:
-                yield c
-        finally:
-            c.close()
+        return c
 
     def prune(self):
         now = time.time()
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute("DELETE FROM episodes WHERE kind='event' AND updated<?", (now - 180*86400,))
             c.execute("DELETE FROM episodes WHERE kind='event' AND phase IN ('resolved','cancelled') AND updated<?", (now - 90*86400,))
             c.execute('DELETE FROM episodes WHERE id NOT IN (SELECT id FROM episodes ORDER BY updated DESC LIMIT 500)')
 
     def get(self, number):
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             row = c.execute('SELECT * FROM episodes WHERE id=?', (number,)).fetchone()
         return dict(row) if row else None
 
     def search(self, query='', owner='', limit=5):
         # Literal substring match; LIKE wildcards never turn a query into a dump.
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             rows = c.execute('SELECT * FROM episodes WHERE (?="" OR owner=?) ORDER BY updated DESC LIMIT 500', (owner, owner)).fetchall()
         tokens = [key(t) for t in re.split(r'\s+', query) if t]
         results = []
@@ -157,7 +152,7 @@ class Episodes:
                     raise ValueError('相对日期与北京时间不符。')
         digest = hashlib.sha256(json.dumps([actor, origin, str(mid), kind, topic, evidence, phase], ensure_ascii=False).encode()).hexdigest()
         now = time.time()
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             prior = c.execute('SELECT id FROM episodes WHERE digest=?', (digest,)).fetchone()
             if prior:
                 return self.get(prior['id'])
@@ -179,7 +174,7 @@ class Episodes:
         row = self.get(number)
         if not row or (row['owner'] != actor and actor != OWNER):
             raise ValueError('只能删除自己的往事；爸爸可以管理全部。')
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute('DELETE FROM episodes WHERE id=?', (number,))
 
     def observe(self, actor, origin, mid, text):

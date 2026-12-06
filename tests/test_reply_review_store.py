@@ -1,5 +1,6 @@
 """Offline state transitions for model-chosen reply review times."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -101,7 +102,7 @@ class ReplyReviewStore(unittest.TestCase):
                                    ('consumed', 1, None), ('cancelled', None, None)]:
             with self.subTest(kind=kind):
                 self.path = self.path.with_name(kind + '.db')
-                with sqlite3.connect(self.path) as db:
+                with closing(sqlite3.connect(self.path)) as db, db:
                     db.execute('CREATE TABLE reply_waits(key TEXT PRIMARY KEY,sent_at REAL NOT NULL,'
                                'due_at REAL,current INTEGER UNIQUE)')
                     db.execute('INSERT INTO reply_waits VALUES(?,?,?,?)', (kind, self.now, due, current))

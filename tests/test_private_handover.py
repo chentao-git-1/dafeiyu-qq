@@ -1,6 +1,7 @@
 """Offline replay at the QQ / FishWorld / generated work boundaries."""
 import asyncio
 from collections import Counter
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 import sqlite3
@@ -218,12 +219,12 @@ class Handover(unittest.IsolatedAsyncioTestCase):
         e,src=await self.turn("给她们拍张照")
         path=self.root/mem.FILE
         mem.forget(self.p,NS(is_group=False,actor="owner",origin=e.unified_msg_origin))
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             for name in ("photos","contacts","meeting_lines","reminders"):
                 self.assertEqual(db.execute("SELECT count(*) FROM "+name).fetchone()[0],0)
         with patch.object(mem,"cutoff",return_value=self.at+1):
             await mem.observe(self.p,e,self.say,dict(fish="栖墨#9101",text="九点在图书馆门口见"),"已说出，栖墨现在就能听到。")
-        with sqlite3.connect(path) as db:self.assertEqual(db.execute("SELECT count(*) FROM meeting_lines").fetchone()[0],0)
+        with closing(sqlite3.connect(path)) as db, db:self.assertEqual(db.execute("SELECT count(*) FROM meeting_lines").fetchone()[0],0)
 
 
 if __name__=="__main__":unittest.main(argv=["private_handover"])
