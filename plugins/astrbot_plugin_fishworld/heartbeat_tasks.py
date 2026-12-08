@@ -30,6 +30,7 @@ ACTION_GROUPS = (r"买|购买|采购|打包|下单", r"吃|用餐", r"喝|饮用
                  r"穿上|换上|换装", r"发布|发表", r"阅读|读书|读完|看书")
 REST = {"sleeping": "不动，继续睡。", "quiet": "已查看世界，处于免打扰时段。",
         "continuing": "已查看世界，沿用上轮打算。",
+        "chatting": "已查看世界，正在和爸爸私聊，先不空转。",
         "quota": "已查看世界，今天的模型唤醒额度已用完。", "failed": "本轮未取得可用的世界现状。",
         "unavailable": "已查看世界，排队时快照过期或本轮工具不可用，待办保留。"}
 
@@ -160,7 +161,7 @@ class HeartbeatTasks:
         '\n世界行动仍使用这轮原有工具。最终只返回一个 JSON 对象：'
         '{"heartbeat":{},"owner_reply":""}。待办改动和下次考虑的时间放在 heartbeat 内。'
         '决定休息时可以写 heartbeat.summary 为“不动”。'
-        'owner_reply 默认留空；只有确实想向主人分享或交付时才填写要发的短消息。'
+        '只要没在睡觉、爸爸也没说在忙，有刚发生的小事、感受、吐槽或单纯想起爸爸，都可以填 owner_reply 发句 QQ 碎碎念，不用太克制；没话想说时留空即可。'
         '内部记录由程序根据这一轮的动作回执生成。'
     )
 
@@ -373,6 +374,13 @@ class HeartbeatTasks:
         event.set_extra("fishworld_heartbeat_standalone_valid", True)
         reply = obj.get("owner_reply")
         if isinstance(reply, str) and 0 < len(reply.strip()) <= 600 and not event.get_extra("dafeiyu_confirmed_delivery"):
+            bare = reply.strip().strip("。！!？?，,、~～…（）()[]【】 ")
+            if bare in ("不动", "本轮自主活动", "无", "略", "安静", "继续", "保持安静", "不发", "不分享"):
+                return
+            if re.fullmatch(r"[（(\[【][^）)\]】]{1,80}[）)\]】]", reply.strip()) and re.search(
+                r"发给你|没发|没有|不发|不动|安静|本轮|系统|回执|工具|心跳", reply
+            ):
+                return
             prepare = event.get_extra("fishworld_tieba_share_text")
             if prepare:
                 reply = prepare(reply)
@@ -416,6 +424,14 @@ class HeartbeatTasks:
                 match = next((r for r in turn.receipts if task and proves_task(task, done.get("evidence"), r)), None)
                 if match and turn.notes.complete(done["id"], task):
                     completed = f"已办好：{task}。{match.text[:160]}"
+            drop = (choice or {}).get("todo_drop")
+            if (valid and not event.get_extra("dafeiyu_generation_framing_recovered")
+                    and isinstance(drop, dict) and isinstance(drop.get("id"), str)):
+                task = turn.tasks.get(drop["id"])
+                reason = " ".join(str(drop.get("reason") or "").split())[:120]
+                if task and len(reason) >= 2 and turn.notes.cancel(drop["id"], task, reason):
+                    note_text = f"已取消待办：{task}（{reason}）"
+                    completed = f"{completed}；{note_text}" if completed else note_text
             add = (choice or {}).get("todo_add")
             if (isinstance(add, dict) and add.get("priority") in ("P0", "P1", "P2")
                     and isinstance(add.get("text"), str) and 0 < len(add["text"].strip()) <= 160

@@ -531,5 +531,67 @@ class OwnerBubbleDelivery(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(texts, parts)
                 self.assertFalse(incoming.is_stopped())
 
+    async def test_readonly_tool_and_claim_authored_lines_split_without_flag_but_stay_uninterruptible(self):
+        parts = ['屋里有点闷', '我刚去厨房转了一圈']
+        body = '\n'.join(parts)
+        for mode, focus, extra_fields, expect_split in (
+            ('world_now', ['social', 'self'], {}, True),
+            ('jingjing_any_tool', ['social'], {}, True),
+            ('world_now', ['social', 'self'], {'split_bubbles': False}, False),
+            ('dafeiyu_flow_write', ['social'], {}, False),
+            ('dafeiyu_action_facts', ['social'], {}, False),
+            ('world_now', ['action'], {}, False),
+            ('world_now', ['social', 'help'], {}, False),
+        ):
+            with self.subTest(mode=mode, focus=focus, extra_fields=extra_fields):
+                self.plugin.reviewed = AsyncMock(return_value=NS(segments=[body]))
+                self.turn += 1
+                event, _ = await self.ready('你在干嘛？', message_id=str(self.turn))
+                claims = []
+                if mode == 'world_now':
+                    event.set_extra('dafeiyu_dialogue_tool_evidence',
+                                    [dict(tool='world_now', result='现在 22:00 · 厨房', complete=True)])
+                    claims = [dict(kind='external_action', span=parts[-1], evidence_ids=['tool:world_now'])]
+                elif mode == 'dafeiyu_action_facts':
+                    event.set_extra(mode, [dict(id='local_action:0', action='text_mode', status='confirmed')])
+                else:
+                    event.set_extra(mode, True)
+                obj = dict(json.loads(base.envelope(body, claims=claims)), focus=focus, **extra_fields)
+                response = NS(completion_text=json.dumps(obj, ensure_ascii=False), tools_call_name=[])
+                await self.plugin.review_response(event, response)
+                self.assertIs(event.get_extra(OWNER_BUBBLES), expect_split)
+                self.assertFalse(event.get_extra(INTERRUPTIBLE_TAIL))
+                incoming = f.event('等一下，换个话题')
+                texts, _ = await self.send_with_arrivals(event, response.completion_text, [incoming])
+                self.assertEqual(texts, parts if expect_split else [body])
+
+    async def test_metadata_or_framing_recovery_still_splits_authored_lines_uninterruptibly(self):
+        parts = ['刚醒一会儿', '屋里有点闷', '你那边忙完没']
+        body = '\n'.join(parts)
+        # 1. Fenced JSON framing recovery (original_object=False, framing_recovered=True)
+        self.turn += 1
+        event, _ = await self.ready('在干嘛呢', message_id=str(self.turn))
+        social_json = json.dumps(dict(json.loads(base.envelope(body)), focus=['social']), ensure_ascii=False)
+        fenced = '```json\n' + social_json + '\n```'
+        response = NS(completion_text=fenced, tools_call_name=[])
+        await self.plugin.review_response(event, response)
+        self.assertIs(event.get_extra(OWNER_BUBBLES), True)
+        self.assertFalse(event.get_extra(INTERRUPTIBLE_TAIL))
+        _, bot = await self.deliver(event=event, body=response.completion_text)
+        self.assertEqual(self.texts(bot), parts)
+
+        # 2. Claim recovery when response_review is off (recover=True, body unchanged)
+        self.turn += 1
+        event2, _ = await self.ready('在干嘛呢', message_id=str(self.turn))
+        bad_claim = [dict(kind='self_activity', span=parts[0], evidence_ids=['missing:source'])]
+        claim_json = json.dumps(dict(json.loads(base.envelope(body, claims=bad_claim)), focus=['social', 'self']), ensure_ascii=False)
+        response2 = NS(completion_text=claim_json, tools_call_name=[])
+        with patch.object(self.plugin, 'model_verification_enabled', return_value=False):
+            await self.plugin.review_response(event2, response2)
+        self.assertIs(event2.get_extra(OWNER_BUBBLES), True)
+        self.assertFalse(event2.get_extra(INTERRUPTIBLE_TAIL))
+        _, bot2 = await self.deliver(event=event2, body=response2.completion_text)
+        self.assertEqual(self.texts(bot2), parts)
+
 
 if __name__=='__main__':unittest.main()

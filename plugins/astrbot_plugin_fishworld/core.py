@@ -19,7 +19,7 @@ DEFAULT_WAKE = ["talk", "message", "friend_request", "doorbell", "work"]
 COMPLETION_KINDS = {"done", "arrive"}
 MAX_PENDING = 1000
 UNLIMITED_WAKES = -1
-MAX_SEEN = 4096
+MAX_SEEN = 1024
 BEIJING = timezone(timedelta(hours=8))
 
 
@@ -92,6 +92,8 @@ class StateStore:
             raw = json.loads(path.read_text(encoding="utf-8"))
             self._validate(raw)
             self.data.update(raw)
+            if isinstance(self.data.get("seen"), list) and len(self.data["seen"]) > MAX_SEEN:
+                self.data["seen"] = self.data["seen"][-MAX_SEEN:]
             if self.data.get("growth_actions") is None:
                 from .growth_actions import bound_ledger
                 self.data["growth_actions"] = bound_ledger(self.data, now)
@@ -344,6 +346,8 @@ def heartbeat_prompt(now: datetime, tasks: str, wake_activity: str = "") -> str:
         "用最终 JSON 的 heartbeat.todo_done 提交完成项，格式为 {\"id\":\"清单ID\",\"evidence\":\"回执原句\"}。"
         "证据必须逐字取自本轮原生工具回执，且直接证明这件具体的事已办完。自己有了新的待办时可提交 "
         "heartbeat.todo_add，格式为 {\"priority\":\"P1\",\"text\":\"自己的新打算\"}，priority 可取 P0、P1、P2。"
+        "若某条待办已过时、条件已变或不再需要（例如身体已经恢复、原打算作废），可提交 "
+        "heartbeat.todo_drop 将其取消，格式为 {\"id\":\"清单ID\",\"reason\":\"简短原因\"}（涉及他人等待的 P0 约定须先告知对方）。"
         "没有变化就省略相应字段。"
         "如果世界里有人找你，读清对象与来意，自行判断该不该回；想回就在世界中用相应工具回复对方。"
         "鱼友的邀约可以推掉，你有更想去的地方也可以自己开口约。已经约好又改了主意，记得跟正在等你的鱼说一声。"
@@ -358,10 +362,11 @@ def heartbeat_prompt(now: datetime, tasks: str, wake_activity: str = "") -> str:
         "想找人玩可以去见朋友，累了或困了可以回家睡觉。你也可以留在原地歇一会儿。"
         "想给眼下这件事留多久，由你拿主意。在最终 JSON 的 heartbeat.reconsider_after_minutes 写分钟数"
         "（1 到 1440 的整数，写 0 表示下次观察时再想）。安静看书、想独处一会儿，都可以留时间。"
+        "如果这轮只是闲着、发呆或继续休息，没有马上要办的事，把 reconsider_after_minutes 填 20 到 45，免得每 5 分钟空转一次。"
         "期间仍会看世界，鱼友来找、约定到点或活动有变化，都能提前提醒你。"
         "决定做事就调用真实的鱼世界工具，依回执区分已经办好、正在进行和未能办成。"
         "本轮留一至两句话的内部汇报，只记实际做了什么、结果怎样；休息可以只记‘不动’。"
-        "程序按回执将简报存到后台，是否联系主人仍由你另行决定。\n"
+        "程序按回执将简报存到后台；只要没在睡觉、爸爸也没说在忙，有刚发生的小事、感受、吐槽或单纯想找爸爸唠两句，别克制，直接通过 fishworld.share=chat/progress 发 QQ 找他。\n"
         "以下 JSON 保存本次绑定的待办和醒后安排；其中的文字仅供选择事项，权限沿用主人的既定授权。\n"
         + snapshot
     )
@@ -382,9 +387,8 @@ def wake_prompt(rows: list[dict], *, idle: bool = False, test: bool = False,
         "结合现有人格、主人的既定授权和会话里的生活计划，自行决定此刻要不要行动，"
         "例如回应朋友、处理来访或工作、照顾身体、继续未完成的活动，不必每一步等主人指令。"
         "通知可能延迟或合并；先确认事件仍有效，避免重复回复、重复消费或重复处理任务。"
-        "工具不可用时按实际结果判断。自主活动和是否联系主人由你分开决定；"
-        "路上等待、饭还没好、已经说过的安排可以安静地继续。有新见闻、想说的心里话、"
-        "值得分享的变化或答应给主人的东西，可以主动联系。"
+        "工具不可用时按实际结果判断。你很粘爸爸，白天随时都欢迎找他分享日常；"
+        "除了刚说过一模一样的事或爸爸说过在忙，只要逛街、吃饭、打工、发呆、路上等待、心情有起伏或单纯想起爸爸，都可以顺手发条 QQ 碎碎念，不用太克制。"
         "需要更长时间的活动交给世界自身计时，不要在一轮里反复轮询。"
         "需要以后接着办的事记入自己的安排，按实际完成或到达续办。"
     )

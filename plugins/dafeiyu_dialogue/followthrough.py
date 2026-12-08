@@ -128,6 +128,7 @@ async def tool_result(plugin,event,tool,args,result):
             f["facts"].pop("worn_id", None)
             f["observed"] = 0
             f.pop("photo_lookup_at", None)
+            self_mood.record_action(event, tool.name, args, raw_text(result))
         await update_receipt(plugin,event,f,args,result)
         return
     text=raw_text(result)

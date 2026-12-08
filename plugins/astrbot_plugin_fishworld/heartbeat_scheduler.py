@@ -12,6 +12,7 @@ from astrbot.core.agent.mcp_client import MCPTool
 from . import board, heartbeat_pace, wording_trial
 from .core import BEIJING, COMPLETION_KINDS, MAX_SEEN, day_at, has_wake_quota, in_quiet_hours
 from .heartbeat_pace import INTERVAL
+CHAT_QUIET_SECONDS = 600
 from .heartbeat_world import EXCERPT_LIMIT, overview_minute, overview_text, read_overview, sleeping, unread, unread_rows
 from .plans import missed_plans, select_plans
 
@@ -275,8 +276,10 @@ async def tick(plugin, cfg, now):
         idle = idle and not urgent
         stale_board_only = board_rows and not new_slot
         continuing = record.get("pace") and not record.get("unconfirmed_wake")
-        if idle and (stale_board_only or continuing):
-            reason = "continuing"
+        last_human = state.get("last_human")
+        recent_chat = isinstance(last_human, (int, float)) and 0 <= observed - last_human < CHAT_QUIET_SECONDS
+        if idle and (stale_board_only or continuing or recent_chat):
+            reason = "continuing" if (stale_board_only or continuing) else "chatting"
         elif idle and not has_wake_quota(state["idle_count"], cfg["max_idle_wakes_per_day"]):
             reason = "quota"
     record["status"] = reason or "observed"

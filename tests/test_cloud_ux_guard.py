@@ -259,6 +259,47 @@ class UXGuardTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.guard.rewrite_if_repeated(event, original), original)
             call.assert_awaited_once()
 
+    async def test_rhythm_hint_detects_two_line_comma_period_rut_and_stays_isolated_in_turn_marker(self):
+        event = Event()
+        event.set_extra("dafeiyu_generation_contract", True)
+        self.guard._save(event.unified_msg_origin, "嗯，刚收拾完。\n屋里暖和了，打算歇会儿。")
+        self.guard._save(event.unified_msg_origin, "嗯，刚喝了点水。\n风挺大的，明天再出门。")
+        req = SimpleNamespace(system_prompt="existing")
+        await self.guard.prepare(event, req)
+        marker = "<!-- BEGIN_DAFEIYU_RHYTHM_HINT -->"
+        end = "<!-- END_DAFEIYU_RHYTHM_HINT -->"
+        self.assertIn(marker, req.system_prompt)
+        hint = req.system_prompt.split(marker)[1].split(end)[0]
+        self.assertIn("两段逗号句", hint)
+        self.assertIn("句号", hint)
+        self.assertIn("起手式", hint)
+        # Ensure DAFEIYU_RECENT_REPLIES stays pure JSON and prompt_cache strips RHYTHM_HINT from cached prefix
+        rec_block = req.system_prompt.split("<!-- BEGIN_DAFEIYU_RECENT_REPLIES -->")[1].split("<!-- END_DAFEIYU_RECENT_REPLIES -->")[0]
+        self.assertEqual(len(json.loads(rec_block)), 2)
+        from dafeiyu.dialogue.prompt_cache import TURN_SECTION
+        stripped = TURN_SECTION.sub("", req.system_prompt)
+        self.assertNotIn("DAFEIYU_RHYTHM_HINT", stripped)
+        self.assertNotIn("两段逗号句", stripped)
+        # Varied recent replies should NOT emit a rhythm hint
+        varied = Event("varied-session")
+        varied.set_extra("dafeiyu_generation_contract", True)
+        self.guard._save(varied.unified_msg_origin, "在呀")
+        self.guard._save(varied.unified_msg_origin, "真的假的！\n快给我看看")
+        req2 = SimpleNamespace(system_prompt="existing")
+        await self.guard.prepare(varied, req2)
+        self.assertNotIn(marker, req2.system_prompt)
+        # Three consecutive replies with zero ending punctuation should prompt natural ？/！/～
+        bare = Event("bare-session")
+        bare.set_extra("dafeiyu_generation_contract", True)
+        self.guard._save(bare.unified_msg_origin, "刚吃饱\n这会儿有点困")
+        self.guard._save(bare.unified_msg_origin, "先歇会儿\n晚点再出门")
+        self.guard._save(bare.unified_msg_origin, "风挺大的\n外套穿着暖和")
+        req3 = SimpleNamespace(system_prompt="existing")
+        await self.guard.prepare(bare, req3)
+        self.assertIn(marker, req3.system_prompt)
+        bare_hint = req3.system_prompt.split(marker)[1].split(end)[0]
+        self.assertIn("句末标点", bare_hint)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and Path(sys.argv[1]).is_dir():

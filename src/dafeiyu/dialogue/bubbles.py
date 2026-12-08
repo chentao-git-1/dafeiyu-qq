@@ -24,16 +24,18 @@ def paragraphs(text):
     return [part for part in BLANK_LINE.split(text) if part.strip()]
 
 
-def plan_bubbles(text, choice, *, casual, chat_lines=False):
+def plan_bubbles(text, choice, *, casual, chat_lines=False, authored_lines=False):
     """Return only genuine send boundaries. A single reply needs no plan."""
-    if choice is False or not (casual or choice is True) or structured_text(text):
+    if choice is False or structured_text(text):
         return ()
     if "\n" in text:
+        if not (casual or choice is True or authored_lines):
+            return ()
         if "`" in text or any("\n" in quote[0] for quote in QUOTED.finditer(text)):
             return ()
         # A checked conversational reply can still explicitly choose its line breaks.
         # Detailed answers may use single newlines as soft wraps inside a paragraph.
-        per_line = casual or (chat_lines and choice is True)
+        per_line = casual or authored_lines or (chat_lines and choice is True)
         lines = text.splitlines() if per_line else paragraphs(text)
         parts = tuple(line.strip() for line in lines if line.strip())
         return parts if len(parts) > 1 else ()

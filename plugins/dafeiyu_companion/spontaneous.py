@@ -30,6 +30,7 @@ class InitiativeEngine:
         self.review_provider = None
         self.review_format_failures = 0
         self.review_retry_after = 0.0
+        self.eval_failures = 0
 
     def load_review_provider(self):
         path = self.plugin.path.with_name('review_provider.json')
@@ -226,12 +227,12 @@ class InitiativeEngine:
             try:
                 reviewer = controller.metered_provider(self.review_provider, 'initiative_review')
                 verdict = await review_initiative(reviewer, source, body, recent, previous)
-            except ValueError:
+            except ValueError as error:
                 # The structured reviewer has already retried its schema once for this candidate.
                 self.review_format_failures += 1
                 if self.review_format_failures >= 2:
                     self.review_retry_after = time.monotonic() + 600
-                logger.warning('[initiative-review] MiMo returned no usable verdict; using the session model')
+                logger.warning('[initiative-review] MiMo returned no usable verdict (%s); using the session model', str(error)[:120])
             except Exception as error:
                 logger.warning('[initiative-review] MiMo failed (%s), using the session model', type(error).__name__)
             else:
@@ -334,6 +335,7 @@ class InitiativeEngine:
                 source,body,minutes,await_reply=await choose_initiative(provider,candidates,recent,previous,day,growth=growth,timing=timing,
                     relationships=relationships,include_schedule=True,include_reply_intent=True,mood=self.current_mood())
                 await asyncio.to_thread(self.store.finish_evaluation,day,slot,'selected' if source else 'no_action',minutes)
+                self.eval_failures = 0
                 if not source:
                     await self.skipped('model_no_action')
                     return
@@ -364,7 +366,10 @@ class InitiativeEngine:
                 await asyncio.to_thread(self.store.finish_evaluation,day,slot,'unknown')
                 await asyncio.to_thread(self.store.finish,day,slot,'unknown','interrupted');raise
             except Exception as error:
-                await asyncio.to_thread(self.store.finish_evaluation,day,slot,'failed')
+                self.eval_failures += 1
+                backoff = min(60, 15 * (2 ** min(self.eval_failures - 1, 2)))
+                logger.warning('[initiative] Evaluation failed (%s: %s); retry_in=%sm', type(error).__name__, str(error)[:140], backoff)
+                await asyncio.to_thread(self.store.finish_evaluation,day,slot,'failed',backoff)
                 await asyncio.to_thread(self.store.finish,day,slot,'failed',type(error).__name__)
                 await asyncio.to_thread(self.store.diagnose,'error',type(error).__name__)
             finally:self.current=None

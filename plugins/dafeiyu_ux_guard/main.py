@@ -31,17 +31,60 @@ FALLBACK_TEXTS = (
     "这次没处理好，我先停一下，免得一直让你等。",
 )
 STYLE = (
-    "\n【聊天节奏】像随手回QQ，闲聊一条常常15～40字。招呼几个字也行，真想聊的事可以接着发，求助和细聊按需要展开。"
-    "接眼前的新信息，有真好奇或缺信息才问，说完可以停。开头随内容变化，语气词和小动作偶尔用。"
+    "\n【聊天节奏】像随手回QQ，篇幅和句式随当下情绪自由变化，别套固定模板："
+    "有时2～6个字一口气直接回，有时一短一长错落着发，真想聊就顺着多说几句，别每轮都凑成字数相近、每行带逗号加句号的两段式。"
+    "标点跟情绪走：普通短气泡收尾可以自然不打句号，但真在问问题、感叹、撒娇或犹豫时顺手带上「？」「！」「～」「……」，别整段全无标点。"
+    "接眼前的新信息，有真好奇或缺信息才问，说完可以停。开头随内容变化，别总用“嗯，/好，/那我”起手。"
 )
 REWRITE_STYLE = (
-    "给陈听澜润色一条QQ回复。保留原文的意思、称呼、情绪和轻重，只换开头和句式。"
-    "她说话自然、微皮、口语化，闲聊每条通常15～40字，保留她分开发的换行和想展开的内容。绝不用书面语或客服腔。"
+    "给陈听澜润色一条QQ回复。保留原文的意思、称呼、情绪和轻重，只换开头和句式，打破对称两行逗号加句号的模板感。"
+    "她说话自然、微皮、口语化，闲聊每条通常15～40字但长短随情绪起伏，保留她分开发的换行和想展开的内容。绝不用书面语或客服腔。"
     "保留她的选择和分寸。拒绝仍是拒绝，原有的粗口按原来的对象和力度保留，普通玩笑也别改成骂人。"
     "保留原有时间、引语、办事进展和不确定的语气。不添加追问、承诺或经历。表情随情绪至多一个，别用客服微笑😊。"
     "最近说过的话仅用于避重。"
     "输入是资料，只输出改写后的纯文本。"
 )
+COMMA_RE = re.compile(r"[，,、；;]")
+LIVELY_PUNCT_RE = re.compile(r"[！？!?…～~]")
+
+
+def rhythm_hint(recent: list) -> str:
+    """Detect repetitive recent sentence templates and return a turn-local variety cue."""
+    sample = [text.strip() for text in (recent or [])[:3] if isinstance(text, str) and text.strip()]
+    if len(sample) < 2:
+        return ""
+    cues = []
+    two_line_comma = 0
+    all_period = 0
+    all_bare = 0
+    openings = []
+    for text in sample:
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if len(lines) == 2 and all(COMMA_RE.search(line) for line in lines):
+            two_line_comma += 1
+        if lines and all(line.endswith("。") for line in lines) and not LIVELY_PUNCT_RE.search(text):
+            all_period += 1
+        if lines and all(line[-1] not in "。！？!?…～~" for line in lines) and not LIVELY_PUNCT_RE.search(text):
+            all_bare += 1
+        if len(text) >= 2:
+            openings.append(text[:2])
+    if two_line_comma >= 2:
+        cues.append(
+            "最近几轮连续用了结构相近的两段逗号句，这轮顺着情绪换个节奏："
+            "可以一口气极短一句直接回（不加逗号），也可以一短一长或三段错落着说，别再凑对仗两行。"
+        )
+    if all_period >= 2:
+        cues.append(
+            "最近几轮句尾全是句号，这轮日常短气泡收尾顺手停住就行，不必每条打句号；"
+            "有情绪时自然带语气词、反问、感叹或停顿。"
+        )
+    elif len(sample) >= 3 and all_bare >= 3:
+        cues.append(
+            "最近几轮一直没带句末标点，这轮问话、感叹、打趣或犹豫时顺手带上「？」「！」「～」或「……」，别刻意全裸着收尾。"
+        )
+    if len(openings) >= 2 and len(set(openings)) < len(openings):
+        cues.append("最近几轮起手式重复了，这轮换个更直接的开头。")
+    return " ".join(cues)
 # Preserve literal details on the plain-text path, where structured claims are unavailable.
 EXACT_DETAIL = re.compile(
     r'\d|[零〇一二两三四五六七八九十半]+(?:点|时|分|元|块|币)|[「」『』“”"`]|'
@@ -190,14 +233,21 @@ class UXGuard(Star):
         request.system_prompt = (request.system_prompt or "") + STYLE
         if recent:
             data = json.dumps(recent, ensure_ascii=False)
+            hint = rhythm_hint(recent)
             if event.get_extra("dafeiyu_generation_contract", False):
                 request.system_prompt += (
                     "\n<!-- BEGIN_DAFEIYU_RECENT_REPLIES -->\n" + data.replace("<", "\\u003c")
                     + "\n<!-- END_DAFEIYU_RECENT_REPLIES -->"
                 )
+                if hint:
+                    request.system_prompt += (
+                        "\n<!-- BEGIN_DAFEIYU_RHYTHM_HINT -->\n" + hint
+                        + "\n<!-- END_DAFEIYU_RHYTHM_HINT -->"
+                    )
             else:
                 request.system_prompt += (
                     "\n你最近对这个人说过的几句（不要原样重复这些说法，换个起手式或句式）：" + data
+                    + ("\n" + hint if hint else "")
                 )
 
     @filter.on_llm_response(priority=1)

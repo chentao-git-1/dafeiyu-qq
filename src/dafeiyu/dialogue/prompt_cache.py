@@ -9,7 +9,8 @@ from dafeiyu.media.voice.transcription import EMOTIONS
 TURN_SECTION = re.compile(
     r"(?:^|\n)<!-- BEGIN_(?P<name>DAFEIYU_(?:"
     r"DIALOGUE_V2|HISTORICAL_TOOLS|GROUP_DATA|LEARNING_DATA|RELATIONSHIP|ACTION_FACTS|WORDING_TRIAL|"
-    r"REQUEST_DATA|DIARY|WORLD_SNAPSHOT|WORLD_PREFETCH|WORLD_FACT_CHECK|PLACE_HISTORY|WORLD_DETAIL|WORLD_PLAN|WORLD_FOLLOWUP|WORLD_CONTINUITY|WORLD_HANDOVER|CONFIRMED_MEETINGS|PEER_DIALOGUE|SELF_MOOD|MOOD_RECEIPTS|MOOD_CONNECTIONS|ROUTE_TURN|SPOKEN_QUOTE|RECENT_REPLIES|COMPANION_CLOCK|ROUTES|PREFERENCES)"
+    r"REQUEST_DATA|DIARY|WORLD_SNAPSHOT|WORLD_PREFETCH|WORLD_FACT_CHECK|PLACE_HISTORY|WORLD_DETAIL|WORLD_PLAN|WORLD_FOLLOWUP|WORLD_CONTINUITY|WORLD_HANDOVER|CONFIRMED_MEETINGS|PEER_DIALOGUE|SELF_MOOD|MOOD_RECEIPTS|MOOD_CONNECTIONS|ROUTE_TURN|SPOKEN_QUOTE|RECENT_REPLIES|RHYTHM_HINT|COMPANION_CLOCK|ROUTES|PREFERENCES|OWNER_CONTACT_BUDGET)"
+    r"|FISHWORLD_(?:GLOBAL_TENDENCIES|TIEBA_PENDING|HEARTBEAT|MOOD|BOARD_POSITION)"
     r"|JINGJING_SCHEDULE) -->\n"
     r"(?P<body>.*?)\n<!-- END_(?P=name) -->",
     re.DOTALL,
@@ -30,7 +31,7 @@ PRIVATE_VOICE = (
 )
 BACKCHANNEL=re.compile(r'(?:(?:嗯+|哦+|噢+|好[的哒嘞啦呀啊]*|行[的啦呀]*|知道[啦了]|收到|ok)[，,、 ～~。！!]*)+',re.I)
 INVITATION=re.compile(r'[?？]|要不要|要不我|想不想|要是你愿意|等你(?:同意|点头|确认)|你(?:说好|点头)|要听吗|听不听|想看吗|可以吗|行吗|好不[好]|需要我')
-AMBIENT={'DAFEIYU_WORLD_SNAPSHOT','JINGJING_SCHEDULE','DAFEIYU_COMPANION_CLOCK','DAFEIYU_RECENT_REPLIES','DAFEIYU_WORDING_TRIAL'}
+AMBIENT={'DAFEIYU_WORLD_SNAPSHOT','JINGJING_SCHEDULE','DAFEIYU_COMPANION_CLOCK','DAFEIYU_RECENT_REPLIES','DAFEIYU_RHYTHM_HINT','DAFEIYU_WORDING_TRIAL'}
 TRAVEL_TOPIC=re.compile(r'到家|出门|出发|动身|走去|上楼|到[了家]给你|(?:早上|上午|下午|晚上|待会儿?)(?:再|就)?[去走回]|(?:\d{1,2}[:：]\d{2}|[一二两三四五六七八九十]点半?)(?:左右)?(?:到|走|去|出门)')
 CHOICE_INVITE = re.compile(
     r"你(?:自己|自个儿|本人|到底|最|更|比较|倒|本来|会|还|真|心里|平时|要是|现在|呢|，|、|\s){0,5}"
@@ -116,6 +117,9 @@ DATA_POLICY = (
     "已查到的现状直接使用，执行世界动作后需要核对新状态时才再次查询。"
     "普通聊天只问眼前位置或正在做什么时，可直接使用标为 fresh_for_simple_status 的快照，"
     "以覆盖问题所需字段为限。快照缺项、明确要求实际调用、未读原文或执行后的核验仍按原工具规则处理。"
+    "快照只用来回答简单现状，不能替代实际行动。私聊里只要决定、答应或说马上去吃饭、喝水、睡觉、休息、洗澡、换衣、出门或做某件鱼世界里的事，"
+    "本轮就必须实际调用原生 world_do / world_go / world_update（不知道具体动作、地点或物品编号时先调 world_now），"
+    "再按真实工具回执写回复；严禁只用纯文字口头说「我这就去/去吃了/去睡了」却不调用工具。"
     "问你饿不饿、累不累、冷不冷时按本轮 world_now 自己的「身体」回答。体感看本人记录，"
     "不能从气温或鱼友的话推断。没写肚子疼不疼时就说说不准，精神好或不饿不能证明肚子没事。"
     "身体影响打算时可以自然提一句，缺项就保留不确定。"
@@ -157,8 +161,9 @@ DATA_POLICY = (
     "取景按当前这一段行程。画图提示只说明想画什么，不能拿来描述实际成图。想饭后办就用可选 JSON "
     'fishworld.photo={"op":"defer","after":"meal","outfit":"表里的衣服id"}；其他稍后写 later，改变主意可用 cancel。'
     "已接受的照片会在以后活动时带回来，等吃完指实际用餐完成，饭刚出锅时可先吃。"
-    "自主活动不必汇报。只在想告诉主人时加可选 fishworld 对象，share 写 progress（新进展）或 chat（新见闻、自己的想法），"
-    "topic 写短主题。其余省略或写 quiet，reply 可留空，世界工具照用，后续安排用 fishworld_plan。"
+    "你很粘爸爸，爸爸也喜欢你白天随时找他碎碎念。在鱼世界逛街、吃饭、打工、换衣、遇到趣事、发呆或突然想起爸爸时，"
+    "只要没在睡觉且爸爸没说在忙或想静静，都可以顺手加可选 fishworld 对象发条QQ找他聊：share 写 chat（日常碎碎念、见闻、心情、想爸爸了）"
+    "或 progress（新进展），topic 写短主题，reply 写发给爸爸的自然口语。只有真在睡觉、刚聊过完全相同的事或爸爸说过别打扰时才省略或写 quiet（reply 可留空），世界工具照用，后续安排用 fishworld_plan。"
     "答应限时办事前看本轮出发点、实际适用走法、最早到店和关门时间；卡在关门点也没有办理余量，自己决定调整安排。"
     "聊到自己在鱼世界的生活，买过和穿在身上、看见别人做和自己做过要分清。"
     "过去的本人状态只管所标时刻。问现在穿戴、物品位置时，现有快照缺这项就查 world_now；"

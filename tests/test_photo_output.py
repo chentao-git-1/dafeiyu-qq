@@ -130,6 +130,78 @@ class ProfileTransport(IsolatedAsyncioTestCase):
             self.assertEqual(Path(cover).read_bytes(), raw)
             self.assertEqual(provider.await_count, 2)
 
+    async def test_transient_500_retries_once_and_quality_override_works(self):
+        raw = picture()
+        payload = json.dumps({"data": [{"b64_json": base64.b64encode(raw).decode()}]}).encode()
+        async def body(_):
+            yield payload
+        fail_500 = MagicMock(status=500, content_length=0)
+        ok_200 = MagicMock(status=200, content_length=len(payload))
+        ok_200.content.iter_chunked.side_effect = body
+        fail_401 = MagicMock(status=401, content_length=0)
+        http = MagicMock()
+        http.post.return_value.__aenter__.side_effect = [fail_500, ok_200, fail_401]
+        factory = MagicMock()
+        factory.return_value.__aenter__.return_value = http
+        with TemporaryDirectory() as folder, patch.object(drawing.aiohttp, "ClientSession", factory), \
+                patch.object(drawing.aiohttp, "TCPConnector"), patch.object(drawing, "PublicResolver"), \
+                patch.object(drawing.asyncio, "sleep", AsyncMock()) as sleep:
+            ref = Path(folder) / "ref.jpg"
+            ref.write_bytes(picture(fmt="JPEG"))
+            result = await drawing.generate("fixture", "test", reference=ref, quality="high", max_retries=1)
+            self.assertEqual(result, (raw, ".png", (64, 64)))
+            self.assertEqual(http.post.call_count, 2)
+            sleep.assert_awaited_once()
+            values = {options["name"]: value for options, _, value in http.post.call_args.kwargs["data"]._fields}
+            self.assertEqual(values["quality"], "high")
+            # 401 must never retry
+            with self.assertRaises(drawing.DrawingError):
+                await drawing.generate("fixture", "test", quality="high", max_retries=1)
+            self.assertEqual(http.post.call_count, 3)
+
+    def test_candid_scene_strips_compound_selfie_and_palette_and_selects_view_refs(self):
+        from data.plugins.astrbot_plugin_dafeiyu_draw import photo_reference as pr
+
+        raw_scene = (
+            "陈听澜此刻的生活照。听澜的实际穿着是砖红色粗针毛衣配米色阔腿裤。"
+            "动作与场景：浪花汉堡二楼靠窗的高脚凳上，一位蓝色长发、蓝白配色的女孩举着手机自拍，"
+            "一手捏着咬过一口的汉堡，一手举手机，托盘里是薯条和热饮。"
+        )
+        cleaned = pr.candid_scene(raw_scene, "看看你在吃啥", False)
+        self.assertNotIn("举着手机自拍", cleaned)
+        self.assertNotIn("一手举手机", cleaned)
+        self.assertNotIn("蓝白配色", cleaned)
+        self.assertIn("咬过一口的汉堡", cleaned)
+        self.assertIn("薯条和热饮", cleaned)
+
+        with TemporaryDirectory() as folder:
+            refs = Path(folder) / "references"
+            views = refs / "views"
+            views.mkdir(parents=True)
+            face_sheet = refs / pr.FACE_SHEET
+            face_sheet.write_bytes(picture(fmt="JPEG"))
+            for name in ("front", "profile", "smile", "wink"):
+                (views / f"{name}.jpg").write_bytes(picture(fmt="JPEG"))
+            _, ref_wink = pr.photo_input(
+                "听澜俏皮眨眼，手里端着热茶", "story_photo", face_sheet,
+                shows_face=True, chat_request="眨个眼看看",
+                use_character_reference=True, use_view_references=True,
+            )
+            self.assertEqual(ref_wink, views / "wink.jpg")
+            _, ref_profile = pr.photo_input(
+                "听澜侧脸望向窗外", "story_photo", face_sheet,
+                shows_face=True, chat_request="拍张侧颜",
+                use_character_reference=True, use_view_references=True,
+            )
+            self.assertEqual(ref_profile, views / "profile.jpg")
+            # Full-body shot keeps full turnaround sheet (tinglan-face.jpg)
+            _, ref_full = pr.photo_input(
+                "听澜全身照，穿砖红色毛衣和白色短靴站在书店门口微笑", "story_photo", face_sheet,
+                shows_face=True, chat_request="拍张全身照",
+                use_character_reference=True, use_view_references=True,
+            )
+            self.assertEqual(ref_full, face_sheet)
+
 
 if __name__ == "__main__":
     main(argv=[__file__])
