@@ -109,12 +109,15 @@ def packet_key(packet):
 
 async def structured_result(call,packet,policy,parse,timeout):
     async def run():
+        last_error=''
         for attempt in range(2):
-            instruction=policy if not attempt else policy+'\n'+SCHEMA_RETRY+'\n上次结果不符合输出结构。重新依据同一材料核对，只返回符合既定字段和逐字引用约束的JSON；不放宽事实标准。'
+            reason_note=f'（原因：{last_error}）' if last_error else ''
+            instruction=policy if not attempt else policy+'\n'+SCHEMA_RETRY+f'\n上次结果不符合输出结构{reason_note}。重新依据同一材料核对，只返回符合既定字段和逐字引用约束的JSON；不放宽事实标准。'
             raw=await call(json.dumps(packet,ensure_ascii=False),instruction)
             try:return parse(raw)
-            except (ValueError,TypeError,KeyError):
+            except (ValueError,TypeError,KeyError) as exc:
                 if attempt:raise
+                last_error=f'{type(exc).__name__}: {str(exc)[:160]}'
     return await asyncio.wait_for(run(),timeout=timeout)
 
 

@@ -701,7 +701,12 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                 return
             budget = event.get_extra('dafeiyu_contact_store')
             if budget:
-                request.system_prompt += '\n普通主动联系情况：'+json.dumps(budget.timing_context(),ensure_ascii=False)
+                budget_body = json.dumps(budget.timing_context(), ensure_ascii=False).replace("<", "\\u003c")
+                request.system_prompt += (
+                    "\n<!-- BEGIN_DAFEIYU_OWNER_CONTACT_BUDGET -->\n"
+                    "普通主动联系情况：" + budget_body
+                    + "\n<!-- END_DAFEIYU_OWNER_CONTACT_BUDGET -->"
+                )
             personal_context += self.standalone_mood_section(event)
         elif not attached:
             self._stop_heartbeat(event, snapshot)
@@ -720,7 +725,11 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                 event.set_extra(board.VIEW, position.key)
             event.set_extra("fishworld_board_offered", position.key)
             if any(line not in request.system_prompt for line in (position.signal, *position.stones)):
-                personal_context += "\n本轮 world_now 的棋局记录\n" + position.text
+                personal_context += (
+                    "\n<!-- BEGIN_FISHWORLD_BOARD_POSITION -->\n"
+                    "本轮 world_now 的棋局记录\n" + position.text.replace("<", "\\u003c")
+                    + "\n<!-- END_FISHWORLD_BOARD_POSITION -->"
+                )
         reader = self.context.get_registered_star("astrbot_plugin_tieba_reader")
         if getattr(reader, "activated", False):
             offer = getattr(reader.star_cls, "heartbeat_option", None)
@@ -967,6 +976,12 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
                             await self._save_async()
                         event.set_extra("fishworld_share_counted", True)
         if not event.get_extra("fishworld_wake_id") and event.get_extra("dafeiyu_generation_valid"):
+            if self.store and not self.storage_error:
+                binding = self.store.data.get("binding") or {}
+                if binding.get("umo") and getattr(event, "unified_msg_origin", None) == binding["umo"]:
+                    async with self.lock:
+                        self.store.data["last_human"] = time.time()
+                        await self._save_async()
             await self.remember_next(event)
 
     async def _poll_once(self, cfg):

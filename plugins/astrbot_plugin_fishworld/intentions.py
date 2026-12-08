@@ -91,6 +91,25 @@ SHIFT_PROMISE = re.compile(r"^(?:那|我|等我|等|好[啊呀的]?[，,]\s*)*�
                            r"(?=$|[，,。！!])")
 STOP_SHIFT = re.compile(r"^(?:(?:那|今天|先|你|吃完(?:饭|面)?)[，, ]*)*(?:别|不用|不要|不必|不去|别再)"
                         r"(?:再|去|在[\w·]{1,12})?(?:上(?:一|个)?班|打(?:打|个|份)?零工)(?:了|啦|吧|哈)?[。！! ]*$")
+TRIP_FOLLOWON = (
+    re.compile(r"取(?:完|了|到)?车[，,]?\s*(?:我)?(?:就|再)(?P<next>(?:骑(?:车|电动车)?|直接|顺路)?(?:去|回)[^，,。；！？\n]{2,40})"),
+    re.compile(r"(?:到了?|走到|回去|回来)[^，,。；！？\n]{0,12}?(?:后|之后|以后)?[，,]?\s*(?:我)?(?:再|就)(?P<next>(?:骑(?:车|电动车)?|去|回|找|买|看|吃)[^，,。；！？\n]{2,40})"),
+    re.compile(r"(?:先|回头|掉头)(?:回|去)[^，,。；！？\n]{1,18}[，,]?\s*(?:再|就|然后)(?P<next>(?:骑(?:车|电动车)?|去|回)[^，,。；！？\n]{2,40})"),
+)
+
+
+def trip_followon(sentence):
+    """Capture an unambiguous second leg spoken right after starting a transit trip in QQ."""
+    if (REPORTED.search(sentence)
+            or re.search(r"[?？]|如果|要是|假如|本来|原本|之前|昨天|上次|以后|下次|明[早天晚]|也许|可能|开玩笑|算了|不去|不用", sentence)):
+        return None
+    for pattern in TRIP_FOLLOWON:
+        match = pattern.search(sentence)
+        if match:
+            candidate = match.group("next").strip("，,、 ")
+            if short(candidate, 80):
+                return candidate
+    return None
 
 
 def spoken_meal_shift(row):
@@ -128,6 +147,7 @@ def proposed(event,change,step,auto):
         if step and change.get("after")==step["action"]:anchor=step
         return next_step,"自己决定",anchor,target,None
     receipts=event.get_extra("dafeiyu_confirmed_delivery",[]) or []
+    trip_started=str((event.get_extra("dafeiyu_world_activity") or {}).get("change") or "").startswith("出发 ")
     for receipt in reversed(receipts):
         if not isinstance(receipt,dict) or receipt.get("kind")!="reply" or not isinstance(receipt.get("text"),str):continue
         for sentence in reversed(re.split(r"[。！!\n]",receipt["text"])):
@@ -136,6 +156,8 @@ def proposed(event,change,step,auto):
             if next_step and explicit_clause(sentence,next_step):
                 if step and change.get("after")==step["action"]:anchor=step
                 return next_step,"私聊已说出口",anchor,target,receipt.get("at")
+            if not change and trip_started and (leg := trip_followon(sentence)):
+                return leg,"私聊已说出口",None,None,receipt.get("at")
             if not change and step:
                 statement=re.search(r"我(?:接下来打算|打算接着|决定现在|待会儿?就|等会儿?就)([^，。\n]{2,80})$",sentence)
                 if statement and explicit_clause(sentence,statement[1]):

@@ -15,7 +15,7 @@ from dafeiyu.memory.interaction import SENSITIVE
 
 TURN = "dafeiyu_self_mood_turn"
 PROPOSAL = "dafeiyu_self_mood_proposal"
-WORLD_KINDS = {"event": "鱼世界记录", "world_go": "出行回执", "world_do": "行动回执", "world_say": "发言回执"}
+WORLD_KINDS = {"event": "鱼世界记录", "world_go": "出行回执", "world_do": "行动回执", "world_say": "发言回执", "world_update": "状态回执"}
 BEIJING = timezone(timedelta(hours=8))
 POSITIVE = "开心 愉快 轻快 安心 放松 感动 惊喜 满足 得意".split()
 NEGATIVE = "紧张 低落 失落 委屈 烦躁 生气 扫兴".split()
@@ -171,8 +171,9 @@ def record_action(event, name, args, text):
     lines = text.strip().splitlines()
     if not lines:
         return
-    if name in ("world_go","world_do") and not lines[0].startswith(
-            ("好的，","好的。","你买了","你付了","你花了","你打包了","你把")):
+    if name in ("world_go","world_do","world_update") and not lines[0].startswith(
+            ("好的，","好的。","你买了","你付了","你花了","你打包了","你把",
+             "你换","换上","开始","你吃","你喝","你洗","你睡","你穿","你做","已换","已完成","已更新","已经换")):
         return
     if name=="world_say":
         from .handovers import SAY_RECEIPT
@@ -214,28 +215,57 @@ def project_receipts(messages, request, marker):
     return messages
 
 
+def _locate_excerpt(text, quote, max_len):
+    if not isinstance(quote, str):
+        return None
+    cleaned = re.sub(r"(?:…+|\.{3,})$", "", quote.strip()).strip()
+    if not 2 <= len(cleaned) <= max(max_len, 120):
+        return None
+    if not cleaned.isprintable():
+        return None
+    start = text.find(cleaned)
+    if start >= 0:
+        return start, text[start:start + min(len(cleaned), 64)]
+    # FishWorld receipts often space numbers/units ("8 贝", "22 °C"); match ignoring whitespace
+    # and recover the exact verbatim slice from the source receipt.
+    compact = re.sub(r"\s+", "", cleaned)
+    if len(compact) < 2:
+        return None
+    pattern = r"\s*".join(re.escape(ch) for ch in compact)
+    match = re.search(pattern, text)
+    if not match:
+        return None
+    verbatim = text[match.start():match.end()]
+    return match.start(), verbatim[:64]
+
+
 def grounded_change(context, choice, legacy):
     if not isinstance(choice, dict):
         return None
     key, quote = choice.get("source"), choice.get("quote")
+    if isinstance(key, str) and key.startswith("tool:"):
+        key = key[5:]
     source = context["sources"].get(key) if isinstance(key,str) else None
-    if not source and isinstance(key, str) and key in ("event", "encounter", "world_do", "world_go", "world_say"):
+    if not source and isinstance(key, str) and key in ("event", "encounter", "world_do", "world_go", "world_say", "world_update"):
         prefix = key + (":" if key.startswith("world_") else "")
         matches = [(slot, s) for slot, s in context["sources"].items()
                    if slot.startswith(prefix) and slot[len(prefix):].isdigit()
-                   and (quote is None or isinstance(quote, str) and quote.strip() and quote.strip() in s[2])]
+                   and (quote is None or _locate_excerpt(s[2], quote, 100 if legacy else 64) is not None)]
         if len(matches) == 1:
             key, source = matches[0]
     if source and quote is None and not legacy:
         # A short private line can identify itself. Never guess a passage from a long message.
+        if key == "chat" and len(source[2].strip()) > 64:
+            return None
         quote = source[2] if key == "chat" else source[2].splitlines()[0][:64]
-    if not source or not isinstance(quote, str) or not 2 <= len(quote.strip()) <= (100 if legacy else 64):
+    if not source or SENSITIVE.search(source[2]):
         return None
-    quote = quote.strip()
-    start = source[2].find(quote)
-    if start < 0 or not quote.isprintable() or SENSITIVE.search(source[2]):
+    located = _locate_excerpt(source[2], quote, 100 if legacy else 64)
+    if located is None:
         return None
-    quote = quote[:64]
+    start, quote = located
+    if not 2 <= len(quote.strip()) <= 64:
+        return None
     delta = choice.get("delta")
     if type(delta) is not int or (legacy and delta == 0 and choice.get("tone") == context["tone"]):
         return None

@@ -13,5 +13,15 @@
     "type": "int",
     "default": 0,
     "description": "普通主动私聊之间的最短分钟数，0 不限。"
+  },
+  "active_chat_quiet_minutes": {
+    "type": "int",
+    "default": 10,
+    "description": "与爸爸刚在QQ聊完后的静默保护分钟数，避免正在聊天时后台主动消息插话，0 不限。"
+  },
+  "world_share_min_gap_minutes": {
+    "type": "int",
+    "default": 20,
+    "description": "鱼世界自主事件向QQ播报的最短冷却分钟数，0 不限。"
   }
 }

@@ -14,6 +14,19 @@ FLOW = "dafeiyu_world_activity"
 EXT = "dafeiyu_world_choice"
 FALLBACK = {"quiet", "progress", "chat"}
 WEAR = re.compile(r"^·\s*(.{1,45}?)\s+([\w-]{1,40})\s+——\s*(.+)$")
+INTERNAL_REPLY = frozenset(("不动", "本轮自主活动", "无", "略", "安静", "继续", "保持安静", "不发", "不分享"))
+META_BRACKET_ONLY = re.compile(r"^[（(\[【][^）)\]】]{1,80}[）)\]】]$")
+META_SELF_TALK = re.compile(r"发给你|没发|没有|不发|不动|安静|本轮|系统|回执|工具|心跳")
+
+
+def is_internal_reply(text: str) -> bool:
+    stripped = str(text or "").strip()
+    if not stripped:
+        return True
+    bare = stripped.strip("。！!？?，,、~～…（）()[]【】 ")
+    if bare in INTERNAL_REPLY:
+        return True
+    return bool(META_BRACKET_ONLY.fullmatch(stripped) and META_SELF_TALK.search(stripped))
 
 
 def fish_for(plugin, event, scope=None):
@@ -129,6 +142,8 @@ def proposed_share(event, body, choice=None):
     kind=choice.get("share","quiet")
     if not f.get("auto") or not body.strip() or kind not in ("progress","chat"):
         return None
+    if event.get_extra("fishworld_heartbeat_resting") or is_internal_reply(body):
+        return None
     text=body.strip()
     norm=re.sub(r"[\W\d_]+","",text)
     if not norm:
@@ -140,8 +155,9 @@ def proposed_share(event, body, choice=None):
     outcome=digest(changed+"|"+json.dumps(signals,sort_keys=True,ensure_ascii=False)) if changed or signals else ""
     words=sorted(digest(w)[:12] for w in tokens(norm))[:70]
     row=dict(state=state,event=outcome,topic=digest(topic or norm),words=words,stamp=time.time())
+    max_age = 7200 if kind == "chat" else 86400
     for old in reversed(f.get("shares",[])):
-        if time.time()-old["stamp"] > 86400:
+        if time.time()-old["stamp"] > max_age:
             continue
         overlap=len(set(words)&set(old["words"]))/max(1,min(len(words),len(old["words"])))
         new_event=bool(outcome and outcome!=old["event"])

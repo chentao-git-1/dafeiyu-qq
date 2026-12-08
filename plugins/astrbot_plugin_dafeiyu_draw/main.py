@@ -16,7 +16,8 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import At, Image, Plain
 from astrbot.api.star import Context, Star, StarTools
 
-from dafeiyu.media.drawing.drawing import DrawingError, generate
+from dafeiyu.media.drawing.drawing import DrawingError, QUALITIES, generate
+from dafeiyu.media.drawing.canvas import _preferences as canvas_preferences
 from dafeiyu.media.drawing.presentation import drawing_error_text, http_status, TECHNICAL as TECHNICAL_ERROR_QUERY, ErrorContext
 import json
 from dafeiyu.media.drawing.intent import IntentContext, continue_prompt
@@ -26,6 +27,27 @@ from dafeiyu.dialogue.action_facts import record_action
 from .photo_reference import FACE_SHEET, candid_scene, choose_view, face_in_frame, free_view, photo_input
 from .photo_output import SQUARE, output_size, space_image
 from .scene_check import compare_frame
+
+
+def _configured_quality(config, request_text: str = "") -> str | None:
+    _, detail, _ = canvas_preferences(request_text or "")
+    if detail is True:
+        return "high"
+    if detail is False:
+        return "medium"
+    configured = str((config or {}).get("quality") or "").strip().lower()
+    return configured if configured in QUALITIES else None
+
+
+def _configured_retries(config) -> int:
+    try:
+        return max(0, min(int((config or {}).get("retry_on_5xx", 0) or 0), 2))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _configured_view_refs(config) -> bool:
+    return (config or {}).get("use_view_references") is True
 
 
 class DafeiyuDraw(Star):
@@ -165,14 +187,24 @@ class DafeiyuDraw(Star):
                 str(prompt)[:3000], presentation, face_sheet,
                 shows_face=shows_face, reference_request=reference_request,
                 use_character_reference=use_character_reference,
+                use_view_references=_configured_view_refs(self.config),
             )
             size = output_size(reference_request, prompt, collage=collage, shows_face=shows_face)
+            quality = _configured_quality(self.config, reference_request)
+            retries = _configured_retries(self.config)
+            extra = {}
+            if size != SQUARE:
+                extra["size"] = size
+            if quality is not None:
+                extra["quality"] = quality
+            if retries:
+                extra["max_retries"] = retries
             raw, _, dimensions = await generate(
                 self.config["api_key"],
                 description,
                 self.config.get("timeout_seconds", 180),
                 reference=reference,
-                **({"size": size} if size != SQUARE else {}),
+                **extra,
             )
             encoded, suffix = await asyncio.to_thread(space_image, raw, size)
             path = self.image_dir / ("drawing-qzone-" + uuid.uuid4().hex + suffix)
@@ -241,6 +273,7 @@ class DafeiyuDraw(Star):
                     prompt, presentation, self.image_dir.parent / "references" / FACE_SHEET,
                     shows_face=visible, chat_request=human, requested_pose=requested_pose,
                     use_character_reference=private_photo,
+                    use_view_references=_configured_view_refs(self.config),
                 )
                 if (presentation == "story_photo" and visible and (private_photo or reference is None)
                         and free_view(prompt, human, requested_pose)):
@@ -256,12 +289,21 @@ class DafeiyuDraw(Star):
                     description += "\n自然可行时的机位建议：" + view
                     # Store the proposed framing with the delivered work, without claiming it was observed in pixels.
                     prompt = ("取景建议：" + view + "\n" + candid_scene(prompt, human, False))[:1500]
+                quality = _configured_quality(self.config, owner_request)
+                retries = _configured_retries(self.config)
+                extra = {}
+                if size != SQUARE:
+                    extra["size"] = size
+                if quality is not None:
+                    extra["quality"] = quality
+                if retries:
+                    extra["max_retries"] = retries
                 raw, suffix, dimensions = await generate(
                     self.config["api_key"],
                     description,
                     self.config.get("timeout_seconds", 180),
                     reference=reference,
-                    **({"size": size} if size != SQUARE else {}),
+                    **extra,
                 )
                 phase = 'image_ready'
                 scene = event.get_extra("dafeiyu_shutter_scene")
@@ -370,6 +412,8 @@ class DafeiyuDraw(Star):
         自己的自拍、房间、城市生活画面用story_photo，作为听澜在角色生活中拍下的照片自然分享；不用每次解释成插画。
         「看看你那边」可以记录她身边的事，也可以拍她正在做什么。先写现场和注意力落在哪里，再决定相机该放在哪。
         对方想看你在做什么、上班的样子时，从本轮已有的鱼世界记录里选一个具体动作；只确认了地点或岗位时就取对应场景。对方明确要自拍或指定角度时按原话取景。
+        普通索照（「看看你/在吃啥/拍一张」）不要默认写成「举着手机自拍」或「一手拿手机」：直接用自然第三方随拍镜头，让双手自然落在眼前的事物上（翻书、端盘子、吃东西、整理衣角、靠桌发呆等），只有用户明确要求自拍或对镜拍时才写自拍视角。
+        写听澜本人时直接称「陈听澜」或「她」，不要反复套写「蓝白配色、蓝色长发、带鲸鱼尾巴的女孩」——系统会自动带参考图，重复套写「蓝白配色」容易污染真实穿搭颜色，半身或桌边构图也不必强塞鲸尾。
         写人物动作时先想她靠什么坐稳或站稳、哪只手在做事。空闲的手就近放松；只有剧情或对方要求时才特意安排抬腿、撑窗等姿态。
         脸的朝向由她和关注对象在画面里的位置决定。只有对方想看自拍时才把画面写成自拍；前置镜头拍到的是她眼前的成片。
         明确要求画作、图表、设计稿等用artwork。图片完成与发出依据工具结果，技术来源和现实取证仍如实说明。

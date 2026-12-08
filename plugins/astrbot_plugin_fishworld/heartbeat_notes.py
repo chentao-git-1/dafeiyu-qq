@@ -172,6 +172,30 @@ class HeartbeatNotes:
 
         return _edit(self.path, _HEADER, finish)
 
+    def cancel(self, task_id: str, expected_text: str, reason: str = "") -> bool:
+        note = " ".join(str(reason or "").split())[:80].replace("<!--", "").replace("-->", "")
+
+        def drop(content):
+            rows, _ = _scan(content, self._scope)
+            for task, index, offset, done in rows:
+                if task["id"] == task_id and not done and task["text"] == expected_text:
+                    lines = content.splitlines(keepends=True)
+                    line = lines[index]
+                    eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                    body = line[:-len(eol)] if eol else line
+                    body = body[:offset] + "x" + body[offset + 1:]
+                    if note:
+                        tag = _TAG.search(body)
+                        if tag:
+                            body = body[:tag.start()].rstrip() + f"（已取消：{note}）" + tag.group(0)
+                        else:
+                            body = body.rstrip() + f"（已取消：{note}）"
+                    lines[index] = body + eol
+                    return "".join(lines), True
+            return content, False
+
+        return _edit(self.path, _HEADER, drop)
+
     def record(self, now: float, summary: str) -> None:
         if not isinstance(summary, str) or not summary.strip():
             raise ValueError("活动摘要不能为空")

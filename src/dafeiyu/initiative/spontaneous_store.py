@@ -121,6 +121,36 @@ class InitiativeStore:
     def _has_reply_wait(db):
         return db.execute('SELECT 1 FROM reply_waits WHERE current=1').fetchone() is not None
 
+    def _config_minutes(self, key):
+        try:
+            minutes = int(self.config.get(key, 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+        return max(0, minutes)
+
+    def _active_chat_quiet(self, db, now):
+        quiet_seconds = self._config_minutes('active_chat_quiet_minutes') * 60
+        if not quiet_seconds or self.get(db, 'pending_at'):
+            return False
+        owner = self.get(db, 'reply_last_incoming') or {}
+        last_chat = max(float(self.get(db, 'last_activity') or 0), float(owner.get('stamp') or 0))
+        return last_chat > 0 and now < last_chat + quiet_seconds
+
+    def _world_share_cooling_down(self, db, now):
+        gap_seconds = self._config_minutes('world_share_min_gap_minutes') * 60
+        if not gap_seconds:
+            return False
+        if db.execute(
+            'SELECT 1 FROM initiative_contacts WHERE delivered IS NULL AND reserved>?',
+            (now - contact_budget.LEASE_SECONDS,),
+        ).fetchone():
+            return True
+        last = db.execute(
+            'SELECT max(delivered) FROM initiative_contacts WHERE delivered<=?',
+            (now,),
+        ).fetchone()[0]
+        return last is not None and now < float(last) + gap_seconds
+
     def _eligible(self, db, now, *, sharing_again=None, allow_self_share=True):
         if not contact_budget.available(db, now, self.config) or self._has_reply_wait(db):
             return False
@@ -131,7 +161,7 @@ class InitiativeStore:
         if owner.get('needs_space') and (awaiting_reply or now < owner['space_reconsider_at']):
             return False
         if not awaiting_reply:
-            return True
+            return not self._active_chat_quiet(db, now)
         pause = self.get(db, 'share_pause')
         return bool(allow_self_share and pause and pause['epoch'] == self.get(db, 'epoch')
                     and pause['resume_at'] is not None and now >= pause['resume_at'])
@@ -258,9 +288,13 @@ class InitiativeStore:
             return contact_budget.available(db, self.clock(), self.config)
 
     def reserve_contact(self, key):
+        now = self.clock()
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            return contact_budget.reserve(db, key, self.clock(), self.config)
+            if isinstance(key, str) and key.startswith('world:'):
+                if self._active_chat_quiet(db, now) or self._world_share_cooling_down(db, now):
+                    return False
+            return contact_budget.reserve(db, key, now, self.config)
 
     def finish_contact(self, key, confirmed):
         with self.connect() as db:
@@ -405,7 +439,9 @@ class InitiativeStore:
             return {'spontaneous_enabled':True,'frequency_mode':'model_decides','daily_limit_range':None,
                 'daily_limit':facts['daily_message_limit'],'sent_today':facts['initiative_today'],
                 'minutes_since_last_initiative':facts['minutes_since_last_initiative'],
-                'initiative_min_gap_minutes':facts['initiative_min_gap_minutes'],'attempts_today':attempted,
+                'initiative_min_gap_minutes':facts['initiative_min_gap_minutes'],
+                'active_chat_quiet_minutes':self._config_minutes('active_chat_quiet_minutes'),
+                'world_share_min_gap_minutes':self._config_minutes('world_share_min_gap_minutes'),'attempts_today':attempted,
                 'awaiting_reply':bool(self.get(db,'pending_at')),'windows_beijing':[],
                 'cooldown_minutes_range':None,'next_push_allowed_at':None,
                 'next_consideration_at':self.get(db,'next_evaluation_at'),'scheduler_poll_seconds':60,

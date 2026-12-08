@@ -7,7 +7,7 @@ from dafeiyu.dialogue.catalog import MemoryCatalog
 from dafeiyu.dialogue.retrieval import json_object
 from dafeiyu.dialogue.review import structured_result
 from dafeiyu.initiative.spontaneous_policy import (
-    INITIATIVE_REVIEW_POLICY, parse_initiative_review, review_initiative as review_other,
+    INITIATIVE_REVIEW_POLICY, comparison_sources_hint, parse_initiative_review, review_initiative as review_other,
 )
 from dafeiyu.memory.interaction import SENSITIVE, privacy_time
 
@@ -120,9 +120,10 @@ async def review_initiative(provider,source,body,recent,previous):
              "此时owner_quote必须逐字摘取主人说自己要做或正在做这件事的原话，确保是同一件事。"
              "其他情况owner_quote留空。转述、猜测、建议听澜做、听澜自己说要做都不能给主人的行动作证。"
              "听澜的打算也不能证明她已经做了。资料不够或角色对调时facts_supported=false。")
+    policy += comparison_sources_hint(previous)
     async def call(prompt,system):
         answer=await provider.text_chat(prompt=prompt,system_prompt=system,contexts=[],func_tool=None,request_max_retries=0)
         return answer.completion_text
     packet=dict(draft=body,history=recent,materials=dict(initiative_source=source,recent_own_shares=previous,
                 initiative_without_direct_request=True))
-    return await structured_result(call,packet,policy,lambda raw:verdict(raw,source,body,previous),20)
+    return await structured_result(call,packet,policy,lambda raw:verdict(raw,source,body,previous),25)

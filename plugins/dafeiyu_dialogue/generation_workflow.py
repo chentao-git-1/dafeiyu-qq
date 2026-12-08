@@ -537,6 +537,7 @@ class GenerationWorkflow:
             needs_review = (recover or 'self' in generated.focus or 'action' in generated.focus or historical_social
                             or generated.claims or tool_rows or materials.get('historical_tool_results'))
             body = draft
+            body_changed_by = 'ux_rewrite' if draft != generated.reply else 'none'
             if self.model_verification_enabled():
                 if draft != generated.reply:
                     try:
@@ -544,18 +545,30 @@ class GenerationWorkflow:
                     except Exception:
                         # Optional polishing failed. The original still follows its normal review path.
                         body = draft = generated.reply
+                        body_changed_by = 'none'
                 if draft == generated.reply and needs_review:
                     body = (await self.reviewed(event, [draft], event.unified_msg_origin)).segments[0]
+                    if body != draft:
+                        body_changed_by = 'model_review'
                     if recover:self.review_stats['metadata_recovered']+=1
             confirmed=event.get_extra('dafeiyu_confirmed_delivery',[])
             sent=list(dict.fromkeys(r['text'] for r in confirmed if r.get('kind')=='reply' and r.get('text')))
             if sent:body='\n'.join(sent)
             else:
+                before_repair = body
                 body=ledger_for(self).repair_spans(self.context,event,body,invalid_world_spans,human,time.time(),
                                                    generated.claims,current_sources)
+                if body != before_repair and body_changed_by == 'none':
+                    body_changed_by = 'repair_spans'
+                before_grounded = body
                 body=await self.grounded_wording(event,body,final=True,memory=materials["memory"])
+                if body != before_grounded and body_changed_by == 'none':
+                    body_changed_by = 'grounded_wording'
                 if not confirmed and private_diary.pages(event):
+                    before_diary = body
                     body=private_diary.reading_reply(event,human,draft=body) or body
+                    if body != before_diary and body_changed_by == 'none':
+                        body_changed_by = 'private_diary'
                 request=event.get_extra('dafeiyu_native_request',None)
                 if (getattr(request,'_dafeiyu_settled_private',False) is True and not confirmed and not tool_rows
                         and not latest and not (generated.claims and not recover)
@@ -565,6 +578,8 @@ class GenerationWorkflow:
                     if closing!=body:
                         self.review_stats['private_travel_tails_removed']+=1
                         body=closing or '嗯。'
+                        if body_changed_by == 'none':
+                            body_changed_by = 'travel_tail'
             f=event.get_extra(FLOW)
             if f and f["auto"]:
                 prepare_share = event.get_extra("fishworld_tieba_share_text")
@@ -614,16 +629,40 @@ class GenerationWorkflow:
                 focus = set(generated.focus)
                 plain_chat = (not generated.claims and not tool_rows and not any(event.get_extra(key) for key in
                               ('dafeiyu_action_facts', 'dafeiyu_flow_write', 'jingjing_any_tool')))
+                privacy_clean = (
+                    privacy.get('action', 'none') == 'none'
+                    and not event.get_extra('dafeiyu_semantic_forgetting')
+                    and not event.get_extra('dafeiyu_public_privacy')
+                )
+                chat_lines = bool(focus & {'social', 'self', 'feedback'}) and 'help' not in focus
+                authored_lines = chat_lines and not any(
+                    event.get_extra(key) for key in ('dafeiyu_action_facts', 'dafeiyu_flow_write')
+                )
                 parts = ()
-                if trusted_generation and body == generated.reply and 'fiction' not in focus:
-                    casual = plain_chat and focus <= {'social', 'self', 'help', 'feedback'}
-                    chat_lines = bool(focus & {'social', 'self', 'feedback'}) and 'help' not in focus
-                    parts = plan_bubbles(body, generated.split_bubbles, casual=casual, chat_lines=chat_lines)
+                if privacy_clean and body == generated.reply and 'fiction' not in focus:
+                    casual = trusted_generation and plain_chat and focus <= {'social', 'self', 'help', 'feedback'}
+                    parts = plan_bubbles(
+                        body, generated.split_bubbles,
+                        casual=casual, chat_lines=chat_lines, authored_lines=authored_lines,
+                    )
                 event.set_extra(OWNER_BUBBLES, bool(parts))
                 if parts:
                     event.set_extra(BUBBLE_PLAN, (body, parts))
+                elif '\n' in body:
+                    reason = (
+                        'privacy' if not privacy_clean else
+                        'body_changed' if body != generated.reply else
+                        'fiction' if 'fiction' in focus else
+                        'choice_false' if generated.split_bubbles is False else
+                        'plan_rejected'
+                    )
+                    logger.info(
+                        '[bubbles-skip] reason=%s changed_by=%s focus=%s choice=%s trusted=%s plain=%s authored=%s recover=%s framing=%s orig_obj=%s',
+                        reason, body_changed_by, sorted(focus), generated.split_bubbles, trusted_generation,
+                        plain_chat, authored_lines, recover, generated.framing_recovered, original_object,
+                    )
                 # Actions and grounded claims must finish even if a newer QQ message arrives.
-                event.set_extra(INTERRUPTIBLE_TAIL, bool(parts) and plain_chat
+                event.set_extra(INTERRUPTIBLE_TAIL, bool(parts) and trusted_generation and plain_chat
                                 and focus <= {'social', 'help', 'feedback'})
         except asyncio.CancelledError:
             event.set_extra('dafeiyu_public_ideas',[])
