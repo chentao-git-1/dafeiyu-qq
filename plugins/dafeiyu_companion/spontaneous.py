@@ -15,12 +15,15 @@ from astrbot.core.message.components import Plain
 from dafeiyu.dialogue.growth import WORLD_ACTIONS
 from dafeiyu.initiative.spontaneous_store import InitiativeStore, SELF_SHARE_KINDS, TZ
 from dafeiyu.runtime.outbound import message_id
+from dafeiyu.runtime.share_receipts import capture, rejected
 from .conversation_evidence import recent_interactions, review_initiative
 from .reply_expectation import expects_reply
 
 OWNER='7000000001';SESSION='dafeiyu-qq:FriendMessage:'+OWNER
 
 class InitiativeEngine:
+    last_decision_log = None
+
     def __init__(self,plugin,store,clock=time.time):
         self.plugin=plugin;self.context=plugin.context;self.store=store;self.clock=clock
         self.lock=asyncio.Lock();self.current=None
@@ -216,6 +219,7 @@ class InitiativeEngine:
         return bool(life and source in await asyncio.to_thread(self.life_candidates, life, source['id']))
     async def tick(self):
         if self.semantic_controller():return await self.tick_semantic()
+        await self.reconcile()
         await asyncio.to_thread(self.store.diagnose,'skip','semantic_controller_unavailable')
 
     async def review(self, provider, source, body, recent, previous, controller):
@@ -247,12 +251,52 @@ class InitiativeEngine:
             logger.warning('[initiative] Could not verify private delivery (%s)', type(error).__name__)
             return None
 
+    async def skipped(self, reason):
+        if self.last_decision_log != reason:
+            logger.info('[initiative-decision] outcome=%s', reason)
+            await asyncio.to_thread(self.store.diagnose,'skip',reason)
+        self.last_decision_log = reason
+
+    async def reconcile(self):
+        plugin = getattr(self, 'plugin', None)
+        path = getattr(plugin, 'path', None)
+        if path is not None:
+            confirmed = await asyncio.to_thread(self.store.reconcile_shares,
+                path.parent.parent/'dafeiyu_runtime/outgoing.db', OWNER,
+                allow_followup=OWNER not in plugin.state.get('care_disabled', []))
+            for source in confirmed:
+                logger.info('[owner-delivery] source=%s reconciled=true %s', source, build())
+
+    async def send_tracked(self, key, body):
+        # AstrBot returns True when it finds the platform, even if there is no QQ message ID.
+        with capture(OWNER, key) as attempt:
+            try:
+                result = await asyncio.wait_for(self.context.send_message(SESSION, MessageChain(chain=[Plain(body)])), 40)
+            except Exception as error:
+                result = error  # Timeouts have an unknown outcome. A negative OneBot response is definite.
+        mid = attempt.message_id or message_id(result)
+        if mid:
+            source = await asyncio.to_thread(self.store.confirm_dispatch, key, mid, self.clock(),
+                allow_followup=OWNER not in self.plugin.state.get('care_disabled', []))
+            if source:
+                logger.info('[owner-delivery] source=%s %s', source, build())
+        else:
+            failed = rejected(result)
+            await asyncio.to_thread(self.store.unconfirmed_share, key, failed=failed)
+            logger.info('[initiative-delivery] outcome=%s', 'failed' if failed else 'waiting_receipt')
+
     async def tick_semantic(self):
         if self.lock.locked():return
         async with self.lock:
+            await self.reconcile()
             await asyncio.to_thread(self.store.diagnose,'check')
             due=await asyncio.to_thread(self.store.due)
-            if not due or not await asyncio.to_thread(self.store.eligible) or not self.allowed():return
+            if not due or not await asyncio.to_thread(self.store.eligible):
+                await self.skipped('not_due_or_waiting')
+                return
+            if not self.allowed():
+                await self.skipped('notification_unavailable')
+                return
             day,slot=due;epoch=await asyncio.to_thread(self.store.epoch);controller=self.semantic_controller()
             if OWNER in getattr(controller,'learning_state_inflight',()):return
             sharing_again = await asyncio.to_thread(self.store.sharing_again_without_reply)
@@ -265,7 +309,9 @@ class InitiativeEngine:
                 if candidate['kind'] != 'world_activity':
                     other_candidates += 1
                     if other_candidates >= 12:break
-            if not candidates:return
+            if not candidates:
+                await self.skipped('no_candidates')
+                return
             try:
                 from dafeiyu.initiative.spontaneous_policy import choose_initiative
                 from dafeiyu.dialogue.contracts import TurnContext
@@ -290,7 +336,9 @@ class InitiativeEngine:
                     relationships=relationships,include_schedule=True,include_reply_intent=True,mood=self.current_mood())
                 await asyncio.to_thread(self.store.finish_evaluation,day,slot,'selected' if source else 'no_action',minutes)
                 self.eval_failures = 0
-                if not source:return
+                if not source:
+                    await self.skipped('model_no_action')
+                    return
                 looks_like_question = expects_reply(body)
                 wants_answer = await_reply if await_reply is not None else looks_like_question
                 casual_share = (source['kind'] in SELF_SHARE_KINDS
@@ -301,37 +349,19 @@ class InitiativeEngine:
                 if epoch!=await asyncio.to_thread(self.store.epoch) or not await self.source_valid(source):return
                 if not await self.review(provider, source, body, recent, previous, controller):
                     await asyncio.to_thread(self.store.finish_evaluation,day,slot,'filtered',minutes)
-                    await asyncio.to_thread(self.store.diagnose,'skip','semantic_review_declined');return
-                since = self.clock()
-                previous_receipt = await self.question_receipt(body, since)
+                    await self.skipped('semantic_review_declined');return
+                mode = 'question' if wants_answer else 'share' if casual_share else 'none'
                 async with self.plugin.lock:
                     if (not self.allowed() or not await self.source_valid(source)
                             or not await asyncio.to_thread(self.store.reserve,day,slot,source['id'],source['kind'],epoch,
                                                          sharing_again=sharing_again)):return
-                    if not await asyncio.to_thread(self.store.begin_send,day,slot,epoch,body,sharing_again=sharing_again):
+                    if not await asyncio.to_thread(self.store.begin_send,day,slot,epoch,body,sharing_again=sharing_again,
+                                                  reply_mode=mode,minutes=minutes):
                         await asyncio.to_thread(self.store.finish,day,slot,'cancelled','eligibility_changed');return
                     if source['kind']=='care':
                         self.plugin.state.setdefault('care_attempt_days',{})[OWNER]=day;self.plugin.save()
-                try:sent=await asyncio.wait_for(self.context.send_message(SESSION,MessageChain(chain=[Plain(body)])),timeout=40)
-                except Exception as error:
-                    await asyncio.to_thread(self.store.finish,day,slot,'unknown',type(error).__name__);return
-                sent_at = self.clock()
-                receipt = await self.question_receipt(body,since) if sent and previous_receipt is not None else None
-                confirmed = bool(message_id({'message_id':receipt}) and receipt != previous_receipt)
-                await asyncio.to_thread(self.store.finish,day,slot,'sent' if sent else 'unknown',
-                                        '' if sent else 'send_not_confirmed',confirmed=confirmed)
-                if confirmed:
-                    category = "daily_chat" if source["kind"] in SELF_SHARE_KINDS else "initiative_other"
-                    logger.info("[owner-delivery] source=%s %s",category,build())
-                    if OWNER in self.plugin.state.get("care_disabled", []):
-                        return
-                    try:
-                        if wants_answer:
-                            await asyncio.to_thread(self.store.arm_reply_wait, 'qq:' + receipt, sent_at, epoch)
-                        elif casual_share:
-                            await asyncio.to_thread(self.store.confirm_share_pause, day, slot, epoch, minutes)
-                    except Exception as error:
-                        logger.warning('[initiative] Could not record confirmed share timing (%s)', type(error).__name__)
+                self.last_decision_log = 'selected'
+                await self.send_tracked(f'ordinary:{day}:{slot}', body)
             except asyncio.CancelledError:
                 await asyncio.to_thread(self.store.finish_evaluation,day,slot,'unknown')
                 await asyncio.to_thread(self.store.finish,day,slot,'unknown','interrupted');raise

@@ -39,6 +39,7 @@ from dafeiyu.media.voice.transcription import VOICE_TONES
 from .qq_voice import finish_voice_text, merge_voice_tones, prepare_voice_event
 from dafeiyu.runtime.diagnostics import CURRENT, KEY, Journal, Turn, active, phase, request_metrics
 from .private_outbound import PrivateOutbound
+from .delivery import WORLD_TURN, owner_delivery_source
 from dafeiyu.dialogue.action_facts import attach_action_facts, system_notice
 
 WRITES = {
@@ -129,7 +130,11 @@ class DafeiyuRuntime(Star):
                 with contextlib.suppress(Exception):
                     await self.outbound.observe_bot()
                     await self.observe_tts_provider(event)
-                return await self.replies.execute(original_execute, scheduler, event)
+                world = WORLD_TURN.set(event if event.get_extra('fishworld_wake_id') else None)
+                try:
+                    return await self.replies.execute(original_execute, scheduler, event)
+                finally:
+                    WORLD_TURN.reset(world)
             except asyncio.CancelledError:
                 cancelled = True
                 raise
@@ -256,7 +261,7 @@ class DafeiyuRuntime(Star):
                 "progress_after_seconds": self.replies.progress_after,
                 "send_timeout_seconds": self.replies.send_timeout,
                 "progress_notice_cooldown_seconds": self.replies.progress_cooldown,
-                "version": "0.4.0",
+                "version": "0.4.1",
                 "contract_outgoing_context": "chronological_history_only",
                 "outbound_history": self.outbound.status(),
                 "session_wait_diagnostics": session_lock_manager.acquire_lock is getattr(self, 'session_lock_wrapper', None),
@@ -534,7 +539,13 @@ class DafeiyuRuntime(Star):
             # optional text argument is ignored and is not a verified transcript.
             if isinstance(message,dict) and str(message.get('type','')).lower()=='plain' and str(message.get('text','')).strip():
                 texts.append(Plain(str(message['text']).strip()))
-        self.replies.confirm_delivery(event,texts,'reply')
+        if owner_delivery_source(event) in ('world_share','world_progress'):
+            # The tool's success text is a routing acknowledgement. Its wire observer
+            # records actual components before this hook and never needs a second entry.
+            if not event.get_extra('dafeiyu_world_tool_confirmed'):
+                return
+        else:
+            self.replies.confirm_delivery(event,texts,'reply')
         state = self.replies.state(event)
         if state and not state["expired"]:
             state["sends"] += 1
@@ -554,6 +565,9 @@ class DafeiyuRuntime(Star):
         )
         self.replies.tool_started(event, mutating)
         if name == "send_message_to_user":
+            if owner_delivery_source(event) in ('world_share','world_progress'):
+                event.set_extra('dafeiyu_world_tool_inflight', True)
+                event.set_extra('dafeiyu_world_tool_confirmed', False)
             state = self.replies.state(event)
             if state:
                 # The built-in tool bypasses event.send(). Finish any pending
@@ -565,6 +579,8 @@ class DafeiyuRuntime(Star):
 
     @filter.on_llm_tool_respond(priority=sys.maxsize)
     async def diagnostic_tool_done(self, event, tool, arguments, result):
+        if getattr(tool,'name',None) == 'send_message_to_user':
+            event.set_extra('dafeiyu_world_tool_inflight',False)
         turn = active(event)
         if turn:
             turn.tool_end()

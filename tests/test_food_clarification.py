@@ -55,6 +55,61 @@ class FoodClarification(unittest.IsolatedAsyncioTestCase):
         self.fish.store.data['key_hash']='new-fish'
         self.assertNotIn('在冰箱里。',self.say(e.message_str,OLD,2))
 
+    def put_dish(self, event, number, second, failed=False):
+        args = {'id': 'fridge-dish-' + str(number)}
+        self.ledger.pending(self.ctx, event, self.put, args, self.at + second)
+        report = '[E_RULE] 冰箱已满' if failed else '好的，你把煎荷包蛋放进了冰箱。冰箱放了 6 格，最多 25 格。'
+        self.ledger.observe(self.ctx, event, self.put, args, report, failed, self.at + second)
+
+    def test_two_dishes_then_sleep_keep_both_receipts_and_the_models_voice(self):
+        human = '把剩下的放进冰箱，然后去睡觉吧'
+        event = native.Event(human)
+        self.put_dish(event, 101, 0)
+        self.put_dish(event, 102, 1)
+        self.put_dish(event, 101, 2)  # A replay is the same portion.
+        self.ledger.observe(self.ctx,event,self.put,{'id':'sleep'},'好的，你开始睡觉了。',False,self.at+3)
+        def say(draft):
+            return self.ledger.wording(self.ctx,event,draft,human,self.at+4)
+        own = '剩下两份煎荷包蛋都放进冰箱了。被窝等我呢。'
+        self.assertEqual(say(own), own)
+        short = '那两份荷包蛋都收进冰箱啦。'
+        self.assertEqual(say(short), short)
+        fixed = say('现在放在哪儿，我还说不准。被窝等我呢。')
+        self.assertRegex(fixed, r'(?:两|2)份煎荷包蛋')
+        self.assertIn('被窝等我呢', fixed)
+        self.assertEqual(len([r for r in self.ledger.completed if r.action=='store']), 2)
+
+    def test_one_failed_portion_does_not_cancel_the_success_or_confirm_both(self):
+        human = '把两份放进冰箱，然后睡觉吧'
+        event = native.Event(human)
+        self.put_dish(event, 101, 0)
+        self.put_dish(event, 102, 1, failed=True)
+        fixed = self.ledger.wording(self.ctx,event,'两份煎荷包蛋都放进冰箱了。晚安呀。',human,self.at+3)
+        self.assertRegex(fixed, r'(?:一|1)份煎荷包蛋')
+        self.assertNotIn('两份', fixed)
+        self.assertIn('晚安呀', fixed)
+        for draft in ('剩下的都放进冰箱了。晚安呀。', '荷包蛋全收进冰箱啦。晚安呀。'):
+            with self.subTest(draft=draft):
+                reply = self.ledger.wording(self.ctx,event,draft,human,self.at+3)
+                self.assertIn('一份煎荷包蛋', reply)
+                self.assertIn('晚安呀', reply)
+        other = native.Event('凉面放好了吗')
+        self.assertNotIn('煎荷包蛋', self.ledger.wording(self.ctx,other,OLD,other.message_str,self.at+4))
+
+    def test_removing_one_portion_changes_stock_without_erasing_what_was_done(self):
+        event = native.Event('收一下')
+        self.put_dish(event, 101, 0)
+        self.put_dish(event, 102, 1)
+        self.ledger.observe(self.ctx,event,self.put,{'id':'take-dish-101'},
+                            '好的，你把煎荷包蛋从冰箱取出来了。',False,self.at+5)
+        self.assertTrue(self.ledger._supports('stored','一份煎荷包蛋','',self.at+6))
+        self.assertFalse(self.ledger._supports('stored','两份煎荷包蛋','',self.at+6))
+        reply = self.say('冰箱里还剩几份？', '两份煎荷包蛋都在冰箱里。', 6)
+        self.assertRegex(reply,r'(?:一|1)份煎荷包蛋在冰箱里')
+        self.assertTrue(self.ledger._supports('store','两份煎荷包蛋','',self.at+6,past=True))
+        self.ledger.observe(self.ctx,event,self.put,{'id':'eat-dish-102'},'好的，你开始吃煎荷包蛋，11:50 吃完。',False,self.at+7)
+        self.assertFalse(self.ledger._supports('stored','荷包蛋','',self.at+8))
+
     def test_other_errors_and_other_tools_cannot_establish_a_location(self):
         e=native.Event('清炒青菜在冰箱吗？')
         for tool,args,text in [

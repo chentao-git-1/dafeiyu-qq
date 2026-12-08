@@ -1,12 +1,15 @@
 """Shared, event-local record of QQ deliveries confirmed by the sender."""
+import asyncio
 import time
 import logging
 from contextvars import ContextVar
 from astrbot.api import logger
 from dafeiyu.runtime.provenance import build
-from dafeiyu.runtime.outbound import BOT, PREFIX
+from dafeiyu.runtime.outbound import BOT, PREFIX, message_id
+from dafeiyu.runtime.share_receipts import capture, rejected
 from dafeiyu.dialogue.bubbles import reply_text as reply_text
 
+WORLD_TURN = ContextVar('dafeiyu_delivering_world_turn', default=None)
 INTERIM_SEND = ContextVar('dafeiyu_interim_send', default=None)
 RECEIPTS_KEY = 'dafeiyu_confirmed_delivery'
 
@@ -35,21 +38,55 @@ def owner_delivery_source(event, media=()):
         return "owner_reply"
 
 
-def append_receipt(event, text, kind='reply',media_types=()):
+async def send_world(event, source, send):
+    key = 'world:' + str(event.get_extra('fishworld_wake_id'))
+    store = event.get_extra('dafeiyu_contact_store')
+    if store:
+        await asyncio.to_thread(store.track_world_send, key, source, event.get_extra('dafeiyu_contact_reservation') == key)
+    with capture(event.unified_msg_origin.removeprefix(PREFIX), key) as attempt:
+        try:
+            result = await send()
+        except Exception as error:
+            if not attempt.message_id:
+                if store:
+                    await asyncio.to_thread(store.unconfirmed_share, key, failed=rejected(error))
+                logger.info('[initiative-delivery] source=%s outcome=%s', source, 'failed' if rejected(error) else 'waiting_receipt')
+                raise
+            result = None
+    mid = attempt.message_id or message_id(result)
+    if mid:
+        confirmed = await asyncio.to_thread(store.confirm_dispatch, key, mid, store.clock()) if store else source
+        if confirmed and not event.get_extra('dafeiyu_owner_delivery_logged'):
+            logger.info('[owner-delivery] source=%s %s', confirmed, build())
+        event.set_extra('dafeiyu_owner_delivery_logged', True)
+    else:
+        if store:
+            await asyncio.to_thread(store.unconfirmed_share, key, failed=rejected(result))
+        logger.info('[initiative-delivery] source=%s outcome=%s', source, 'failed' if rejected(result) else 'waiting_receipt')
+    return result, mid
+
+
+def append_receipt(event, text, kind='reply', media_types=(), mid=None):
     confirmed = list(receipts(event))
     row={'kind': kind, 'text': text, 'at': time.time()}
     media=sorted({value for value in media_types if value in ('image','audio')})
+    source = owner_delivery_source(event,media) if kind == 'reply' else None
+    if source in ('world_share', 'world_progress') and not message_id({'message_id':mid}):
+        return
+    if mid:
+        if any(r.get('message_id') == mid for r in confirmed):
+            return
+        row['message_id'] = mid
     if media:row['media_types']=media
     confirmed.append(row)
     event.set_extra(RECEIPTS_KEY, confirmed[-128:])
     reservation = event.get_extra('dafeiyu_contact_reservation')
-    if reservation and kind=='reply' and (text or media):
+    if reservation and source not in ('world_share','world_progress') and kind=='reply' and (text or media):
         try:
             event.get_extra('dafeiyu_contact_store').finish_contact(reservation,True)
         except Exception as error:
             logging.getLogger(__name__).warning('Contact receipt unavailable: %s',type(error).__name__)
     if kind == "reply" and (text or media) and not event.get_extra("dafeiyu_owner_delivery_logged"):
-        source = owner_delivery_source(event,media)
         if source:
             event.set_extra("dafeiyu_owner_delivery_logged",True)
             logger.info("[owner-delivery] source=%s %s",source,build())

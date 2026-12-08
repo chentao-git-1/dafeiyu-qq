@@ -7,6 +7,8 @@ from pathlib import Path
 import sqlite3
 import time
 from . import contact_budget
+from dafeiyu.runtime.outbound import message_id
+from dafeiyu.runtime import share_receipts
 
 TZ=dt.timezone(dt.timedelta(hours=8))
 _LAST_LOCAL_TIMESTAMP = dt.datetime.max.replace(tzinfo=TZ, microsecond=0).timestamp()
@@ -42,6 +44,11 @@ class InitiativeStore:
                 CREATE TABLE IF NOT EXISTS evaluations(day TEXT,slot INTEGER,epoch INTEGER,status TEXT,at REAL,PRIMARY KEY(day,slot));
                 CREATE TABLE IF NOT EXISTS random_days(day TEXT PRIMARY KEY,budget INTEGER,opportunities TEXT,created REAL);
                 CREATE TABLE IF NOT EXISTS initiative_decisions(day TEXT,slot INTEGER,context_key TEXT,next_check_at REAL,PRIMARY KEY(day,slot));
+                CREATE TABLE IF NOT EXISTS share_dispatches(
+                    key TEXT PRIMARY KEY, source TEXT NOT NULL, started REAL NOT NULL,
+                    day TEXT, slot INTEGER, epoch INTEGER, reply_mode TEXT, minutes INTEGER,
+                    budgeted INTEGER NOT NULL, previous_gate TEXT, outcome TEXT NOT NULL DEFAULT 'pending', mid TEXT UNIQUE);
+                CREATE INDEX IF NOT EXISTS pending_share_dispatches ON share_dispatches(outcome,started);
                 CREATE TABLE IF NOT EXISTS reply_waits(
                     key TEXT PRIMARY KEY, sent_at REAL NOT NULL, due_at REAL,
                     current INTEGER UNIQUE CHECK(current IS NULL OR current=1),
@@ -237,7 +244,7 @@ class InitiativeStore:
             # Private human material is not promoted to a new topic/history store.
             return [dict(r,body=r['body'] if r['kind'] in SELF_SHARE_KINDS else None)
                 for r in db.execute("SELECT source,kind,body,at FROM attempts WHERE status='sent' ORDER BY at DESC LIMIT 12")]
-    def begin_send(self,day,slot,epoch,body,*,sharing_again=None):
+    def begin_send(self,day,slot,epoch,body,*,sharing_again=None,reply_mode=None,minutes=None):
         now=self.clock()
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -246,6 +253,12 @@ class InitiativeStore:
                     or not self._eligible(db,now,sharing_again=sharing_again,allow_self_share=row['kind'] in SELF_SHARE_KINDS)):return False
             if not contact_budget.reserve(db, f'ordinary:{day}:{slot}', now, self.config):
                 return False
+            if reply_mode is not None:
+                source = 'daily_chat' if row['kind'] in SELF_SHARE_KINDS else 'initiative_other'
+                previous = {k:self.get(db,k) for k in ('share_pause','pending_at','last_push')}
+                db.execute('''INSERT INTO share_dispatches(key,source,started,day,slot,epoch,reply_mode,minutes,budgeted,previous_gate)
+                              VALUES(?,?,?,?,?,?,?,?,1,?)''',
+                           (f'ordinary:{day}:{slot}', source, now, day, slot, epoch, reply_mode, minutes,json.dumps(previous)))
             # Private discussion text stays in its source store, where forgetting can remove it.
             db.execute("UPDATE attempts SET status='sending',body=? WHERE day=? AND slot=?",(None if row['kind']=='conversation' else body,day,slot))
             # Replace the previous permission before transport. Only this send's
@@ -261,19 +274,22 @@ class InitiativeStore:
             return False
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            pause = self.get(db, 'share_pause')
-            if (pause != dict(day=day, slot=slot, epoch=epoch, resume_at=None)
-                    or self.get(db, 'epoch') != epoch or not self.get(db, 'pending_at')
-                    or (self.get(db, 'reply_last_incoming') or {}).get('needs_space') or self._has_reply_wait(db)):
-                return False
-            sent = db.execute("""SELECT 1 FROM attempts WHERE day=? AND slot=? AND status='sent'
-                AND EXISTS (SELECT 1 FROM initiative_contacts WHERE key=? AND delivered IS NOT NULL)""",
-                (day, slot, f'ordinary:{day}:{slot}')).fetchone()
-            if not sent:
-                return False
-            pause['resume_at'] = self.clock() + minutes * 60
-            self.set(db, 'share_pause', pause)
-            return True
+            return self._confirm_share_pause(db, day, slot, epoch, minutes, self.clock())
+
+    def _confirm_share_pause(self, db, day, slot, epoch, minutes, sent_at):
+        pause = self.get(db, 'share_pause')
+        if (pause != dict(day=day, slot=slot, epoch=epoch, resume_at=None)
+                or self.get(db, 'epoch') != epoch or not self.get(db, 'pending_at')
+                or (self.get(db, 'reply_last_incoming') or {}).get('needs_space') or self._has_reply_wait(db)):
+            return False
+        sent = db.execute("""SELECT 1 FROM attempts WHERE day=? AND slot=? AND status='sent'
+            AND EXISTS (SELECT 1 FROM initiative_contacts WHERE key=? AND delivered IS NOT NULL)""",
+            (day, slot, f'ordinary:{day}:{slot}')).fetchone()
+        if not sent:
+            return False
+        pause['resume_at'] = sent_at + minutes * 60
+        self.set(db, 'share_pause', pause)
+        return True
 
     def finish(self,day,slot,status,error='',*,confirmed=None):
         with self.connect() as db:
@@ -282,6 +298,61 @@ class InitiativeStore:
                        (status,error[:100],day,slot))
             if updated.rowcount:
                 contact_budget.settle(db, f'ordinary:{day}:{slot}', self.clock(), status=='sent' if confirmed is None else confirmed)
+
+    def track_world_send(self, key, source, budgeted):
+        with self.connect() as db:
+            db.execute('INSERT OR IGNORE INTO share_dispatches(key,source,started,budgeted) VALUES(?,?,?,?)',
+                       (key, source, self.clock(), int(budgeted)))
+
+    def unconfirmed_share(self, key, *, failed=False):
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("SELECT * FROM share_dispatches WHERE key=? AND mid IS NULL", (key,)).fetchone()
+            if row:
+                outcome = 'failed' if failed else 'waiting_receipt'
+                db.execute('UPDATE share_dispatches SET outcome=? WHERE key=?', (outcome,key))
+                if row['day']:
+                    db.execute("UPDATE attempts SET status=?, error=? WHERE day=? AND slot=?",
+                               ('failed' if failed else 'unknown',outcome,row['day'],row['slot']))
+                if (failed and row['previous_gate'] and self.get(db,'epoch') == row['epoch']
+                        and self.get(db,'last_push') == row['started']):
+                    for field, value in json.loads(row['previous_gate']).items():
+                        self.set(db,field,value)
+                if failed and row['budgeted']:
+                    contact_budget.settle(db,key,self.clock(),False)
+
+    def confirm_dispatch(self, key, mid, sent_at, *, allow_followup=True):
+        """One transaction for the receipt, count and reply gate, even on a late callback."""
+        if not message_id({'message_id':mid}) or not isinstance(sent_at,(int,float)) or not math.isfinite(sent_at):
+            return None
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM share_dispatches WHERE key=? AND mid IS NULL', (key,)).fetchone()
+            if (not row or sent_at < int(row['started']) or sent_at > self.clock()+5
+                    or not db.execute("UPDATE OR IGNORE share_dispatches SET mid=?, outcome='delivered' WHERE key=?",
+                                      (str(mid),key)).rowcount):
+                return None
+            if row['budgeted']:
+                db.execute('INSERT OR IGNORE INTO initiative_contacts VALUES(?,?,NULL)', (key, row['started']))
+                contact_budget.settle(db, key, sent_at, True)
+            if row['day']:
+                db.execute("UPDATE attempts SET status='sent',error='' WHERE day=? AND slot=?", (row['day'],row['slot']))
+                if allow_followup and row['reply_mode'] == 'share':
+                    self._confirm_share_pause(db,row['day'],row['slot'],row['epoch'],row['minutes'],sent_at)
+                elif allow_followup and row['reply_mode'] == 'question':
+                    self._arm_reply_wait(db,'qq:'+str(mid),sent_at,row['epoch'])
+            return row['source']
+
+    def reconcile_shares(self, path, peer, *, allow_followup=True):
+        with self.connect() as db:
+            keys = [r[0] for r in db.execute("SELECT key FROM share_dispatches WHERE outcome IN ('pending','waiting_receipt') "
+                        "AND started>=? ORDER BY started", (self.clock()-90*86400,))]
+        confirmed = []
+        for key, mid, at in share_receipts.find(path, peer, keys):
+            source = self.confirm_dispatch(key, mid, at, allow_followup=allow_followup)
+            if source:
+                confirmed.append(source)
+        return confirmed
 
     def contact_available(self):
         with self.connect() as db:
@@ -346,20 +417,23 @@ class InitiativeStore:
             return False
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            owner = self.get(db, 'reply_last_incoming') or {}
-            if (self.get(db, 'epoch') != epoch or owner.get('needs_space')
-                    or sent_at < owner.get('stamp', 0)):
-                return False
-            # Keep the first unanswered question, even after its nudge was claimed.
-            # Also remember later receipts' keys so replay cannot start a new cycle.
-            occupied = db.execute('SELECT 1 FROM reply_waits WHERE current=1').fetchone()
-            planned = after_minutes is not None
-            due_at = sent_at + after_minutes * 60 if planned else now
-            inserted = db.execute('INSERT OR IGNORE INTO reply_waits(key,sent_at,due_at,current,planned) VALUES(?,?,?,?,?)',
-                                  (key, sent_at, None if occupied else due_at, None if occupied else 1, planned)).rowcount
-            if inserted and not occupied:
-                self.set(db, 'share_pause', 0)
-            return bool(inserted and not occupied)
+            return self._arm_reply_wait(db, key, sent_at, epoch, after_minutes)
+
+    def _arm_reply_wait(self, db, key, sent_at, epoch, after_minutes=None):
+        owner = self.get(db, 'reply_last_incoming') or {}
+        if (self.get(db, 'epoch') != epoch or owner.get('needs_space')
+                or sent_at < owner.get('stamp', 0)):
+            return False
+        # Keep the first unanswered question, even after its nudge was claimed.
+        # Also remember later receipts' keys so replay cannot start a new cycle.
+        occupied = db.execute('SELECT 1 FROM reply_waits WHERE current=1').fetchone()
+        planned = after_minutes is not None
+        due_at = sent_at + after_minutes * 60 if planned else self.clock()
+        inserted = db.execute('INSERT OR IGNORE INTO reply_waits(key,sent_at,due_at,current,planned) VALUES(?,?,?,?,?)',
+                              (key, sent_at, None if occupied else due_at, None if occupied else 1, planned)).rowcount
+        if inserted and not occupied:
+            self.set(db, 'share_pause', 0)
+        return bool(inserted and not occupied)
 
     def reply_wait_due(self):
         with self.connect() as db:
@@ -436,7 +510,8 @@ class InitiativeStore:
             facts=contact_budget.facts(db,self.clock(),self.config)
             attempted=db.execute('SELECT count(*) FROM attempts WHERE day=?',(day,)).fetchone()[0]
             last=db.execute('SELECT status,error FROM attempts ORDER BY at DESC LIMIT 1').fetchone()
-            return {'spontaneous_enabled':True,'frequency_mode':'model_decides','daily_limit_range':None,
+            delivery = db.execute('SELECT source,outcome FROM share_dispatches ORDER BY started DESC,rowid DESC LIMIT 1').fetchone()
+            return {'last_share_delivery': dict(delivery) if delivery else None, 'spontaneous_enabled':True,'frequency_mode':'model_decides','daily_limit_range':None,
                 'daily_limit':facts['daily_message_limit'],'sent_today':facts['initiative_today'],
                 'minutes_since_last_initiative':facts['minutes_since_last_initiative'],
                 'initiative_min_gap_minutes':facts['initiative_min_gap_minutes'],

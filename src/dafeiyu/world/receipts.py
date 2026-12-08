@@ -14,6 +14,7 @@ from dafeiyu.world.observation import SHANGHAI, binding_scope
 from dafeiyu.world import accessories
 from dafeiyu.world import meal_receipts
 from dafeiyu.world import expenses as world_expenses
+from dafeiyu.world import journey
 from dafeiyu.world.trade_memory import TradeMemory
 from dafeiyu.life import vehicle_trades
 
@@ -136,6 +137,57 @@ def _portion_key(match):
         number=str(int(tens or 1)*10+int(ones or 0))
     return number,match['unit'],match.string[match.end():]
 
+DISH_ID = re.compile(r'(?:^|-)(dish-[0-9]+)$')
+
+
+def _dish_item(item):
+    item = re.sub(r'^(?:剩下的?|剩余的?|余下的?)', '', item)
+    item = re.sub(r'^(?:那|这)(?=[一二两三四五六七八九十0-9])', '', item)
+    portion = PORTION.match(item)
+    if portion and portion['unit'] in ('份', '个', '盘'):
+        digits, _, name = _portion_key(portion)
+        return name, int(digits) if digits.isdigit() else None
+    return item, None
+
+
+def _dish_name(spoken, names):
+    # “荷包蛋” can refer back to “煎荷包蛋” only if the known portions identify one dish.
+    names = set(names)
+    if spoken in names or len(spoken) < 2:
+        return spoken
+    matches = [name for name in names if name.endswith(spoken)]
+    return matches[0] if len(matches) == 1 else spoken
+
+
+def _dish_inventory(rows, *, current):
+    """Each cooked portion has a native dish ID, even when the labels are identical."""
+    dishes = {}
+    for row in rows:
+        code = DISH_ID.search(row.command)
+        if row.action == 'store' and code and row.status in ('confirmed', 'observed'):
+            dishes[code[1]] = row.item
+        elif current and row.action in ('remove', 'discard', 'meal_started') and row.status == 'confirmed':
+            if code:
+                dishes.pop(code[1], None)
+            else:
+                # An unnamed portion ID cannot identify which of the same dish remains.
+                dishes = {key: name for key, name in dishes.items() if name != row.item}
+    return dishes
+
+
+def _turn_portions(acks):
+    counts = {}
+    for command, fact in acks.items():
+        if command.startswith('fridge-dish-') and DISH_ID.search(command) and (put := OUTCOMES[0][1].match(fact)):
+            name = put['item'].strip()
+            counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+def _portion_label(name, count):
+    return ('一' if count == 1 else '两' if count == 2 else str(count)) + '份' + name
+
+
 def _matches(action, item, recorded):
     if action in ('store','discard','remove'):
         item=re.sub(r'^(?:这|那|刚才那)(?:一)?[盘份把个盒袋](?=\S)', '',item)
@@ -241,10 +293,13 @@ def _spoken_ack(acks, span, human, cited):
         topic+=' '+human
     if '冰箱' in topic or re.search('收好|收起|收进',span):
         items=[]
+        portions = _turn_portions(acks)
         for command,fact in acks.items():
             match=OUTCOMES[0][1].match(fact) if command.startswith('fridge-') else None
             if match:
                 item=PORTION.sub('',match['item'].strip())
+                if portions.get(item, 0) > 1:
+                    item = _portion_label(item, portions[item])
                 if item not in items:items.append(item)
         if items:
             return _join_items(items)+'放进冰箱了'
@@ -474,7 +529,8 @@ class WorldReceipts:
         self.rows.append(entry)
         if status=='confirmed' and when[:10]==self.day and (action in meal_receipts.LABELS or
                 command and action in ('store','remove','discard','sleep','accessory_on','accessory_off','shop_answer')):
-            if not any((r.action,r.item,r.when)==(action,item,when) for r in self.completed):
+            if not any((r.action,r.item,r.when)==(action,item,when)
+                       and (not DISH_ID.search(command) or r.command==command) for r in self.completed):
                 self.completed.append(entry)
                 self._journal(entry)
         return entry
@@ -524,7 +580,19 @@ class WorldReceipts:
         if not failed:
             for payment in world_expenses.read(name,args or {},text,now):
                 self._remember_expense(payment)
-        if name=='world_go':return
+        # Only an executed move can establish a trip. Its later native snapshots can
+        # advance the same turn to travelling or arrived without another world call.
+        current_trip = event.get_extra('dafeiyu_journey')
+        if name == 'world_go':
+            if (args or {}).get('by'):
+                trip = journey.Journey.from_move(args, text, now) if not failed and isinstance(text, str) else None
+                event.set_extra('dafeiyu_journey', (self.scope, trip) if trip else None)
+            return
+        if current_trip and current_trip[0] == self.scope and not failed and isinstance(text, str) and name in ('world_now', 'world_do'):
+            where = journey.location(name, text, now)
+            if where:
+                trip = current_trip[1].update(where, now)
+                event.set_extra('dafeiyu_journey', (self.scope, trip) if trip else None)
         if failed or not text or text.lstrip().lower().startswith(('error:', '错误：','[e_')):
             already=ALREADY_STORED.fullmatch(text.strip()) if isinstance(text,str) and command.startswith('fridge-') else None
             if already:
@@ -580,6 +648,8 @@ class WorldReceipts:
                 if match:
                     item=(match.groupdict().get('item') or match.groupdict().get('from_fridge') or '').strip()
                     if item:
+                        if action == 'store' and command.startswith('fridge-'):
+                            self.clear_pending(event, command)
                         self._add(action,item,'confirmed',now,when,command)
                     break
             else:
@@ -641,6 +711,10 @@ class WorldReceipts:
             text=''.join(m[0] for m in CLAUSE.finditer(text) if omitted not in m[0])
         return text.strip('，,；; \n') if text.strip('，,；;。！？!? \n') else '我一时说不准。'
 
+    def _current_dishes(self, now):
+        stock = [*self.stock, *(r for r in self.rows if r.observed >= max(now - TTL, self.stock_at or 0))]
+        return _dish_inventory(stock, current=True)
+
     def _supports(self, action, item, clause, now, *, past=False):
         # A later query can return events older than a cancellation or removal.
         # Compare occurrence time, not the order in which pages were read.
@@ -649,6 +723,25 @@ class WorldReceipts:
         relevant = {'store': {'store','discard','remove'}, 'order': {'order','cancel'}, 'discard': {'discard'}}[action]
         fresh=bool(re.search(r'刚刚|刚才|我刚|刚把|刚点|刚放|又放|又点|重新|再次',clause))
         repeated=bool(re.search(r'又放|又点|重新|再次',clause))
+        if action == 'store':
+            name, quantity = _dish_item(item)
+            if current_state:
+                inventory = self._current_dishes(now)
+            else:
+                stock = [r for r in self.completed if not fresh or 0 <= now-r.observed <= 120]
+                inventory = _dish_inventory(stock, current=False)
+            known = set(inventory.values())
+            if current_state:
+                known.update(r.item for r in self.rows if r.action == 'store' and DISH_ID.search(r.command))
+            name = _dish_name(name, known)
+            portions = sum(label == name for label in inventory.values())
+            if current_state and name in known and not portions:
+                return False
+            if portions and (not repeated or portions >= 2):
+                if quantity is not None:
+                    return portions == quantity
+                if current_state:
+                    return True
         if past and not current_state and not fresh and not repeated and any(
                 r.action==action and _matches(action,item,r.item) for r in self.completed):
             return True
@@ -685,11 +778,22 @@ class WorldReceipts:
             return text
         if CREATIVE.search(human):
             return text
+        trip = event.get_extra('dafeiyu_journey')
+        if trip and trip[0] == self.scope:
+            text = trip[1].wording(text, now)
         if any(word in text for word in ("自行车","旧车","单车")):
             text = self.trades.wording(text)
         if "吃" in text:
             text = meal_receipts.wording(text, (r for r in self.completed
                 if r.action in meal_receipts.LABELS and 0 <= now - r.observed <= TTL))
+        ack_scope, acks = event.get_extra(TURN_ACKS, (None, {}))
+        portions = _turn_portions(acks) if ack_scope == self.scope and FOOD_ASK['store'].search(human) else {}
+        if portions and not QUOTED.search(text):
+            # Only current-turn successes can answer a pronoun such as “把剩下的收好”.
+            # The native sleep receipt can follow them in the very same turn.
+            summary = _join_items([_portion_label(name, n) for name, n in portions.items()])
+            text = re.sub(r'(^|(?<=[。！？!\n]))(?:现在放在哪儿[，,]\s*我还说不准|我还没确认这份吃的有没有放进冰箱)(?=[。！？!\n]|$)',
+                          lambda m: summary + '放进冰箱了', text)
         masked=QUOTED.sub(lambda m:' ' * len(m[0]),text)
         edits=[]
         unresolved=set()
@@ -706,6 +810,18 @@ class WorldReceipts:
             if re.search(r'[。！？!?；;\n]',part[0]):
                 conditional=False
             past=recall or bool(PAST.search(clause))
+            if claim and claim[0] == 'store' and portions and not past:
+                dish, quantity = _dish_item(claim[1])
+                implicit = not dish and len(portions) == 1
+                dish = _dish_name(dish, portions)
+                if implicit:
+                    dish = next(iter(portions))
+                pending = event.get_extra('dafeiyu_pending_food_commands', {})
+                unconfirmed_batch = ('都' in clause or '全' in clause) and any(key.startswith('fridge-dish-') for key in pending)
+                if dish in portions and (quantity is not None or implicit or unconfirmed_batch):
+                    replacement = clause if quantity == portions[dish] else _portion_label(dish, portions[dish])+'放进冰箱了。'
+                    edits.append((clause, replacement))
+                    continue
             if not notice and (claim is None or self._supports(*claim,clause,now,past=past)):
                 edits.append((clause,clause))
                 continue
@@ -713,6 +829,14 @@ class WorldReceipts:
             kind='store' if action=='stored' else action
             direct=bool(FOOD_ASK[kind].search(inquiry))
             if kind=='store':
+                dish, quantity = _dish_item(item)
+                if action == 'stored' and quantity is not None:
+                    current = self._current_dishes(now)
+                    dish = _dish_name(dish, current.values())
+                    count = sum(name == dish for name in current.values())
+                    if count:
+                        edits.append((clause, _portion_label(dish,count)+'在冰箱里。'))
+                        continue
                 items=[s.strip() for s in re.split(r'、|以及|还有|和',item) if s.strip()]
                 if len(items)>1:
                     confirmed=[s for s in items if self._supports(action,s,clause,now,past=past)]

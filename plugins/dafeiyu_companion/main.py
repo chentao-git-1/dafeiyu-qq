@@ -55,7 +55,7 @@ def social_can_notify(uid):
         return True
 
 
-@register('dafeiyu_companion','Local','QQ提醒、约定回访与有分寸的主动陪伴','0.9.2')
+@register('dafeiyu_companion','Local','QQ提醒、约定回访与有分寸的主动陪伴','0.9.3')
 class Companion(Star):
     family=FAMILY
     def __init__(self,context:Context,config=None):
@@ -195,7 +195,7 @@ class Companion(Star):
         jobs=await self.context.cron_manager.list_jobs()
         ours=[j for j in jobs if (j.payload or {}).get('dafeiyu_companion')]
         reviewer = self.initiative_engine.review_provider
-        return json_response({**(await asyncio.to_thread(self.initiative.status)),'version':'0.9.2','spontaneous_owner_only':False,
+        return json_response({**(await asyncio.to_thread(self.initiative.status)),'version':'0.9.3','spontaneous_owner_only':False,
             'general_initiative_owner_only':True,
             'comment_followthrough_allowed_contacts':True,
             'initiative_semantic_fact_and_novelty_review':True,
