@@ -299,6 +299,17 @@ class UXGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(marker, req3.system_prompt)
         bare_hint = req3.system_prompt.split(marker)[1].split(end)[0]
         self.assertIn("句末标点", bare_hint)
+        # Three consecutive 3-line replies should nudge toward 1-2 short bubbles
+        triples = Event("triple-session")
+        triples.set_extra("dafeiyu_generation_contract", True)
+        self.guard._save(triples.unified_msg_origin, "第一句呀～\n第二句在这里\n第三句说完啦")
+        self.guard._save(triples.unified_msg_origin, "又来一句！\n接着说第二条\n最后一句收尾")
+        self.guard._save(triples.unified_msg_origin, "第三轮啦？\n还是三条气泡\n刚好三条完事")
+        req4 = SimpleNamespace(system_prompt="existing")
+        await self.guard.prepare(triples, req4)
+        self.assertIn(marker, req4.system_prompt)
+        triple_hint = req4.system_prompt.split(marker)[1].split(end)[0]
+        self.assertIn("3 条气泡", triple_hint)
 
 
 if __name__ == "__main__":

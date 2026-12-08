@@ -93,6 +93,20 @@ class ReadOnlyCatalog(unittest.TestCase):
         with self.assertRaises(ValueError):TurnContext(OWNER,'dafeiyu-qq:FriendMessage:'+FRIEND,'dafeiyu-qq','1',NOW)
         with self.assertRaises(ValueError):TurnContext(OWNER,ORIGIN,'other','1',NOW)
 
+    def test_nightly_daily_memories_do_not_evict_core_long_term_memories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'plugin_data/astrbot_plugin_memory_system/memory_system.db';path.parent.mkdir(parents=True)
+            with sqlite3.connect(path) as db:
+                db.execute('CREATE TABLE memories(id INTEGER PRIMARY KEY,user_id TEXT,session_id TEXT,content TEXT,type TEXT,visibility TEXT,scope_id TEXT,updated_at REAL,merged_into INTEGER)')
+                db.execute("INSERT INTO memories VALUES(1,?,?,?,'user_fact','shared','dafeiyu-qq:shared',?,NULL)",(OWNER,ORIGIN,'核心偏好记录',NOW-60*86400))
+                db.executemany("INSERT INTO memories VALUES(?,?,?,?,'daily','shared','dafeiyu-qq:shared',?,NULL)",
+                    [(i+2,OWNER,ORIGIN,f'夜间摘要{i}',NOW-i*60) for i in range(250)])
+            snap=MemoryCatalog(tmp).read(identity(),NOW)
+            ids={m.id for m in snap.items}
+            self.assertIn('long_term:1',ids)
+            self.assertEqual(sum(1 for m in snap.items if m.kind=='daily'),120)
+            del db;gc.collect()
+
 
 class EvidenceAndComposition(unittest.TestCase):
     def test_no_overlap_never_becomes_related_from_importance(self):

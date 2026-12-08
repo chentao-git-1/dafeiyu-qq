@@ -32,8 +32,8 @@ FALLBACK_TEXTS = (
 )
 STYLE = (
     "\n【聊天节奏】像随手回QQ，篇幅和句式随当下情绪自由变化，别套固定模板："
-    "有时2～6个字一口气直接回，有时一短一长错落着发，真想聊就顺着多说几句，别每轮都凑成字数相近、每行带逗号加句号的两段式。"
-    "标点跟情绪走：普通短气泡收尾可以自然不打句号，但真在问问题、感叹、撒娇或犹豫时顺手带上「？」「！」「～」「……」，别整段全无标点。"
+    "对方只发几个字或随口应声时，直接 1 条 3～12 字的短气泡回完就很自然，不必每轮都凑成 3 条；真想聊再一短一长错落拆条，别凑字数相近的对称句。"
+    "标点和情绪起伏跟当下心情走：平常短句可自然不打句号，但惊喜、吐槽、耍赖、犯馋或反问时别太克制，顺手用上「！」「？」「……」「～」或偶尔带 1 个贴切表情（如 👀、😒、🥺、🐟、😅，禁用😊），让语气有鲜活的轻重变化。"
     "接眼前的新信息，有真好奇或缺信息才问，说完可以停。开头随内容变化，别总用“嗯，/好，/那我”起手。"
 )
 REWRITE_STYLE = (
@@ -57,9 +57,11 @@ def rhythm_hint(recent: list) -> str:
     two_line_comma = 0
     all_period = 0
     all_bare = 0
+    line_counts = []
     openings = []
     for text in sample:
         lines = [line.strip() for line in text.splitlines() if line.strip()]
+        line_counts.append(len(lines))
         if len(lines) == 2 and all(COMMA_RE.search(line) for line in lines):
             two_line_comma += 1
         if lines and all(line.endswith("。") for line in lines) and not LIVELY_PUNCT_RE.search(text):
@@ -73,6 +75,11 @@ def rhythm_hint(recent: list) -> str:
             "最近几轮连续用了结构相近的两段逗号句，这轮顺着情绪换个节奏："
             "可以一口气极短一句直接回（不加逗号），也可以一短一长或三段错落着说，别再凑对仗两行。"
         )
+    elif len(sample) >= 3 and len(set(line_counts)) == 1 and line_counts[0] >= 3:
+        cues.append(
+            f"最近连续 3 轮都固定拆成了 {line_counts[0]} 条气泡，这轮别刻意凑条数："
+            "顺手一句短回复（1 条）或一短一长（2 条）就很自然，长短错开。"
+        )
     if all_period >= 2:
         cues.append(
             "最近几轮句尾全是句号，这轮日常短气泡收尾顺手停住就行，不必每条打句号；"
@@ -80,7 +87,7 @@ def rhythm_hint(recent: list) -> str:
         )
     elif len(sample) >= 3 and all_bare >= 3:
         cues.append(
-            "最近几轮一直没带句末标点，这轮问话、感叹、打趣或犹豫时顺手带上「？」「！」「～」或「……」，别刻意全裸着收尾。"
+            "最近几轮一直没带句末标点，这轮问话、惊喜感叹、吐槽或犹豫时顺手带上「！」「？」「……」「～」（偶尔也可带 1 个贴切小表情），别把语气收得太平。"
         )
     if len(openings) >= 2 and len(set(openings)) < len(openings):
         cues.append("最近几轮起手式重复了，这轮换个更直接的开头。")
