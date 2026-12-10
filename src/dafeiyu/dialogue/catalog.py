@@ -30,9 +30,12 @@ class MemoryCatalog:
         cached_after=privacy_cutoff(self.root/'plugin_data/dafeiyu_dialogue/learning.db',turn.origin)
         sources = (
             ('long_term', self.long_term_path,
-             "SELECT * FROM memories WHERE merged_into IS NULL AND visibility='shared' "
-             "AND scope_id IN (?,?) ORDER BY updated_at DESC LIMIT 200",
-             (turn.platform + ':shared', 'legacy:shared')),
+             "SELECT * FROM (SELECT * FROM memories WHERE merged_into IS NULL AND visibility='shared' "
+             "AND scope_id IN (?,?) AND type!='daily' ORDER BY updated_at DESC LIMIT 200) "
+             "UNION ALL "
+             "SELECT * FROM (SELECT * FROM memories WHERE merged_into IS NULL AND visibility='shared' "
+             "AND scope_id IN (?,?) AND type='daily' ORDER BY updated_at DESC LIMIT 120)",
+             (turn.platform + ':shared', 'legacy:shared', turn.platform + ':shared', 'legacy:shared')),
             ('episodes', self.root / 'plugin_data/dafeiyu_natural_chat/episodes.db',
              'SELECT * FROM episodes ORDER BY updated DESC LIMIT 200', ()),
             ('exchanges', self.root / 'plugin_data/dafeiyu_natural_chat/interaction.db',
@@ -46,8 +49,13 @@ class MemoryCatalog:
         )
         if turn.is_group:
             sources=(
-                ('long_term',self.long_term_path,"SELECT * FROM memories WHERE merged_into IS NULL AND session_id=? "
-                    "AND (visibility='shared' OR user_id=?) ORDER BY updated_at DESC LIMIT 200",(turn.origin,turn.actor)),
+                ('long_term',self.long_term_path,
+                    "SELECT * FROM (SELECT * FROM memories WHERE merged_into IS NULL AND session_id=? "
+                    "AND (visibility='shared' OR user_id=?) AND type!='daily' ORDER BY updated_at DESC LIMIT 200) "
+                    "UNION ALL "
+                    "SELECT * FROM (SELECT * FROM memories WHERE merged_into IS NULL AND session_id=? "
+                    "AND (visibility='shared' OR user_id=?) AND type='daily' ORDER BY updated_at DESC LIMIT 120)",
+                    (turn.origin,turn.actor,turn.origin,turn.actor)),
                 ('episodes',self.root/'plugin_data/dafeiyu_natural_chat/episodes.db',
                     'SELECT * FROM episodes WHERE origin=? ORDER BY updated DESC LIMIT 200',(turn.origin,)),
                 ('exchanges',self.root/'plugin_data/dafeiyu_natural_chat/interaction.db',

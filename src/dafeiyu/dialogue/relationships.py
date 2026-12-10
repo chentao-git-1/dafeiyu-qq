@@ -21,6 +21,7 @@ POLICY+='\n优先完成自然回复与完整JSON；没有足够篇幅时省略�
 def proposals(value,human):
     """Invalid optional metadata is dropped without rewriting the actual reply."""
     if value is None:return []
+    if isinstance(value,dict):value=[value]
     if not isinstance(value,list) or len(value)>1:return []
     fields={'aspect','view','context','evidence','subject','modality','supersedes','expected_version','status'}
     accepted=[]

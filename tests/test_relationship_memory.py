@@ -109,6 +109,8 @@ class StoredRelationships(unittest.TestCase):
         for changes in (dict(subject='third_person'),dict(modality='quoted'),dict(modality='hypothetical'),dict(evidence='虚构的句子'),dict(expected_version=True)):
             self.assertEqual(proposals([note(**changes)],HUMAN),[])
         self.assertEqual(proposals([note(score=100)],HUMAN),[])
+        self.assertEqual(len(proposals(note(),HUMAN)),1)
+        self.assertEqual(proposals(note(score=100),HUMAN),[])
 
     def test_forget_all_deletes_quotes_versions_and_blocks_late_delivery(self):
         _,key=self.saved();pending=self.source()

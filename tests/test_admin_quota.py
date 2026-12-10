@@ -93,6 +93,24 @@ class AdminQuota(unittest.TestCase):
         self.assertEqual(reopened.blocked('ordinary'), 'user')
         self.assertIsNone(reopened.blocked('7000000001', 'group'))
 
+    def test_off_peak_flood_caps_non_admin_while_keeping_admin_unlimited(self):
+        self.now = dt.datetime(2026, 10, 29, 3, 30, tzinfo=quota.BEIJING).timestamp()
+        self.assertFalse(quota.is_peak(self.now))
+        for i in range(40):
+            self.assertFalse(self.sent('admin-night-'+str(i), '7000000001'))
+        for i in range(quota.OFF_PEAK_BURST_LIMIT):
+            self.assertTrue(self.sent('bot-night-'+str(i), 'runaway-bot'))
+        self.assertEqual(self.ledger.blocked('runaway-bot'), 'user')
+        self.assertGreater(self.ledger.retry_at('runaway-bot'), self.now)
+        with self.assertRaises(quota.ReplyLimitExceeded):
+            self.sent('bot-night-over', 'runaway-bot')
+        self.now += quota.OFF_PEAK_BURST_WINDOW + 1
+        self.assertIsNone(self.ledger.blocked('runaway-bot'))
+        for i in range(quota.OFF_PEAK_USER_LIMIT - quota.OFF_PEAK_BURST_LIMIT):
+            self.assertTrue(self.sent('bot-night-2-'+str(i), 'runaway-bot'))
+        self.assertEqual(self.ledger.blocked('runaway-bot'), 'user')
+        self.assertGreater(self.ledger.retry_at('runaway-bot'), self.now)
+
 
 if __name__ == '__main__':
     unittest.main()

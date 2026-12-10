@@ -189,8 +189,13 @@ class ImageAndTransport(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(image_material(picture())[0],image_material(picture())[0])
         self.assertNotEqual(image_material(picture())[0],image_material(picture('red'))[0])
         with self.assertRaises(Exception):image_material(b'not an image')
-        for raw in ('{}',json.dumps(dict(CAPTION,summary='')),json.dumps(dict(CAPTION,subjects=['x']*7))):
+        for raw in ('{}',json.dumps(dict(CAPTION,summary='')),json.dumps(dict(CAPTION,subjects='not-a-list')),json.dumps(dict(CAPTION,details=[123]))):
             with self.assertRaises(ValueError):parse_caption(raw)
+        capped=parse_caption(json.dumps(dict(CAPTION,subjects=['x']*7,visible_text=['',' 看板 ']),ensure_ascii=False))
+        self.assertEqual(len(capped['subjects']),6)
+        self.assertEqual(capped['visible_text'],['看板'])
+        wrapped=parse_caption('好的，画面信息如下：\n```json\n{"summary":"桌上有热茶","scene":null,"extra":1}\n```\n以上。')
+        self.assertEqual(wrapped,dict(summary='桌上有热茶',subjects=[],scene='',details=[],visible_text=[],uncertain=''))
 
     async def test_upload_transfers_only_successfully_published_actual_bytes_to_memory(self):
         api=QzoneAPI.__new__(QzoneAPI);api.session=NS(get_ctx=AsyncMock(return_value=NS(uin=BOT,gtk2='fake')))

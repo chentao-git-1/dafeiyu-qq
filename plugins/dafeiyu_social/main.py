@@ -136,7 +136,20 @@ class DafeiyuSocial(Star):
 
     @filter.event_message_type(filter.EventMessageType.ALL,priority=sys.maxsize+200)
     async def bot_guard(self,event):
-        if not self.real_event(event) or event.is_private_chat():return
+        if not self.real_event(event):return
+        uid=str(event.get_sender_id())
+        if event.is_private_chat():
+            raw=getattr(getattr(event,'message_obj',None),'raw_message',None)
+            sender=raw.get('sender') if isinstance(raw,dict) else None
+            if uid not in self.db.bots() and not (isinstance(sender,dict) and sender.get('is_bot') is True):
+                return
+            turn=str(getattr(event.message_obj,'message_id',None) or (raw.get('message_id') if isinstance(raw,dict) else None) or event.message_str)
+            allowed,reason=self.db.bot_turn('private:'+uid,uid+':'+turn)
+            if not allowed:
+                self.stats['bot_suppressed']+=1
+                event.stop_event()
+            else:self.stats['bot_allowed']+=1
+            return
         group=str(event.get_group_id())
         cfg=self.context.get_config(event.unified_msg_origin)['platform_settings']
         if group not in {str(x) for x in cfg.get('id_whitelist',[])}:return

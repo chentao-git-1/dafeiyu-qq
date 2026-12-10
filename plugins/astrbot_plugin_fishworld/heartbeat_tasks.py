@@ -1,6 +1,7 @@
 """A heartbeat's local notebook, action receipts, and private activity log."""
 from dataclasses import dataclass, field
-from datetime import datetime
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta
 import json
 import re
 import time
@@ -237,9 +238,51 @@ class HeartbeatTasks:
             used += len(line)
         if not tasks:
             lines.append("当前没有未完成事项。")
+        lines.extend(self._autonomy_nudges(notes, now, tasks))
         prompt = heartbeat_prompt(datetime.fromtimestamp(now, BEIJING), "\n".join(lines),
                                   cfg.get("wake_activity", ""))
         return prompt, offered
+
+    @staticmethod
+    def _autonomy_nudges(notes, now, pending_tasks):
+        """Gentle, data-driven hints when todos stay empty or work repeats the same spot."""
+        nudges = []
+        try:
+            if not pending_tasks and notes.path.is_file():
+                age = now - notes.path.stat().st_mtime
+                if age >= 12 * 3600:
+                    nudges.append(
+                        "提示：待办已经空了半天以上；如果最近冒出跨天想慢慢做的小心愿"
+                        "（比如攒钱买东西、去没逛过的地方、约鱼友或跟进某件事），"
+                        "随时可以用 heartbeat.todo_add 记一条 P1/P2，没有也完全不用硬凑。"
+                    )
+            today = datetime.fromtimestamp(now, BEIJING).date()
+            days_by_place = defaultdict(set)
+            shifts_by_place = Counter()
+            for offset in range(3):
+                day_str = (today - timedelta(days=offset)).isoformat()
+                log_path = notes.directory / "activity" / f"{day_str}.md"
+                if not log_path.is_file():
+                    continue
+                text = log_path.read_text(encoding="utf-8", errors="ignore")
+                for place in re.findall(r"在([\u4e00-\u9fffA-Za-z0-9]{2,12})(?:打零工|上了一班)", text):
+                    days_by_place[place].add(day_str)
+                    shifts_by_place[place] += 1
+            repeated = [
+                (shifts_by_place[p], p)
+                for p, days in days_by_place.items()
+                if len(days) >= 2 and shifts_by_place[p] >= 4
+            ]
+            if repeated:
+                repeated.sort(reverse=True)
+                top_place = repeated[0][1]
+                nudges.append(
+                    f"提示：近几天连续在「{top_place}」打了好几班零工；手头宽裕或想换换新鲜感时，"
+                    "也可以去地图上别的地方逛逛、试试其他工种或约朋友玩，不用总守着同一个老地方。"
+                )
+        except (OSError, ValueError):
+            pass
+        return nudges
 
     def heartbeat_prepare(self, event, result, now, cfg, *, tasks):
         binding = self.store.data["binding"]

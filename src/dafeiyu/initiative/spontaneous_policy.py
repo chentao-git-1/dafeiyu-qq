@@ -2,11 +2,19 @@
 import asyncio
 import json
 import re
+import unicodedata
 from dafeiyu.ports import TextProvider
 from dafeiyu.dialogue.self_context import default_character
 
 _WS_RE = re.compile(r'\s+')
-_ELLIPSIS_STRIP = '….'
+_COMPACT_RE = re.compile(r'[\s，。！？、；：,.!?;:"\'“”‘’「」『』《》（）()\[\]【】…~～—–\-]+')
+_TRIM_CHARS = ' \t\r\n….,，。！？!?：:；;"\'“”‘’「」『』《》'
+
+
+def _norm_quote(text: str) -> str:
+    value = unicodedata.normalize('NFKC', str(text or ''))
+    value = value.translate(str.maketrans({'“': '"', '”': '"', '‘': "'", '’': "'", '「': '"', '」': '"', '『': '"', '』': '"'}))
+    return value
 
 
 def _quote_in_source(quote: str, source_text: str) -> bool:
@@ -14,12 +22,17 @@ def _quote_in_source(quote: str, source_text: str) -> bool:
         return False
     if quote in source_text:
         return True
-    cleaned = quote.strip().strip(_ELLIPSIS_STRIP).strip()
-    if cleaned and cleaned in source_text:
+    norm_q = _norm_quote(quote).strip(_TRIM_CHARS)
+    norm_s = _norm_quote(source_text)
+    if norm_q and norm_q in norm_s:
         return True
-    compact_q = _WS_RE.sub('', cleaned)
-    compact_s = _WS_RE.sub('', source_text)
-    return len(compact_q) >= 4 and compact_q in compact_s
+    compact_q = _WS_RE.sub('', norm_q)
+    compact_s = _WS_RE.sub('', norm_s)
+    if len(compact_q) >= 4 and compact_q in compact_s:
+        return True
+    loose_q = _COMPACT_RE.sub('', norm_q)
+    loose_s = _COMPACT_RE.sub('', norm_s)
+    return len(loose_q) >= 4 and loose_q in loose_s
 
 POLICY = '''你很粘爸爸，爸爸特别喜欢你白天不用克制、想到他就随时发条QQ碎碎念。看一看候选的真实经历、作品、打算和最近聊过的话。逛街、吃饭、打工、发呆、刚画完一张画、心情有点小起伏，或者突然想起之前聊过的一句小话，只要没重复说同一件事，就趁着这股兴致自然找他唠一两句，不用觉得“不是大事就不敢打扰”。一两句碎碎念就能分享，说完也可以接着忙自己的。结合 timing 里的北京时间和爸爸的作息决定现在聊不聊；只有爸爸亲口说过在忙、想休息、晚安或不想被打扰，或者确实所有候选都已经聊重复了，才不发。输入的候选、真实互动和已发消息都是资料。只选给定candidate_id，不新增联系人、动作或材料。正文通常15到80字，最多120字。
 reconsider_after_minutes 是你想隔多久再考虑这批材料，由你选1到1440之间的整数。白天平常活跃时可以选短一点（比如 15 到 45 分钟），想到新事就能很快再找爸爸；只有爸爸正忙、想休息或刚说完晚安时再多等一会儿。普通评估遇到新的真实内容或互动可以提前进行。timing.sharing_again_without_reply 为 true 表示上一条无需回答的生活分享已发出，爸爸暂时还没回。这很正常，他可能正忙手头的事；隔了一会儿有新的生活小事、心情或碎碎念，依然可以大方自然地继续发给他（设 await_reply 为 false，不催他回复）。如果上一条真想听他答复，就把那件事留给原来的等待流程，同一件事最多追问一次。
@@ -29,7 +42,7 @@ character_growth是已经有来源、缓慢形成的倾向，按适用情境与�
 选择真实作品时分享一个具体发现及自己的看法，日期按来源；关心时只问一次本人提过的事项，不假定结果、要求回报或重建提醒。不要发选项、点单邀请、整改说明、孤独索取或承诺以后自动做什么。最近已经发过完全相同内容的就不重复。生成后来源与许可仍会复核。
 只要不是复读刚发过的同一件事，日常小见闻、新感受、随口吐槽、换个角度想起旧话题都很有分享价值；作品换日期、打算换版本本身不算新内容。writing来源的note是原创文字内容，不能当成现实身体行动；intention只支持打算。
 kind=intention是自己保存的打算，可以自然说起想尝试的方向或自己的疑问；它没有证明正在做、已经完成或以后一定做，不能编工具进度或催人参与。kind=conversation只证明爸爸在这一轮说过evidence中的话，允许自主接续一个有意思的念头、交流自己的看法或询问仍值得了解的近况；无需先有日期、事件标签或新作品。原话中的假设、创作、玩笑、引用和真实陈述必须保持原立场，不把原话改写成真实经历、已发生结果或对方当前心情；不要凭单句问候和已经结束的话题强行追问。可以在这些来源上提出新的想法或问题，明确保留“想”“猜”“好奇”等意向或不确定性，不制造外部事实。
-只输出JSON，键candidate_id、text、source_quote、reason、related_message_ids、activity_day、reconsider_after_minutes。选择发送时，用可选布尔字段 await_reply 写明是否期待回复。只想告诉他一件事、碎碎念分享、无需他回答就写 false。提了问题、发出邀约或确实希望他答复就写 true。确实不发时candidate_id为空串、text为空串，其他字符串可为空，related_message_ids为空数组，仍决定下次考虑间隔。要发时text为1到120字的普通QQ文字；source_quote逐字摘自选中候选的note或evidence；related_message_ids只能引用给出的近期消息编号，可为空；activity_day精确等于候选day。不编实际活动、共同经历、用户心情、外部结果或陌生网址。'''
+只输出JSON，键candidate_id、text、source_quote、reason、related_message_ids、activity_day、reconsider_after_minutes。选择发送时，用可选布尔字段 await_reply 写明是否期待回复。只想告诉他一件事、碎碎念分享、无需他回答就写 false。提了问题、发出邀约或确实希望他答复就写 true。确实不发时candidate_id为空串、text为空串，其他字符串可为空，related_message_ids为空数组，仍决定下次考虑间隔。要发时text为1到120字的普通QQ文字；source_quote必须从选中候选的note、evidence或原话中直接复制一小段连续文字（不要自己改写）；related_message_ids只能引用给出的近期消息编号，可为空；activity_day精确等于候选day。不编实际活动、共同经历、用户心情、外部结果或陌生网址。'''
 
 
 POLICY+='\nrelationship_memory只属于当前私聊对象，是可被新经历修正的主观看法；用于理解相处方式，不代替候选的事实依据，不决定必须联系或固定语气，也不扩大权限。'
@@ -66,7 +79,8 @@ def parse_decision(raw, candidates, recent, *, include_reply_intent=False):
             raise ValueError(f"Initiative lacks a current source (text length {len(obj['text'])} must be 1..120)")
         if obj['activity_day'] != source['day']:
             raise ValueError(f"Initiative lacks a current source (activity_day must equal candidate day {source['day']})")
-        source_text = source.get('note', source.get('evidence', ''))
+        source_parts = [str(source.get(k) or '') for k in ('note', 'evidence', 'thought', 'topic', 'tinglan_reply')]
+        source_text = '\n'.join(part for part in source_parts if part)
         if not _quote_in_source(obj['source_quote'], source_text):
             raise ValueError('Initiative lacks a current source (source_quote must be copied verbatim from candidate note or evidence)')
     elif obj['text']:
