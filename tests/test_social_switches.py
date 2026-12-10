@@ -48,6 +48,50 @@ class Switches(unittest.IsolatedAsyncioTestCase):
         engine.plugin.config['qzone_dm_followup_enabled']=True
         self.assertTrue(engine.dm_enabled())
 
+    async def test_private_bot_guard_caps_registered_and_flagged_bots_without_blocking_humans(self):
+        import tempfile
+        from dafeiyu.social.store import Store
+        from data.plugins.dafeiyu_social.main import DafeiyuSocial
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [1000.0]
+            store = Store(Path(tmp) / 'prefs.db', clock=lambda: now[0])
+            store.set_bot('7000000001', '7000000099', 'test-bot')
+            plugin = DafeiyuSocial.__new__(DafeiyuSocial)
+            plugin.db = store
+            plugin.stats = {'bot_allowed': 0, 'bot_suppressed': 0}
+            plugin.real_event = lambda ev: True
+
+            def make_ev(uid, mid, is_bot=False):
+                stopped = [False]
+                ev = NS(
+                    get_sender_id=lambda: uid,
+                    is_private_chat=lambda: True,
+                    message_str='ping',
+                    message_obj=NS(message_id=mid, raw_message={'message_id': mid, 'sender': {'is_bot': is_bot}}),
+                    stop_event=lambda: stopped.__setitem__(0, True),
+                    stopped=stopped,
+                )
+                return ev
+
+            for i in range(3):
+                ev = make_ev('7000000099', f'm{i}')
+                await plugin.bot_guard(ev)
+                self.assertFalse(ev.stopped[0])
+            ev4 = make_ev('7000000099', 'm3')
+            await plugin.bot_guard(ev4)
+            self.assertTrue(ev4.stopped[0])
+            self.assertEqual(plugin.stats, {'bot_allowed': 3, 'bot_suppressed': 1})
+
+            for i in range(5):
+                hev = make_ev('7000000011', f'h{i}')
+                await plugin.bot_guard(hev)
+                self.assertFalse(hev.stopped[0])
+
+            for i in range(4):
+                fev = make_ev('7000000088', f'f{i}', is_bot=True)
+                await plugin.bot_guard(fev)
+                self.assertEqual(fev.stopped[0], i >= 3)
+
 
 if __name__=='__main__':
     unittest.main()

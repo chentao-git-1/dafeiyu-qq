@@ -13,6 +13,9 @@ BEIJING = dt.timezone(dt.timedelta(hours=8))
 WINDOW = 1800
 USER_LIMIT = 10
 GROUP_LIMIT = 15
+OFF_PEAK_BURST_WINDOW = 600
+OFF_PEAK_BURST_LIMIT = 18
+OFF_PEAK_USER_LIMIT = 30
 # Announced holiday periods, including their weekday compensatory days off.
 # Weekend working days remain off-peak under DeepSeek's Saturday/Sunday rule.
 # https://www.gov.cn/zhengce/content/202511/content_7047090.htm
@@ -97,21 +100,32 @@ class ReplyLedger:
 
     @staticmethod
     def reason(db, user_id, group_id, now):
-        if not is_peak(now):
+        if is_peak(now):
+            for column, value, maximum, reason in (
+                ("user_id", user_id, USER_LIMIT, "user"),
+                ("group_id", group_id, GROUP_LIMIT, "group"),
+            ):
+                if value:
+                    count = db.execute(
+                        "SELECT COUNT(*) FROM replies WHERE "
+                        + column
+                        + " = ? AND at > ? AND charged = 1",
+                        (value, now - WINDOW),
+                    ).fetchone()[0]
+                    if count >= maximum:
+                        return reason
             return None
-        for column, value, maximum, reason in (
-            ("user_id", user_id, USER_LIMIT, "user"),
-            ("group_id", group_id, GROUP_LIMIT, "group"),
-        ):
-            if value:
+        if user_id:
+            for window, maximum in (
+                (OFF_PEAK_BURST_WINDOW, OFF_PEAK_BURST_LIMIT),
+                (WINDOW, OFF_PEAK_USER_LIMIT),
+            ):
                 count = db.execute(
-                    "SELECT COUNT(*) FROM replies WHERE "
-                    + column
-                    + " = ? AND at > ? AND charged = 1",
-                    (value, now - WINDOW),
+                    "SELECT COUNT(*) FROM replies WHERE user_id = ? AND at > ?",
+                    (user_id, now - window),
                 ).fetchone()[0]
                 if count >= maximum:
-                    return reason
+                    return "user"
         return None
 
     def blocked(self, user_id="", group_id="", turn=None):
@@ -167,7 +181,22 @@ class ReplyLedger:
         if self.is_exempt(user_id):
             return now
         if not is_peak(now):
-            return now
+            if not user_id:
+                return now
+            deadlines = []
+            with self.connect() as db:
+                self.clean(db, now)
+                for window, maximum in (
+                    (OFF_PEAK_BURST_WINDOW, OFF_PEAK_BURST_LIMIT),
+                    (WINDOW, OFF_PEAK_USER_LIMIT),
+                ):
+                    rows = db.execute(
+                        "SELECT at FROM replies WHERE user_id = ? AND at > ? ORDER BY at",
+                        (str(user_id), now - window),
+                    ).fetchall()
+                    if len(rows) >= maximum:
+                        deadlines.append(rows[len(rows) - maximum][0] + window)
+            return max(deadlines, default=now)
         deadlines = []
         with self.connect() as db:
             self.clean(db, now)
@@ -216,6 +245,8 @@ class ReplyLedger:
             "window_seconds": WINDOW,
             "user_limit": USER_LIMIT,
             "group_limit": GROUP_LIMIT,
+            "off_peak_burst_limit": OFF_PEAK_BURST_LIMIT,
+            "off_peak_user_limit": OFF_PEAK_USER_LIMIT,
             "charged_replies_in_window": charged,
             "pending_sends": pending,
             "holiday_calendar_years": sorted(HOLIDAY_PERIODS),

@@ -617,6 +617,50 @@ class PromptCacheAndOffloadingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError) as err_q:
             parse_decision(json.dumps(bad_quote, ensure_ascii=False), [cand], [])
         self.assertIn("source_quote", str(err_q.exception))
+        # 5. Conversation candidate accepts tinglan_reply quote and punctuation differences
+        conv_cand = {
+            "id": "conversation:c1",
+            "kind": "conversation",
+            "day": "2026-12-09",
+            "evidence": "可以",
+            "tinglan_reply": "那我先去老街夜市转一圈，回来再跟你说！",
+        }
+        conv_obj = dict(
+            base_obj,
+            candidate_id="conversation:c1",
+            activity_day="2026-12-09",
+            source_quote="“那我先去老街夜市转一圈,回来再跟你说!”",
+        )
+        src2, _, _, _ = parse_decision(json.dumps(conv_obj, ensure_ascii=False), [conv_cand], [], include_reply_intent=True)
+        self.assertEqual(src2["id"], "conversation:c1")
+
+    def test_fishworld_autonomy_nudges_for_empty_todo_and_repeated_workplace(self):
+        import os
+        from data.plugins.astrbot_plugin_fishworld.heartbeat_notes import HeartbeatNotes
+        from data.plugins.astrbot_plugin_fishworld.heartbeat_tasks import HeartbeatTasks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binding = {"umo": "u1", "account": "a1"}
+            notes = HeartbeatNotes(root, binding, "k" * 16)
+            notes.pending()
+            now = dt.datetime(2026, 12, 9, 15, 0, tzinfo=dt.timezone(dt.timedelta(hours=8))).timestamp()
+            os.utime(notes.path, (now - 20 * 3600, now - 20 * 3600))
+            act_dir = notes.directory / "activity"
+            act_dir.mkdir(parents=True, exist_ok=True)
+            (act_dir / "2026-12-08.md").write_text(
+                "- 10:00 下班了：在浪花汉堡打零工\n- 15:00 下班了：在浪花汉堡打零工\n", encoding="utf-8"
+            )
+            (act_dir / "2026-12-09.md").write_text(
+                "- 11:00 下班了：在浪花汉堡打零工\n- 14:00 好的，你在浪花汉堡上了一班\n", encoding="utf-8"
+            )
+            nudges = HeartbeatTasks._autonomy_nudges(notes, now, [])
+            joined = "\n".join(nudges)
+            self.assertIn("todo_add", joined)
+            self.assertIn("浪花汉堡", joined)
+            # With an active pending task, todo_add nudge is omitted
+            nudges_with_todo = HeartbeatTasks._autonomy_nudges(notes, now, [{"id": "1", "text": "买东西"}])
+            self.assertNotIn("todo_add", "\n".join(nudges_with_todo))
 
 
 if __name__ == "__main__":
