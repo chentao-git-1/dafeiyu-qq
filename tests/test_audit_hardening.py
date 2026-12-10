@@ -662,6 +662,35 @@ class PromptCacheAndOffloadingTests(unittest.IsolatedAsyncioTestCase):
             nudges_with_todo = HeartbeatTasks._autonomy_nudges(notes, now, [{"id": "1", "text": "买东西"}])
             self.assertNotIn("todo_add", "\n".join(nudges_with_todo))
 
+    def test_idle_no_activity_reconsider_is_capped_while_active_reading_is_preserved(self):
+        from types import SimpleNamespace as NS
+        from data.plugins.astrbot_plugin_fishworld import heartbeat_pace as pace
+
+        at = dt.datetime(2026, 12, 10, 12, 55, tzinfo=dt.timezone(dt.timedelta(hours=8))).timestamp()
+        idle_world = NS(isError=False, content=[NS(type="text", text="12-10 周四 12:55 · 阴 2°C\n你在：家（厨房）")])
+        active_world = NS(isError=False, content=[NS(type="text", text="12-10 周四 12:55 · 阴 2°C\n你在：家（客厅）\n在做：看书")])
+
+        rec_idle = {}
+        pace.choose(rec_idle, {"reconsider_after_minutes": 40}, idle_world, at, last_action="")
+        self.assertEqual(rec_idle["pace"]["until"], at + pace.IDLE_NO_ACTIVITY_CAP_MINUTES * 60)
+
+        rec_active = {}
+        pace.choose(rec_active, {"reconsider_after_minutes": 40}, active_world, at, last_action="")
+        self.assertEqual(rec_active["pace"]["until"], at + 40 * 60)
+
+    def test_reading_world_do_receipt_is_recognized_as_progress(self):
+        from types import SimpleNamespace as NS
+        from data.plugins.astrbot_plugin_fishworld.heartbeat_tasks import tool_receipt, proves_task
+
+        tool = NS(mcp_server_name="fish-world", name="world_do")
+        res = NS(isError=False, content=[NS(type="text", text="《晾衣绳上的四季》阮青禾 · 第 5 段（共 7 段）「夜班」，13:49 读完")])
+        rc = tool_receipt(tool, {"id": "read-liangyisheng"}, res)
+        self.assertIsNotNone(rc)
+        self.assertEqual(rc.kind, "progress")
+        self.assertIn("《晾衣绳上的四季》", rc.text)
+        # In-progress reading segment must not prematurely complete a reading task
+        self.assertFalse(proves_task("把《晾衣绳上的四季》读完", rc.text, rc))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,12 +8,25 @@ from .heartbeat_world import body_needs, body_needs_attention, overview_minute, 
 
 
 CLOCK = r"(?:[01]\d|2[0-3]):[0-5]\d"
-END = re.compile(rf"(?P<clock>{CLOCK})\s*(?:结束|完成)")
+END = re.compile(rf"(?P<clock>{CLOCK})\s*(?:结束|完成|读完)")
 ARRIVAL = re.compile(rf"(?P<route>的路上(?:（[^（）\n]*）)?)[，,]\s*(?P<clock>{CLOCK})\s*到")
 ELAPSED = re.compile(r"(还剩|剩余|已经|已)\s*(\d{1,4})\s*分钟")
 APPOINTMENT = re.compile(rf"^(?:(今天|明天|后天|\d{{4}}-\d\d-\d\d)\s*)?({CLOCK})(?!\d)")
 INTERVAL = 5 * 60
 MAX_MINUTES = 24 * 60
+IDLE_NO_ACTIVITY_CAP_MINUTES = 15
+_NO_ACTIVITY_VALUES = frozenset({"", "无", "没有", "空闲", "发呆"})
+
+
+def _has_ongoing_activity(result):
+    raw = overview_text(result)
+    for line in raw.splitlines()[1:32]:
+        if not line or line.endswith(("：", ":")) or line.startswith(("· ", "> ")):
+            break
+        name, _, value = line.partition("：")
+        if name in ("在做", "同时") and value.strip() not in _NO_ACTIVITY_VALUES:
+            return True
+    return False
 
 
 def _time_on(day, clock):
@@ -93,6 +106,9 @@ def choose(record, choice, result, at, last_action=""):
     if type(minutes) is int and 0 <= minutes <= MAX_MINUTES:
         record.pop("pace", None)
         if minutes:
+            if (not last_action and end is None and not _has_ongoing_activity(result)
+                    and minutes > IDLE_NO_ACTIVITY_CAP_MINUTES):
+                minutes = IDLE_NO_ACTIVITY_CAP_MINUTES
             until = at + minutes * 60
             if not last_action and end is not None:
                 until = min(until, end)

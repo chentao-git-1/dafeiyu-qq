@@ -117,6 +117,21 @@ class HeartbeatNoteTests(unittest.TestCase):
                 self.notes.add(priority, text)
         self.assertFalse(self.notes.path.exists())
 
+    def test_consecutive_idle_boilerplate_lines_are_deduplicated(self):
+        t0 = datetime(2026, 12, 10, 4, 0, tzinfo=timezone.utc).timestamp()
+        self.notes.record(t0, "已查看世界，沿用上轮打算。")
+        self.notes.record(t0 + 300, "已查看世界，沿用上轮打算。")
+        self.notes.record(t0 + 600, "已查看世界，沿用上轮打算。")
+        self.notes.record(t0 + 900, "到了客厅看书")
+        self.notes.record(t0 + 1200, "已查看世界，沿用上轮打算。")
+        self.notes.record(t0 + 1500, "已查看世界，沿用上轮打算。")
+        log = self.notes.directory / "activity" / "2026-12-10.md"
+        bullets = [l for l in log.read_text(encoding="utf-8").splitlines() if l.startswith("- ")]
+        self.assertEqual(len(bullets), 3)
+        self.assertIn("沿用上轮打算", bullets[0])
+        self.assertIn("到了客厅看书", bullets[1])
+        self.assertIn("沿用上轮打算", bullets[2])
+
 
 if __name__ == "__main__":
     unittest.main(argv=[__file__])

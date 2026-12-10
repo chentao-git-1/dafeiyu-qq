@@ -85,6 +85,8 @@ def tool_receipt(tool, arguments, result):
         return Receipt(head, "trade", arguments["id"])
     if name == "world_do" and arguments.get("id") == "work" and re.match(r"^好的[，。]\s*你在[^。，]{1,35}上了一班[（(]",head):
         return Receipt(head, "progress")
+    if name == "world_do" and re.search(r"[，,]\s*(?:[01]\d|2[0-3]):[0-5]\d\s*(?:读完|看完|听完|结束|完成)", head):
+        return Receipt(head, "progress")
     if name == "world_say" and SPEECH.match(head):
         # A nearby recipient can hear an in-person utterance. A sent letter proves only delivery.
         in_person = head.startswith("已说出")
