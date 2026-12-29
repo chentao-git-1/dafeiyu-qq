@@ -166,7 +166,8 @@ class NativeHeartbeat(unittest.IsolatedAsyncioTestCase):
         event.message_obj.message_id = "fishworld_" + "1"*32
         event.set_extra("fishworld_wake_id", "2"*32)
         result = await heartbeat.read_overview(self.fish, self.binding)
-        event.set_extra(world_prefetch.HEARTBEAT, dict(result=result, scope=(self.binding["umo"], "fixture"),
+        self.assertTrue(self.fish.watch_key_matches())
+        event.set_extra(world_prefetch.HEARTBEAT, dict(result=result, scope=self.fish.follow_scope(event),
                                                        at=time.time(), wake_id="2"*32))
         request = SimpleNamespace(func_tool=self.tools, system_prompt=provider_contract.MARKER)
         await self.dialogue.prefetch_world_now(event, request)
