@@ -241,9 +241,15 @@ class PrivateOutbound:
             parts = [];req.extra_user_content_parts = parts
         # The old balance hook remains a fallback when this shared entry is unavailable.
         parts[:] = [p for p in parts if not isinstance(p, TextPart) or not p.text.startswith((MARKER, '【本会话已经发出的饭钱消息】'))]
-        from dafeiyu.memory.exchanges import unresolved_forget
+        from dafeiyu.memory.exchanges import explicit_all, unresolved_forget
         # This hook prepares evidence, never deletes on a text match. Only
         # the verified privacy decision may commit a scoped deletion.
+        if explicit_all(human):
+            # Don't re-inject the very messages the speaker is asking to forget.
+            # There is no need to select individual IDs for a full withdrawal.
+            event.set_extra('dafeiyu_confirmed_outgoing', [])
+            event.set_extra('jingjing_outbound_managed', True)
+            return
         if unresolved_forget(human):
             req.system_prompt = (getattr(req,'system_prompt','') or '') + (
                 '\n对方这次说的遗忘对象不明确。结合上下文判断是否只想放下话题；若确实想删记录而对象不清，'

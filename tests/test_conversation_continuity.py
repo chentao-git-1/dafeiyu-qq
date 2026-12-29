@@ -138,6 +138,23 @@ class Outbound(unittest.IsolatedAsyncioTestCase):
     def req(self, contexts=None, cid='native-one'):
         return ProviderRequest(contexts=contexts or [], conversation=NS(cid=cid), system_prompt='base')
 
+    async def apply_authorized_forget(self, e):
+        """Enter the same commit hook used after an authorized model decision."""
+        from data.plugins.dafeiyu_dialogue.generation_workflow import GenerationWorkflow
+        from data.plugins.dafeiyu_dialogue.public_sharing import PublicSharing
+        from dafeiyu.memory.exchanges import explicit_all
+        self.assertTrue(explicit_all(e.message_str))
+        turn=NS(actor=e.get_sender_id(),origin=e.unified_msg_origin,is_group=False)
+        self.context.get_registered_star=lambda name: (
+            NS(activated=True,star_cls=NS(outbound=self.obj)) if name=='dafeiyu_runtime' else None)
+        with patch.object(n,'get_astrbot_data_path',return_value=str(self.root)):
+            natural=n.NaturalChat(self.context)
+        plugin=PublicSharing()
+        plugin.context,plugin.root=self.context,self.root
+        plugin._growth=plugin._index=None
+        plugin.natural=lambda:natural
+        await GenerationWorkflow.forget_legacy(plugin,e,turn,dict(action='forget_all'))
+
     async def test_confirmed_send_is_durable_idempotent_and_target_scoped(self):
         receipt = await self.send();await self.send()
         self.assertEqual(receipt, {'message_id': 123})
@@ -307,7 +324,10 @@ class Outbound(unittest.IsolatedAsyncioTestCase):
             await self.obj.prepare(e, req)
             self.assertFalse(req.contexts)
             self.assertFalse(e.get_extra('dafeiyu_confirmed_outgoing'))
-        await self.obj.prepare(event('忘记所有聊天记录', uid=OWNER), self.req())
+        forget=event('忘记所有聊天记录', uid=OWNER)
+        await self.obj.prepare(forget, self.req())
+        self.assertEqual(len(self.obj.store.recent(OWNER,'native-one')),1)
+        await self.apply_authorized_forget(forget)
         await delivery.send_world(wake, 'world_share', lambda: self.send('岛上的夜景', uid=OWNER))
         self.assertFalse(self.obj.store.recent(OWNER, 'native-one'))
 
@@ -381,19 +401,24 @@ class Outbound(unittest.IsolatedAsyncioTestCase):
 
     async def test_forgetting_removes_body_and_prevents_legacy_reimport(self):
         await self.send('测试用生日提醒。')
-        await self.obj.prepare(event('忘记所有聊天记录'), self.req())
+        forget=event('忘记所有聊天记录')
+        await self.obj.prepare(forget,self.req())
+        self.assertEqual(len(self.obj.store.recent(FRIEND,'native-one')),1)
+        await self.apply_authorized_forget(forget)
         self.assertFalse(self.obj.store.recent(FRIEND, 'native-one'))
         self.assertFalse(self.obj.store.record(FRIEND, '测试用生日提醒。', {'message_id': 123}, 'native-one'))
         e = event();await self.obj.prepare(e, self.req());e.send.assert_not_awaited()
 
-    async def test_contract_forgetting_still_removes_confirmed_outgoing_before_context(self):
+    async def test_prepare_cannot_authorize_deletion_even_when_a_contract_is_active(self):
         await self.send('测试用主动消息。')
         e=event('忘记所有聊天记录');e.set_extra('dafeiyu_generation_contract',True)
         req=self.req();await self.obj.prepare(e,req)
-        self.assertFalse(self.obj.store.recent(FRIEND,'native-one'))
+        self.assertEqual(len(self.obj.store.recent(FRIEND,'native-one')),1)
         self.assertFalse(e.get_extra('dafeiyu_confirmed_outgoing',[]))
         self.assertFalse(req.contexts);self.assertFalse(req.extra_user_content_parts)
-        self.assertTrue(e.get_extra('jingjing_outbound_forgotten'));e.send.assert_not_awaited()
+        self.assertFalse(e.get_extra('jingjing_outbound_forgotten'))
+        self.assertFalse(e.get_extra('dafeiyu_privacy_action'))
+        e.send.assert_not_awaited()
 
     async def test_multiturn_send_ack_topic_switch_and_second_speaker(self):
         await self.send('爸爸的提醒，请明天带上资料。')

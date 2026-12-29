@@ -59,12 +59,31 @@ class DirectChat(unittest.IsolatedAsyncioTestCase):
         self.context.get_using_provider_async.return_value.text_chat.assert_not_awaited()
 
     async def test_explicit_forgetting_uses_local_source_and_ownership_without_a_model(self):
-        human = '把我的资料忘掉'
+        from dafeiyu.runtime.outbound import OutboundStore
+        outgoing = OutboundStore(self.root/'outgoing.db')
+        self.assertTrue(outgoing.record(f.OWNER,'留给本人的消息',{'message_id':123},'native'))
+        self.assertTrue(outgoing.record(f.FRIEND,'别人的消息',{'message_id':456},'other'))
+        original = self.context.get_registered_star
+        runtime = NS(activated=True,star_cls=NS(outbound=NS(store=outgoing)))
+        self.context.get_registered_star = lambda name: runtime if name=='dafeiyu_runtime' else original(name)
+        human = '把我的全部聊天记录忘掉'
         event, _ = await self.ready(human)
         response = NS(completion_text=base.envelope('好。', control=base.privacy('forget_all', human)), tools_call_name=[])
         await self.plugin.review_response(event, response)
         self.assertEqual(event.get_extra('dafeiyu_privacy_action'), 'forget_all')
         self.assertFalse(self.plugin.learning_store().source_current(event.get_extra('dafeiyu_learning_source')))
+        self.assertFalse(outgoing.recent(f.OWNER,'native'))
+        self.assertFalse(outgoing.record(f.OWNER,'留给本人的消息',{'message_id':123},'native'))
+        self.assertEqual(len(outgoing.recent(f.FRIEND,'other')),1)
+        self.context.get_using_provider_async.return_value.text_chat.assert_not_awaited()
+
+    async def test_model_cannot_expand_an_unspecified_request_to_all_records(self):
+        human = '把我的资料忘掉'
+        event, _ = await self.ready(human)
+        response = NS(completion_text=base.envelope('你想忘掉哪些？', control=base.privacy('forget_all', human)), tools_call_name=[])
+        await self.plugin.review_response(event, response)
+        self.assertIsNone(event.get_extra('dafeiyu_privacy_action'))
+        self.assertTrue(self.plugin.learning_store().source_current(event.get_extra('dafeiyu_learning_source')))
         self.context.get_using_provider_async.return_value.text_chat.assert_not_awaited()
 
     async def test_wrong_speaker_privacy_cannot_delete_anything(self):

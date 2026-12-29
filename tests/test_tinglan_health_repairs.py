@@ -34,6 +34,25 @@ class Repairs(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(tmp.cleanup)
         self.base=Path(tmp.name).resolve()
 
+    def test_unverified_requests_do_not_erase_and_confirmed_scope_is_preserved(self):
+        store=ExchangeStore(self.base/'forget.db')
+        other='dafeiyu-qq:GroupMessage:123'
+        for user,scope,mid,words in ((OWNER,ORIGIN,'11','渡船'),(OWNER,ORIGIN,'12','落叶'),
+                                     (OWNER,other,'13','落叶'),('other',ORIGIN,'14','渡船')):
+            self.assertTrue(store.record(user,scope,mid,words,'好',confirmed=True))
+        for phrase in ('忘掉所有聊天记录？','删除所有聊天记忆?','你忘掉所有聊天记录了吗？',
+                       '他说“忘记所有聊天记录”','忘掉“渡船”这句话？','别删除所有聊天记录',
+                       '把那件事忘掉','忘掉所有关于渡船的记录？'):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(store.observe_forgetting(OWNER,ORIGIN,phrase),0)
+                self.assertEqual(store.count(),4)
+        self.assertEqual(store.observe_forgetting(OWNER,ORIGIN,'忘掉所有关于渡船的记录'),1)
+        self.assertEqual(store.count(),3)
+        self.assertFalse(unresolved_forget('把我的全部聊天记录忘掉'))
+        self.assertEqual(store.observe_forgetting(OWNER,ORIGIN,'忘掉所有聊天记忆'),1)
+        with store.connect() as db:
+            self.assertEqual({r[0] for r in db.execute('SELECT message_id FROM exchanges')},{'13','14'})
+
     def test_scoped_deletion(self):
         for text in ('把那个忘掉吧','把这个忘记','忘掉那件事','删除那个','忘掉刚才那个'):
             self.assertTrue(unresolved_forget(text))

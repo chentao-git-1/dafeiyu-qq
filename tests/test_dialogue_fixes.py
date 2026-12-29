@@ -197,6 +197,9 @@ class Native(unittest.IsolatedAsyncioTestCase):
         reply=NS(completion_text='你在海湾站下车。',tools_call_name=[]);await self.n.ground_current_facts(e,reply)
         self.assertEqual(e.get_extra('jingjing_current_facts')['destination'],'星河站')
         self.assertEqual(reply.completion_text,'你在海湾站下车。')
+        for request in ('忘掉所有聊天记忆？','他说要忘掉所有聊天记忆','忘掉所有关于渡船的记录'):
+            await self.n.natural_delivery_context(event(request),ProviderRequest(system_prompt='base'))
+            self.assertEqual(self.n.fact_store().current(OWNER,e.unified_msg_origin)['destination'],'星河站')
         await self.n.natural_delivery_context(event('忘掉所有聊天记忆'),ProviderRequest(system_prompt='base'))
         self.assertEqual(self.n.fact_store().current(OWNER,e.unified_msg_origin),{})
 

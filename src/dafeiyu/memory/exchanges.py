@@ -28,10 +28,12 @@ def forget_spec(text):
     requested=forget_request(text)
     if requested is None:return None
     raw=requested.strip('。！？! \t\n')
+    if re.search(r'[?？「」“”"]', requested):
+        return None
     all_words=bool(re.search(r'全部|所有',raw));across=bool(re.search(r'所有会话|全部会话|各个会话|所有私聊和群聊',raw))
-    query=re.sub(r'(?:的)?(?:聊天片段|聊天记录|聊天内容|聊天|那些片段|那些内容|内容|记忆|记录|事情|这件事|那件事|事|话)$','',raw)
+    query=re.sub(r'(?:的)?(?:聊天片段|聊天记录|聊天内容|聊天记忆|聊天|那些片段|那些内容|内容|记忆|记录|事情|这件事|那件事|事|话)$','',raw)
     query=re.sub(r'所有私聊和群聊|所有会话|全部会话|各个会话|全部|所有|关于|有关|我们|我说过的|我提过的|刚才|聊过的|聊过|聊的|[。！？\s]','',query).strip('的')
-    if all_words and not query:
+    if all_words and (not query or query=='我' and raw.startswith('我的')) and explicit_all(text):
         return {'mode':'all','query':'','across':across}
     if query in ('最近一句','上一句','最近一条','上一条'):
         return {'mode':'latest','query':'','across':False}
