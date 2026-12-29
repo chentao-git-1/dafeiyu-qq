@@ -1,0 +1,6 @@
+[Unit]
+Description=Call fish-world world_now to keep presence fresh
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dafeiyu-worldsync/sync.py

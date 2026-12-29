@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily usage report for dafeiyu
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dafeiyu-report/report.py

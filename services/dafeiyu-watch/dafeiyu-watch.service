@@ -1,0 +1,13 @@
+[Unit]
+Description=Health watchdog for dafeiyu bot (panel, container, OneBot)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/dafeiyu-watch/watch.py
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

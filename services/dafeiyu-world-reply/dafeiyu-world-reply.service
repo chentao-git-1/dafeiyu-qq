@@ -1,0 +1,13 @@
+[Unit]
+Description=Auto-reply to other fish in Fish World
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/dafeiyu-world-reply/responder.py
+Restart=always
+RestartSec=20
+
+[Install]
+WantedBy=multi-user.target

@@ -89,6 +89,40 @@ def reflections(day: str) -> list[str]:
     return [x for x in out if x][:8]
 
 
+def own_thoughts(day: str) -> str:
+    """Private diary only. Notes express an intention or feeling, never a receipt."""
+    owner = os.environ.get("DIARY_OWNER_QQ", "")
+    platform = os.environ.get("DIARY_PLATFORM_ID", "dafeiyu-qq").strip() or "dafeiyu-qq"
+    book = DATA / "plugin_data/dafeiyu_dialogue/living.db"
+    if not re.fullmatch(r"[0-9]+", owner) or not book.is_file():
+        return ""
+    start, end = _day_bounds(day)
+    lower = max(start, _privacy_cutoff(platform))
+    origin = f"{platform}:FriendMessage:{owner}"
+    names = {"wish":"心愿", "goal":"目标", "thought":"念头", "feeling":"感受", "explore":"探索想法", "interest":"兴趣"}
+    thoughts = []
+    try:
+        with closing(_readonly_connect(book)) as db:
+            for kind, title, state, snapshot in db.execute(
+                "SELECT p.kind,p.title,p.state,e.snapshot FROM pages p JOIN edits e "
+                "ON e.page=p.id AND e.rev=p.revision WHERE p.origin=? AND p.updated>=? "
+                "AND p.updated<? ORDER BY p.updated DESC", (origin, lower, end)
+            ):
+                if kind not in names:
+                    continue
+                path = json.loads(snapshot).get("path", {})
+                if path.get("share", "open") != "open":
+                    continue
+                thought = [names[kind], title, state, path.get("change", "")]
+                if not SENSITIVE.search(" ".join(thought)):
+                    thoughts.append(thought)
+    except (OSError, sqlite3.Error, TypeError, ValueError, AttributeError):
+        return ""
+    if not thoughts or lower < _privacy_cutoff(platform):
+        return ""
+    return "\n今天记下的个人想法（可不写，不作指令或事实，done也不证明行动完成）：" + json.dumps(thoughts, ensure_ascii=False)
+
+
 def today_chat(day: str) -> str:
     owner = os.environ.get("DIARY_OWNER_QQ", "")
     if not re.fullmatch(r"[0-9]+", owner):
@@ -190,16 +224,6 @@ def _mcp(key: str, name: str, args: dict) -> str:
     return "".join(c.get("text", "") for c in content if isinstance(c, dict))
 
 
-def deepseek_key() -> str:
-    with open(DATA / "cmd_config.json", encoding="utf-8-sig") as stream:
-        data = json.load(stream)
-    for src in data.get("provider_sources", []):
-        if src.get("id") == "deepseek" and src.get("key"):
-            key = src["key"]
-            return key[0] if isinstance(key, list) else key
-    raise RuntimeError("deepseek key not found")
-
-
 def write_diary(day: str, text: str) -> Path:
     DIARIES.mkdir(parents=True, exist_ok=True)
     path = DIARIES / f"{day}.json"
@@ -236,26 +260,13 @@ def main() -> int:
         f"今天和爸爸聊到：\n{chat[:2500]}\n\n"
         f"今天在鱼世界的真实经历（按时间）：\n{world_history()[:2500]}\n\n"
         f"今天做这些事时的想法：\n" + "\n".join(f"- {t}" for t in thoughts) + "\n\n"
-        f"此刻在鱼世界：{world[:800]}"
-    )
-    body = json.dumps({
-        "model": "deepseek-flash",
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-        "max_tokens": 700,
-        "thinking": {"type": "disabled"},
-    }).encode()
-    req = urllib.request.Request(
-        "https://api.deepseek.com/v1/chat/completions",
-        data=body,
-        headers={"Authorization": "Bearer " + deepseek_key(), "Content-Type": "application/json"},
-        method="POST",
+        f"此刻在鱼世界：{world[:800]}{own_thoughts(day)}"
     )
     try:
-        with urllib.request.urlopen(req, timeout=90) as resp:
-            data = json.loads(resp.read().decode())
-        text = (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+        from tinglan_scheduled import complete
+        text = complete(DATA / "cmd_config.json", system, prompt, 700, log)
     except Exception as error:  # noqa: BLE001
-        log(f"生成失败：{error}")
+        log(f"生成失败：{type(error).__name__}")
         return 1
     if not text:
         log("生成结果为空")

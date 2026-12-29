@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily backup of AstrBot data (SQLite online backup)
+After=docker.service
+
+[Service]
+Type=oneshot
+UMask=0077
+Environment=TZ=Asia/Shanghai
+ExecStart=/usr/bin/python3 /opt/dafeiyu-backup/backup.py
+Nice=10
+IOSchedulingClass=idle

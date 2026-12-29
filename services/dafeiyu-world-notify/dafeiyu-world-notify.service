@@ -1,0 +1,20 @@
+[Unit]
+Description=Fish World notify watcher (polls yuyuworld.app/v1/notify -> QQ)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/dafeiyu-world-notify
+ExecStart=/usr/bin/python3 /opt/dafeiyu-world-notify/notify.py --config /etc/dafeiyu-world-notify/config.json --state /var/lib/dafeiyu-world-notify/state.json
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

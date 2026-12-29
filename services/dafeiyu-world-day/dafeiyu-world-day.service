@@ -1,0 +1,9 @@
+[Unit]
+Description=Build today's Fish World day summary for posts and diary
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dafeiyu-world-day/world_day.py
+Nice=10

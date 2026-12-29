@@ -1,0 +1,11 @@
+[Unit]
+Description=World sync three times a day
+
+[Timer]
+OnCalendar=*-*-* 09:00:00
+OnCalendar=*-*-* 14:00:00
+OnCalendar=*-*-* 20:00:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

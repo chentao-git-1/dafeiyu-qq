@@ -1,0 +1,9 @@
+[Unit]
+Description=Nightly memory digest for dafeiyu (summarize today's chat into memories)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/dafeiyu-memory-digest/digest.py
+Nice=10
