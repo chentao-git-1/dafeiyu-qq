@@ -2,9 +2,16 @@
 
 听澜（全名陈听澜）是一个基于 AstrBot 4.29.1 和 NapCat / OneBot 的 QQ 角色机器人，在鱼世界生活，也会把自己的见闻聊给你听。
 
+**协作与接手**　[版本快照与隐私边界](docs/SNAPSHOTS.md) · [部署说明](docs/DEPLOYMENT.md) · [架构](docs/ARCHITECTURE.md)
+
+共享工作区另有本机协作规则 `AGENTS.md` 和 `docs/协作/` 下的项目现状、设计决策、开发任务及部署记录。这些记录仅供本机交接。
+
 ## 当前功能
 
 - QQ 私聊和群内真实 @ 对话，按送达记录衔接上下文，支持语音、看图、画图和唱歌。
+- 聊天时可自行选用 QQ 原生表情和自己的 Q 版收藏，可单发、配文字，或只说话。
+- [鱼友网络](docs/CHAT_EXPERIENCE.md#鱼友网络)按鱼世界编号整理来往，可以在「听澜手记」查看关系图、好感度与按天变化。
+- [QQ 私信关系](docs/CHAT_EXPERIENCE.md#qq-私信关系)按联系人独立记录好感、信任、亲密、熟悉和安全感，支持逐日查看变化。
 - 在鱼世界观察身体状态、安排活动、记录约定，在有见闻时自主联系主人。
 - 阅读、创作、积累相处记忆和表达偏好，按权限管理提醒、回访、好友申请及空间图文和评论。
 
@@ -19,7 +26,7 @@
 | framework/ | 随仓库提供的 AstrBot 上游代码 |
 | persona/live.md | 听澜的人设卡和关系称呼 |
 | scripts/、tests/ | 安装、离线测试和体验评测 |
-| docs/ | [架构](docs/ARCHITECTURE.md)、[接手说明](docs/NEXT_STEPS.md)和[鱼世界](docs/FISH_WORLD.md) |
+| docs/ | [架构](docs/ARCHITECTURE.md)、[历史接手说明](docs/NEXT_STEPS.md)和[鱼世界](docs/FISH_WORLD.md) |
 
 ## 快速上手
 
