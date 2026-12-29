@@ -159,12 +159,14 @@ class Fast(unittest.IsolatedAsyncioTestCase):
         rt.replies = NS(stats={}, timeout=180, progress_after=25, send_timeout=40, progress_cooldown=60)
         rt.loop_watchdog = NS(stats={}, thread=NS(is_alive=lambda: False))
         rt.outbound = NS(status=lambda: {})
+        rt.inbox = NS(stats={}, enabled=True, live=set(), writes=set())
         rt.diagnostics = NS(status=lambda: {'retained_turns': 0})
         manager = runtime.session_lock_manager
         rt.original_session_lock = manager.acquire_lock
 
         async def check(expected):
             row = await rt.status()
+            self.assertEqual(row['inbox_recovery'], dict(enabled=True, active=0, pending_writes=0))
             self.assertIs(row['isolated_work_queue'], expected)
             self.assertIs(row['isolated_world_queue'], expected)
 

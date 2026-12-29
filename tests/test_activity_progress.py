@@ -72,7 +72,7 @@ class ActivityProgress(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(speech.fresh_text("明早十点再去车行。",shop))
         self.assertEqual(speech.fresh_text("热饮喝完了，路上好冷。",self.said("热饮喝完啦。")),"路上好冷。")
 
-    async def test_choose_fresh_source_with_original_as_fallback(self):
+    async def test_fresh_candidates_are_offered_first_without_overriding_a_valid_choice(self):
         history = self.said("日记写完了。", "日记本翻到第三页了。")
         primary, other = "日记里那朵云画歪了，像一颗豆子。", "窗边的月亮像个橘子。"
         choices = [dict(id=k,kind="life",day="2026-12-20",note=v) for k,v in (("1",primary),("2",other))]
@@ -81,14 +81,20 @@ class ActivityProgress(unittest.IsolatedAsyncioTestCase):
                         reason="心情",related_message_ids=[],await_reply=False)
         answer = dict(offer("1",primary),alternate=offer("2",other))
         model = AsyncMock()
-        for valid, expected in ((True,other),(False,primary)):
+        for valid in (True,False):
             if not valid:
                 answer["alternate"]["source_quote"] = "无效的引文"
             model.return_value = NS(completion_text=json.dumps(answer))
             _, body = await choose_initiative(NS(text_chat=model),choices,[],[],"2026-12-20",shared_history=history)
-            self.assertEqual(body,expected)
+            self.assertEqual(body,primary)
             self.assertEqual(json.loads(model.await_args.kwargs["prompt"])["candidates"][0]["id"],"2")
-        self.assertEqual(model.await_count,2)
+        # An unsupported future promise is different from a merely familiar subject.
+        answer["text"]="晚点给你拍张照。"
+        answer["alternate"]=offer("2",other)
+        model.return_value=NS(completion_text=json.dumps(answer))
+        selected,body=await choose_initiative(NS(text_chat=model),choices,[],[],"2026-12-20",shared_history=history)
+        self.assertEqual((selected["id"],body),("2",other))
+        self.assertEqual(model.await_count,3)
 
     def test_world_rotation_keeps_real_progress_and_quiet(self):
         e = f.event("自主活动")
@@ -96,13 +102,16 @@ class ActivityProgress(unittest.IsolatedAsyncioTestCase):
         e.set_extra(world_activity.FLOW,{"auto":True})
         history = self.said("日记正写着。","本子翻到第三页。")
         idea = "我忽然觉得浅蓝色配白色很好看。"
-        def choose(body,mode="chat"):
+        def choose(body,mode="chat",allow=False):
             raw = dict(reply=body,focus=["social"],expression="neutral",learning={},claims=[],
                        fishworld=dict(share=mode,alternate=idea))
+            if allow:
+                raw["fishworld"]["if_covered"]="alternate"
             draft = world_activity.parse_scoped(e,json.dumps(raw,ensure_ascii=False))
             return world_activity.choose_alternate(e,draft,history,self.now).reply
-        self.assertEqual(choose("日记本上有个小墨点。"),idea)
-        self.assertEqual(choose("日记写完了。","progress"),"日记写完了。")
+        self.assertEqual(choose("日记本上有个小墨点。"),"日记本上有个小墨点。")
+        self.assertEqual(choose("日记本上有个小墨点。",allow=True),idea)
+        self.assertEqual(choose("日记写完了。","progress",allow=True),"日记写完了。")
         self.assertTrue(world_activity.is_internal_reply(choose("","quiet")))
         e.send.assert_not_awaited()
 
@@ -111,9 +120,12 @@ class ActivityProgress(unittest.IsolatedAsyncioTestCase):
         root = self.chat.store.path.parents[2]
         async with speech.dispatch(root,"面吃完了。"):
             async with speech.dispatch(root,"面刚盛出来。窗边有只小雀。",as_text=True) as result:
-                self.assertEqual(result,"窗边有只小雀。")
+                self.assertEqual(result,"面刚盛出来。窗边有只小雀。")
             async with speech.dispatch(root,"今天想到个笑话。",as_text=True) as result:
                 self.assertEqual(result,"今天想到个笑话。")
+        async with speech.dispatch(root,"正在准备。",interim=True):
+            async with speech.dispatch(root,"正在准备。",interim=True) as allowed:
+                self.assertFalse(allowed)
         await independent.IndependentTopics.test_upgrade_with_pending_conversation_and_no_timed_share(self)
 
 

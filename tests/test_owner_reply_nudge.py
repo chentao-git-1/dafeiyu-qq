@@ -449,15 +449,18 @@ class OwnerReplyNudge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sends, [NUDGE])
         self.assertIsNone(self.store.reply_wait_due())
 
-    async def test_matching_recent_send_suppresses_duplicate_and_mood(self):
+    async def test_identical_earlier_message_is_not_the_current_nudge_receipt(self):
         await self.exchange()
         self.provider.text_chat.side_effect = [model_decision("wait", minutes=9), SEND]
         await self.engine.tick()
         self.now += 9 * 60
         self.assertTrue(self.outgoing.record(OWNER, NUDGE, {"data":{"message_id":7777}}))
         await self.engine.tick()
-        self.context.send_message.assert_not_awaited()
-        self.assertFalse(self.fish.store.data.get("self_mood"))
+        self.reopen()
+        await self.engine.tick()
+        self.assertEqual(self.sends,[NUDGE])
+        self.assertEqual(self.fish.store.data["self_mood"]["tone"], "委屈")
+        self.assertIsNone(self.store.reply_wait_due())
 
     async def test_transport_without_a_new_receipt_never_retries_or_changes_mood(self):
         await self.exchange()

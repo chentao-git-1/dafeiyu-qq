@@ -131,10 +131,12 @@ class UniversalDialogue(unittest.IsolatedAsyncioTestCase):
     async def test_group_transport_history_and_reply_quote(self):
         await self.setup_scope();e=group_event('你好');await self.plugin.prepare_transport(e)
         self.assertFalse(e.get_extra('enable_streaming',True))
-        self.natural.exchange_store().record(OWNER,GORIGIN,'previous','这是群友的说法','之前的回答')
+        self.natural.exchange_store().record(OWNER,GORIGIN,'previous','这是群友的说法','之前的回答',confirmed=True)
+        self.natural.exchange_store().record(OWNER,GORIGIN,'draft','未确认的输入','未送达的草稿',confirmed=False)
         req=fixture.ProviderRequest(prompt='不可信历史',contexts=[{'role':'user','content':'PRIVATE_CANARY'}])
         await self.hooks(e,req);self.assertEqual(json.loads(req.prompt)['text'],'你好')
         self.assertNotIn('PRIVATE_CANARY',str(req.contexts));self.assertIn(OWNER,str(req.contexts))
+        self.assertNotIn('未送达的草稿',str(req.contexts))
         self.assertNotIn(FRIEND,req.contexts[0]['content'])
         chain=MessageChain(chain=[Plain('回答')]);guard=DafeiyuMentionGuard(self.context)
         self.assertTrue(guard.outgoing_policy(e,chain));self.assertIsInstance(chain.chain[0],Reply)

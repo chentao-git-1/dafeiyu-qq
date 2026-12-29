@@ -130,19 +130,30 @@ class InitiativeReview(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(packet['materials']['self_thoughts']['intentions'][0]['status'],'intent')
             with store.connect() as db:self.assertEqual(db.execute('SELECT status FROM evaluations').fetchone()[0],'filtered')
 
-    async def test_new_source_version_with_same_topic_can_be_declined_without_retrying(self):
+    async def test_same_topic_respects_authorized_send_and_decline_without_retrying(self):
+        for allowed in (True,False):
+            with self.subTest(allowed=allowed):
+                await self.check_same_topic(allowed)
+
+    async def check_same_topic(self,allowed):
         with tempfile.TemporaryDirectory() as tmp:
             source=dict(id='direction:2',kind='intention',day='2026-10-30',note='查植物向光的感受部位',version=2,status='intent')
             selected=dict(candidate_id=source['id'],text='我还想查植物向光的感受部位。',source_quote=source['note'],reason='新版打算',related_message_ids=[],activity_day=source['day'])
-            declined=dict(facts_supported=True,worth_sending=True,new_information='植物向光的感受部位',
-                comparisons=[dict(source='direction:1',relation='same_information')],reason='版本变化，实际还是同一个打算')
-            call=AsyncMock(side_effect=[NS(completion_text=json.dumps(selected)),NS(completion_text=json.dumps(declined))])
+            review=dict(facts_supported=True,worth_sending=allowed,new_information='',
+                comparisons=[dict(source='direction:1',relation='same_information')],
+                reason='同一个打算，可以接着聊' if allowed else '对方明确希望暂时不要打扰')
+            call=AsyncMock(side_effect=[NS(completion_text=json.dumps(selected)),NS(completion_text=json.dumps(review))])
             send=AsyncMock();engine,store=await self.initiative_fixture(tmp,call,send)
             with store.connect() as db:db.execute('INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?)',
                 ('2026-10-29',0,'direction:1','intention','sent',engine.clock()-86400,'想查植物向光的感受部位',''))
             async def sources():yield source
             engine.candidates=sources;await engine.tick_semantic();await engine.tick_semantic()
-            send.assert_not_awaited();self.assertEqual(call.await_count,2)
+            self.assertEqual(call.await_count,2)
+            if allowed:
+                send.assert_awaited_once()
+                self.assertEqual(send.await_args.args[1].get_plain_text(),selected['text'])
+            else:
+                send.assert_not_awaited()
             previous=json.loads(call.call_args.kwargs['prompt'])['materials']['recent_own_shares']
             self.assertEqual(previous[0]['source'],'direction:1')
 

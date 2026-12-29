@@ -113,17 +113,20 @@ class PrivateContinuation(unittest.IsolatedAsyncioTestCase):
     async def test_only_current_private_human_words_are_offered_and_forgetting_invalidates_them(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);now=time.time();exchanges=ExchangeStore(root/'exchanges.db')
-            exchanges.record(OWNER,SESSION,'one','假如潮汐有颜色，我想它会是灰蓝的','这个设想有意思')
-            exchanges.record('other','dafeiyu-qq:FriendMessage:other','two','他人的独有私事','回应')
-            exchanges.record(OWNER,'dafeiyu-qq:GroupMessage:group','three','群里的独有话题','回应')
+            exchanges.record(OWNER,SESSION,'one','我喜欢灰蓝色的潮汐','这个颜色很美',confirmed=True)
+            exchanges.record(OWNER,SESSION,'fiction','假如潮汐有颜色，我想它会是灰蓝的','这个设想有意思',confirmed=True)
+            exchanges.record('other','dafeiyu-qq:FriendMessage:other','two','他人的独有私事','回应',confirmed=True)
+            exchanges.record(OWNER,'dafeiyu-qq:GroupMessage:group','three','群里的独有话题','回应',confirmed=True)
+            exchanges.record(OWNER,SESSION,'draft','没有确认的私聊','草稿',confirmed=False)
             natural=NS(exchange_store=lambda:exchanges,store=NS(search=lambda **kwargs:[]))
             plugin=NS(context=NS(),state={},lock=asyncio.Lock());store=InitiativeStore(root/'push.db')
             engine=InitiativeEngine(plugin,store);engine.active=lambda name:natural if name=='dafeiyu_natural_chat' else None
             engine.semantic_controller=lambda:None
             sources=[row async for row in engine.candidates()]
             self.assertEqual(len(sources),1);source=sources[0]
-            self.assertEqual(source['kind'],'conversation');self.assertTrue(source['evidence'].startswith('假如'))
-            self.assertTrue(await engine.source_valid(source));exchanges.forget(OWNER,SESSION,latest=True)
+            self.assertEqual(source['kind'],'conversation');self.assertEqual(source['evidence'],'我喜欢灰蓝色的潮汐')
+            self.assertTrue(await engine.source_valid(source))
+            self.assertEqual(exchanges.forget(OWNER,SESSION,query='我喜欢灰蓝色的潮汐'),1)
             self.assertFalse(await engine.source_valid(source));self.assertEqual(engine.conversation_candidates(),[])
             # A discussion-derived send retains only a dedupe fingerprint in this store.
             day,slot=store.due();epoch=store.epoch();self.assertTrue(store.reserve(day,slot,source['id'],'conversation',epoch))

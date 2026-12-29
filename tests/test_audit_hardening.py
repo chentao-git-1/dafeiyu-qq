@@ -384,7 +384,7 @@ class PromptCacheAndOffloadingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prov.text_chat.await_count, 2)
         self.assertIn("Initiative lacks a current source", prov.text_chat.await_args_list[1].kwargs["system_prompt"])
 
-        # Same state: chat share after >2h is allowed, while immediate duplicate progress is still blocked.
+        # Equal states are context, not delivery IDs. Only the current reservation can block a send.
         event = _owner_event("wake")
         facts = {"你在": "家 · 客厅", "在做": "发呆"}
         old_chat = world_act.proposed_share(
@@ -396,7 +396,12 @@ class PromptCacheAndOffloadingTests(unittest.IsolatedAsyncioTestCase):
         old_chat["stamp"] = time.time() - 7300  # >2 hours ago
         event.set_extra(world_act.FLOW, {"auto": True, "facts": facts, "shares": [old_chat]})
         self.assertIsNotNone(world_act.proposed_share(event, "在家发呆想爸爸了。", {"share": "chat", "topic": "在家想爸爸"}))
-        self.assertIsNone(world_act.proposed_share(event, "我还在家呢。", {"share": "progress", "topic": "在家进度"}))
+        self.assertIsNotNone(world_act.proposed_share(event, "我还在家呢。", {"share": "progress", "topic": "在家进度"}))
+        event.set_extra("fishworld_wake_id","progress-id")
+        reservations=[]
+        event.set_extra("dafeiyu_contact_store", NS(reserve_contact=lambda key: reservations.append(key) or False))
+        self.assertIsNone(world_act.proposed_share(event, "现在又有新事了。", {"share":"progress"}))
+        self.assertEqual(reservations,["world:progress-id"])
 
     async def test_fishworld_mood_grounding_tolerates_tool_prefix_and_spacing_and_trims_seen(self):
         mood_mod = importlib.import_module("data.plugins.dafeiyu_dialogue.self_mood")
