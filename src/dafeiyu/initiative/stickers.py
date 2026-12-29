@@ -263,12 +263,3 @@ def speech(sender, origin, actor, body, lane, query=''):
         yield
     finally:
         SPEECH.reset(token)
-
-
-async def send_body(context, origin, body, lane):
-    from astrbot.api.event import MessageChain
-    from astrbot.core.message.components import Plain
-    from dafeiyu.runtime.outbound import PREFIX
-    sender = service(context) if '〔' in body else None
-    with speech(sender, origin, origin.removeprefix(PREFIX), body, lane):
-        return await context.send_message(origin, MessageChain(chain=[Plain(body)]))

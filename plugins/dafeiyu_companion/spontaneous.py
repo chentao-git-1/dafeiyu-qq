@@ -21,6 +21,7 @@ from dafeiyu.runtime.share_receipts import capture, rejected
 from .conversation_evidence import interaction_view, recent_interactions, review_initiative
 from .initiative_progress import ConversationProgress, claims
 from .reply_expectation import expects_reply
+from .qq_delivery import send_body
 
 OWNER='7000000001';SESSION='dafeiyu-qq:FriendMessage:'+OWNER
 
@@ -421,7 +422,7 @@ class InitiativeEngine:
         with capture(OWNER, key) as attempt:
             attempt.verify_after_reconnect=current
             try:
-                result = await asyncio.wait_for(stickers.send_body(self.context, SESSION, body, 'initiative'), 40)
+                result = await asyncio.wait_for(send_body(self.context, SESSION, body, 'initiative'), 40)
             except Exception as error:
                 result = error  # Timeouts have an unknown outcome. A negative OneBot response is definite.
         mid = attempt.message_id or message_id(result)

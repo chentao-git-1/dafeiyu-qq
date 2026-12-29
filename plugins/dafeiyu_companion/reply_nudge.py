@@ -16,6 +16,7 @@ from dafeiyu.runtime.outbound import message_id
 
 from .conversation_evidence import waiting_message
 from .initiative_progress import ConversationProgress
+from .qq_delivery import send_body
 from .spontaneous import OWNER, SESSION
 
 
@@ -228,7 +229,7 @@ class ReplyNudgeEngine:
             logger.warning("Reply nudge mood binding unavailable (%s)", type(error).__name__)
         try:
             async with asyncio.timeout(40):
-                routed = await stickers.send_body(context, SESSION, body, 'nudge')
+                routed = await send_body(context, SESSION, body, 'nudge')
             after = await engine.question_receipt(body, since) if routed and before is not None else None
             confirmed = bool(after != before and message_id({"message_id": after}))
             store.finish_contact(reservation,confirmed)

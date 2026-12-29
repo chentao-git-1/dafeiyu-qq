@@ -89,7 +89,9 @@ class Dec26(unittest.IsolatedAsyncioTestCase):
                   "\n<!-- BEGIN_DAFEIYU_OWNER_CONTACT_BUDGET -->\n{}\n<!-- END_DAFEIYU_OWNER_CONTACT_BUDGET -->"),
                   dict(role="user",content="回来啦")]
         prompt_cache.project_turn_data(messages,"QQ",private_chat=True,private_input=("回来啦",""),cache_window=True)
-        self.assertIn('"meme"',messages[-1]["content"])
+        self.assertIn('"meme"',messages[0]["content"])
+        self.assertIn('meme 与 reply 并列',messages[-1]["content"])
+        self.assertTrue(messages[-1]["content"].endswith("回来啦"))
         w=event(True)
         continuity.follow_receipts(w,[])
         continuity.delivered(private,"owner_reply",[dict(kind="reply",text="我先去浪花汉堡上工，10:33 到")])
@@ -100,9 +102,13 @@ class Dec26(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(continuity.keep_new_clauses(other,old,self.clock),other)
         short=text.split("。")[0]
         self.assertEqual(continuity.keep_new_clauses(short,old,self.clock),short)
-        draft=world_activity.parse_scoped(w,json.dumps(dict(focus=["social"],expression="happy",reply=short,
-            claims=[],learning={},fishworld={"share":"chat","alternate":"我忽然觉得今天的风真舒服。"}),ensure_ascii=False))
-        self.assertEqual(world_activity.choose_alternate(w,draft,old,self.clock).reply,"我忽然觉得今天的风真舒服。")
+        idea="我忽然觉得今天的风真舒服。"
+        choice={"share":"chat","alternate":idea}
+        for expected in (short,idea):
+            draft=world_activity.parse_scoped(w,json.dumps(dict(focus=["social"],expression="happy",reply=short,
+                claims=[],learning={},fishworld=choice),ensure_ascii=False))
+            self.assertEqual(world_activity.choose_alternate(w,draft,old,self.clock).reply,expected)
+            choice["if_covered"]="alternate"
 
     async def test_city_cursor_and_received_speech(self):
         raw=f"{self.start:%m-%d} 周三 08:55 · 晴\n你在：家\n身体：很好\n钱包：25 贝\n\n在这里能做（world_do）：\n· 看书 read\n—— 现在 08:55 · 在家 · after: a.1"

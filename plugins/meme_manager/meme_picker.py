@@ -1,4 +1,5 @@
 """Small keyword catalog and persisted per-conversation recent image selection."""
+from contextlib import closing
 from pathlib import Path
 from dataclasses import replace
 import hashlib
@@ -45,7 +46,7 @@ class KeywordMemePicker:
         self.root=Path(root)
         self.root.mkdir(parents=True,exist_ok=True)
         self.db=self.root/'keyword_usage.db'
-        with sqlite3.connect(self.db) as connection:
+        with closing(sqlite3.connect(self.db)) as connection, connection:
             connection.execute('CREATE TABLE IF NOT EXISTS recent_images (conversation TEXT,path TEXT,last_used REAL,PRIMARY KEY(conversation,path))')
         self.db.chmod(0o600)
 
@@ -77,7 +78,7 @@ class KeywordMemePicker:
         best=max(scored.values())
         pool=[path for path in files if scored[str(path)]==best]
         now=time.time()
-        with sqlite3.connect(self.db,timeout=2) as connection:
+        with closing(sqlite3.connect(self.db,timeout=2)) as connection, connection:
             recent=dict(connection.execute('SELECT path,last_used FROM recent_images WHERE conversation=? ORDER BY last_used DESC LIMIT 5',(conversation,)).fetchall())
             fresh=[path for path in pool if str(path) not in recent]
             if fresh:chosen=random.choice(fresh)
@@ -128,7 +129,7 @@ class TinglanStickers:
         # Only one small row per recipient. No message body, QQ number, image
         # bytes, chat history or device read state belongs in this store.
         try:
-            with sqlite3.connect(self.ledger,timeout=1) as db:
+            with closing(sqlite3.connect(self.ledger,timeout=1)) as db, db:
                 db.execute('CREATE TABLE IF NOT EXISTS last_image (peer TEXT PRIMARY KEY,'
                            'title TEXT, sha TEXT, state TEXT, at REAL)')
                 self.ledger.chmod(0o600)
@@ -192,7 +193,7 @@ class TinglanStickers:
 
     def _save(self, row):
         try:
-            with sqlite3.connect(self.ledger,timeout=.5) as db:
+            with closing(sqlite3.connect(self.ledger,timeout=.5)) as db, db:
                 db.execute('INSERT INTO last_image(peer,title,sha,state,at) VALUES(?,?,?,?,?) '
                            'ON CONFLICT(peer) DO UPDATE SET title=excluded.title,sha=excluded.sha,'
                            'state=excluded.state,at=excluded.at WHERE excluded.at>=last_image.at',

@@ -18,6 +18,7 @@ from dafeiyu.social.store import DEFAULT,OWNER,can_notify_profile
 from dafeiyu.memory.owner_days import safe
 from .conversation_evidence import interaction_view, recent_interactions
 from .reply_expectation import expects_reply
+from .qq_delivery import send_body
 
 BOT='7000000002'
 PLATFORM='dafeiyu-qq'
@@ -233,7 +234,7 @@ class SocialEngine:
             if not self.dm_enabled():
                 await asyncio.to_thread(self.store.finish_send,row['id'],'','disabled')
                 return
-            routed=await asyncio.wait_for(stickers.send_body(self.context,self.origin(peer),body,'social'),timeout=40)
+            routed=await asyncio.wait_for(send_body(self.context,self.origin(peer),body,'social'),timeout=40)
             sent_at = self.clock()
             mid=await asyncio.to_thread(self.receipt,peer,body,since)
             if not routed or mid == previous_receipt:

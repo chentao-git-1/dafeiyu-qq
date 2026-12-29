@@ -1,18 +1,19 @@
-"""Four isolated sticker checks. All QQ, model and city activity is simulated."""
+"""Isolated sticker checks with synthetic images, QQ, model and city activity."""
 import asyncio
 import base64
 import json
 from pathlib import Path
-import shutil
 import tempfile
 import time
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock
+from PIL import Image
 
 import test_evening_native
 from data.plugins.dafeiyu_dialogue import world_activity
 from data.plugins.dafeiyu_companion.reply_nudge import decide_reply_wait
+from data.plugins.dafeiyu_companion.qq_delivery import send_body
 from data.plugins.dafeiyu_runtime.private_outbound import PrivateOutbound
 from data.plugins.dafeiyu_runtime.reliability import ReplyReliability
 from astrbot.api.event import MessageChain
@@ -30,6 +31,23 @@ def fake_event():
               get_sender_id=lambda:continuity.ORIGIN.removeprefix(PREFIX),message_str='聊会儿',values=values)
 
 
+def gallery(root):
+    """Generate distinct offline fixtures for the full menu without private assets."""
+    keys = {}
+    for slot, title in enumerate(stickers.MENU.split('、'), 1):
+        key = f'memes/test/tinglan_{slot:03}.png'
+        path = root / 'packs' / stickers.PACK / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new('RGBA', (320, 320), (slot, 80, 120, 255)).save(path)
+        keys[key] = {'title': title}
+    for filename, data in (
+        ('keyword_catalog', {'images': keys}),
+        ('registry', {'installed_packs': [{'id': stickers.PACK, 'enabled': True}]}),
+        ('selection_rules', {'rules': [{'scope': 'default', 'pack_id': stickers.PACK}]}),
+    ):
+        (root / (filename + '.json')).write_text(json.dumps(data), encoding='utf-8')
+
+
 def simulate_collection(picker):
     links=['https://p.qpic.cn/favorite/0_'+k.upper()+'_0/0' for k in reversed(list(picker.source))]
     assert picker.index_favorites(links)==96
@@ -43,7 +61,9 @@ class Chibi(unittest.IsolatedAsyncioTestCase):
             obj.update(changes)
             return world_activity.parse_scoped(e,json.dumps(obj,ensure_ascii=False))
         self.assertEqual(parse(reply='好呀\n&&happy&&').reply,'好呀')
-        self.assertEqual(e.get_extra(stickers.CHOICE),'happy')
+        self.assertFalse(e.get_extra(stickers.CHOICE))  # legacy mood isn't a gallery title
+        self.assertEqual(parse(reply='好呀\n&&抱抱&&').reply,'好呀')
+        self.assertEqual(e.get_extra(stickers.CHOICE),'抱抱')
         self.assertEqual(parse(meme='抱抱').reply,'好呀')
         self.assertEqual(e.get_extra(stickers.CHOICE),'抱抱')
         self.assertEqual(parse().reply,'好呀')
@@ -81,14 +101,18 @@ class Chibi(unittest.IsolatedAsyncioTestCase):
                                   '蓝色还是绿色呢',None,reactions=True)
         self.assertEqual(d['meme'],'探头')
         packet=dict(action='contact',intention='分享',evidence='好看',reason='想聊',when='',
-                    private_message='我也觉得好看',meme='开心')
+                    private_message='我也觉得好看',meme='捧心')
         data=social_policy.parse_decision(json.dumps(packet),{'comment':'好看'},time.time(),reactions=True)
-        self.assertEqual(data['meme'],'开心')
+        self.assertEqual(data['meme'],'捧心')
+        packet['meme']='开心'
+        native=social_policy.parse_decision(json.dumps(packet),{'comment':'好看'},time.time(),reactions=True)
+        self.assertNotIn('meme',native)
+        self.assertEqual(native['private_message'],'我也觉得好看〔QQ·开心〕')
 
-    async def test_real_gallery_and_confirmed_send(self):
+    async def test_full_gallery_and_confirmed_send(self):
         with tempfile.TemporaryDirectory() as d:
             base=Path(d).resolve()
-            shutil.copytree('/tinglan-gallery',base/'memes')
+            gallery(base/'memes')
             prefs=Store(base/'prefs.db')
             ctx=NS(send_message=AsyncMock(return_value=True))
             picker=TinglanStickers(ctx,base/'memes')
@@ -181,7 +205,7 @@ class Chibi(unittest.IsolatedAsyncioTestCase):
     async def test_native_and_favorite_wire(self):
         with tempfile.TemporaryDirectory() as tmp:
             base=Path(tmp).resolve()
-            shutil.copytree('/tinglan-gallery',base/'memes')
+            gallery(base/'memes')
             db=Store(base/'prefs.db')
             wire=AsyncMock(return_value={'message_id':121})
             bot=NS(call_action=wire)
@@ -191,9 +215,7 @@ class Chibi(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(stickers.FACES),296)
             self.assertTrue(set(stickers.SUGGESTED.split('、'))<=stickers.FACES.keys())
             ctx.get_registered_star=lambda key:NS(activated=True,star_cls=NS(db=db,tinglan_stickers=picker))
-            observer=object.__new__(PrivateOutbound)
-            observer.context=ctx
-            observer.wrappers=[]
+            observer=PrivateOutbound(ctx,base)
             observer.allowed=lambda uid:False
             observer.stats={'record_failures':0}
             await observer.observe_bot()
@@ -229,7 +251,7 @@ class Chibi(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(data['sub_type'],1)
             self.assertEqual(base64.b64decode(data['file'][9:]),picker.by_title['送花'].read_bytes())
             self.assertEqual(picker.latest(continuity.ORIGIN).state,'delivered')
-            await stickers.send_body(ctx,continuity.ORIGIN,'〔Q版·动态_挥手〕','initiative')
+            await send_body(ctx,continuity.ORIGIN,'〔Q版·动态_挥手〕','initiative')
             self.assertTrue(base64.b64decode(wire.await_args.kwargs['message'][0]['data']['file'][9:]).startswith(b'GIF'))
             photo=dict(type='image',data={'file':'photo.png'})
             await bot.call_action('send_private_msg',user_id=uid,self_id=BOT,message=[photo])
@@ -246,9 +268,8 @@ class Chibi(unittest.IsolatedAsyncioTestCase):
     async def test_image_receipt_is_not_a_photo_or_new_text(self):
         wire=AsyncMock(side_effect=[{'message_id':321},{'retcode':1,'status':'failed'}])
         bot=NS(call_action=wire)
-        observer=object.__new__(PrivateOutbound)
-        observer.context=NS(get_platform=lambda name:NS(bot=bot,meta=lambda:NS(id='dafeiyu-qq')))
-        observer.wrappers=[]
+        ctx=NS(get_platform=lambda name:NS(bot=bot,meta=lambda:NS(id='dafeiyu-qq')))
+        observer=PrivateOutbound(ctx,Path(self.enterContext(tempfile.TemporaryDirectory())))
         observer.store=NS(record=AsyncMock())
         await observer.observe_bot()
         uid=continuity.ORIGIN.removeprefix(PREFIX)
