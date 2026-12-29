@@ -172,7 +172,7 @@ class Actions(IsolatedAsyncioTestCase):
         self.assertTrue(action.is_local(await self.call(e,q,"world_go",place="park",by="walk")))
         event,req=self.turn("你和楠枝已经结伴了吗？",auto=False)
         self.assertIsNone(req.func_tool.get_tool("world_say"))
-        self.assertIn("发过正式邀请",await fact_check.wording(self.plugin,event,"她答应了，已经结伴了。"))
+        self.assertIn("已发正式邀请",await fact_check.wording(self.plugin,event,"她答应了，已经结伴了。"))
         self.view["crew"]=["楠枝#9103"]
         event,req=self.turn("楠枝答应结伴了吗？",auto=False)
         self.assertIn("已经结伴",await fact_check.wording(self.plugin,event,"没有。"))
@@ -276,10 +276,10 @@ class RequestHooks(IsolatedAsyncioTestCase):
         with patch.object(action,"current_route",AsyncMock(return_value={"text":"青禾公园","kind":"place","crew":[]})):
             resp=NS(completion_text=base.envelope("我们已经结伴了。"),tools_call_name=[])
             await self.plugin.review_response(e,resp)
-            self.assertIn("没有楠枝",resp.completion_text)
+            self.assertRegex(resp.completion_text,"楠枝.*同行名单里没有.*接受未知")
             args={"messages":[{"type":"plain","text":"我们已经结伴了。"}]}
             await self.plugin.review_tool_message(e,NS(name="send_message_to_user"),args)
-            self.assertIn("没有楠枝",args["messages"][0]["text"])
+            self.assertRegex(args["messages"][0]["text"],"楠枝.*同行名单里没有.*接受未知")
             args={"session":"different-session","messages":[{"type":"plain","text":"回应"}]}
             await self.plugin.review_tool_message(e,NS(name="send_message_to_user"),args)
             self.assertEqual(args["messages"],[])

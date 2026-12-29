@@ -64,7 +64,12 @@ class Handover(unittest.IsolatedAsyncioTestCase):
         return self.work.record(actor,origin,path,description,epoch,"story_photo")
 
     def record(self,words,reply,mid=232):
-        self.archive.record("owner",Event.unified_msg_origin,str(mid),words,reply)
+        self.archive.record("owner",Event.unified_msg_origin,str(mid),words,reply,confirmed=True)
+
+    async def test_unconfirmed_legacy_request_is_not_evidence(self):
+        self.archive.record("owner",Event.unified_msg_origin,"912","那页画一只水母。","等我画出来。")
+        self.at+=60
+        self.assertFalse(old_quotes.private_rows(self.root,"owner",Event.unified_msg_origin,self.at,verified_history=True))
 
     async def proposal(self,raw=None,peer="9101"):
         e,_=await self.turn("看看鱼友的聊天")
@@ -102,7 +107,7 @@ class Handover(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(req.func_tool.get_tool("dafeiyu_draw"))
         self.assertIsNotNone(self.tools.get_tool("dafeiyu_draw"))
         reply=await mem.wording(self.p,e,"所有人都拍齐了")
-        self.assertIn("2 张",reply);self.assertIn("说不准",reply)
+        self.assertIn("2 张",reply);self.assertRegex(reply,"未核实.*合照范围")
 
     async def test_legacy_real_work_window_and_unrelated_topic(self):
         self.at=stamp(13,6,54);self.deliver("","自拍")

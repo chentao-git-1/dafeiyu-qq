@@ -108,14 +108,14 @@ class PhotoSceneEvidence(IsolatedAsyncioTestCase):
         verifier = AsyncMock(return_value="mismatch")
         with patch.object(native.drawing, "generate", gen), patch.object(native.drawing, "compare_frame", verifier):
             result = await native.drawing.DafeiyuDraw.draw_tool(drawer, event, "便利店里，这里换成雾蓝色薄毛衣配米色阔腿裤")
-            self.assertIn("没发", result)
+            self.assertIn("未发送", result)
             self.assertFalse(event.sent)
             self.assertFalse(app.active_portraits)
             self.assertIn("格子棉布睡衣", gen.await_args.args[1])
             self.assertIn("便利店", gen.await_args.args[1])
             self.assertNotIn("雾蓝色薄毛衣", gen.await_args.args[1])
             self.assertEqual(verifier.await_args.args[2], b"generated data")
-            self.assertIn("没发", photo_reply.shot_wording(event, "图发过去啦！公交上拍的。"))
+            self.assertIn("未发送", photo_reply.shot_wording(event, "图发过去啦！公交上拍的。"))
             await native.drawing.DafeiyuDraw.draw_tool(drawer, event, "再拍")
             gen.assert_awaited_once()
         event.set_extra("dafeiyu_photo_withheld", False)
@@ -147,7 +147,7 @@ class PhotoSceneEvidence(IsolatedAsyncioTestCase):
             clock.return_value += 180
             latest, reason = await app.photo_before_draw(event,sending=True)
             self.assertIsNone(latest)
-            self.assertIn("还没核实",reason)
+            self.assertIn("未核实",reason)
             self.assertFalse(app.active_portraits)
             self.assertNotIn("公交上拍的",photo_reply.shot_wording(event,"图发过去啦！公交上拍的。"))
 
@@ -159,7 +159,7 @@ class PhotoSceneEvidence(IsolatedAsyncioTestCase):
                 AsyncMock(side_effect=["unknown", "match"])):
             first, _ = await native.prepare(app, world, "看看你")
             held = await native.drawing.DafeiyuDraw.draw_tool(drawer, first, "此刻的近景")
-            self.assertIn("先不发", held)
+            self.assertIn("画面未核实，未发送", held)
             self.assertFalse(first.sent)
             self.assertFalse(first.get_extra("dafeiyu_image_result"))
             second, _ = await native.prepare(app, world, "看看你")
@@ -220,7 +220,7 @@ class PhotoSceneEvidence(IsolatedAsyncioTestCase):
         await fact_check.prepare(app, event, req, {"text":"看看你"})
         draft = "我在出租车后座上，窗外是山茶街。我把书也带上啦。"
         checked = await fact_check.wording(app, event, draft)
-        self.assertIn("我还在等出租车", checked)
+        self.assertRegex(checked,"候车.*等出租车.*14:32")
         self.assertIn("我把书也带上啦", checked)
         self.assertNotIn("后座", checked)
         self.assertNotIn("山茶街", checked)

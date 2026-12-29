@@ -145,6 +145,9 @@ class WorldChoices(IsolatedAsyncioTestCase):
         self.assertEqual(self.world.calls,[])
         await self.call(e,q,"world_go",place="厨房")
         self.assertTrue(actions.is_local(await self.call(e,q,"world_do",**args)))
+        # Entering a room invalidates the previous menu. Only a full read is allowed here.
+        checked=[("world_go",{"place":"厨房"}),("world_now",{"full":True})]
+        self.assertEqual(self.world.calls,checked)
         recipes = KITCHEN.replace("新学的小菜 cook-special", "青椒炒肉 cook-seasonal-42")
         e,q = self.turn(body=self.snapshot(place="家 · 厨房",extra=recipes))
         tool = q.func_tool.get_tool("world_do")
@@ -156,7 +159,7 @@ class WorldChoices(IsolatedAsyncioTestCase):
         sent = {"id":"cook-seasonal-42","count":2,"request_id":"lunch"}
         self.assertFalse(actions.is_local(reply))
         self.assertEqual(actions.effective_arguments(e,tool,args,reply),sent)
-        self.assertEqual(self.world.calls,[("world_go",{"place":"厨房"}),("world_do",sent)])
+        self.assertEqual(self.world.calls,checked+[("world_do",sent)])
         self.assertEqual(self.session.requests,[])
 
     async def test_ambiguous_unavailable_and_unverified_recipes_never_start_a_dish(self):
@@ -165,13 +168,14 @@ class WorldChoices(IsolatedAsyncioTestCase):
         for data in ({"id":"cook-","name":"新学的小菜"}, {"id":"cook-white-rice"},
                      {"id":"cook-special","name":"不同的菜"}):
             self.assertTrue(actions.is_local(await self.call(e,q,"world_do",**data)))
+        self.assertEqual(self.world.calls,[])
         now = q.func_tool.get_tool("world_now")
         actions.observe(self.plugin,e,now,result("[E_RATE] 稍后再试",True))
         for _ in range(2):
             note = await self.call(e,q,"world_do",id="cook-",name="新学的小菜")
             self.assertTrue(actions.is_local(note))
             self.assertIn("world_now",note.content[0].text)
-        self.assertEqual(self.world.calls,[])
+        self.assertEqual(self.world.calls,[("world_now",{"full":True})])
 
     async def test_existing_cold_and_warm_rice_is_offered_without_cooking_or_eating(self):
         body = self.snapshot(place="家 · 客厅",extra=LIVING_ROOM+"\n"+PLATES)
@@ -203,10 +207,11 @@ class WorldChoices(IsolatedAsyncioTestCase):
         actions.observe(self.plugin,e,now,result(body),{"full":True})
         self.clock += 100
         self.assertTrue(actions.is_local(await self.call(e,q,"world_do",id="cook-white-rice")))
-        self.assertEqual(self.world.calls,[])
+        self.assertEqual(self.world.calls,[("world_now",{"full":True})])
         actions.observe(self.plugin,e,now,result(self.snapshot(place="家 · 厨房")),{"full":True})
         await self.call(e,q,"world_do",id="cook-white-rice",count=2)
-        self.assertEqual(self.world.calls,[("world_do",{"id":"cook-white-rice","count":2})])
+        self.assertEqual(self.world.calls,[("world_now",{"full":True}),
+                                           ("world_do",{"id":"cook-white-rice","count":2})])
 
     async def test_pending_rice_allows_a_different_dish_while_waiting(self):
         menu = KITCHEN.replace("会做、现在差东西的：白米饭 cook-white-rice（差大米）、",

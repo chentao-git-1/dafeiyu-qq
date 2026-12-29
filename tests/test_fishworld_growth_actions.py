@@ -24,6 +24,7 @@ class GrowthActions(unittest.IsolatedAsyncioTestCase):
         self.fish.lock = asyncio.Lock()
         self.fish.config = {"enabled": True, "watch_key": "fwr_test"}
         self.fish.storage_error = False
+        self.fish.failures = 0
         self.fish.store.use_key("fwr_test", self.now)
         self.event = SimpleNamespace(
             unified_msg_origin="test:FriendMessage:11", get_extra=lambda *a: None, get_platform_name=lambda: "aiocqhttp",

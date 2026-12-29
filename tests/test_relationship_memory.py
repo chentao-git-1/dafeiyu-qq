@@ -268,8 +268,10 @@ class RelationshipFollowthrough(unittest.IsolatedAsyncioTestCase):
     async def test_same_contact_memory_can_inform_private_contact_without_extra_model_generation(self):
         controller=self.engine.active('dafeiyu_dialogue')
         controller.relationship_profile=AsyncMock(return_value=[dict(id='private-note',view='这个人愿意接着聊具体的话题')])
-        self.provider.text_chat.return_value=NS(completion_text=json.dumps(social.decision(self.now,public='接住你的邀请。')))
-        await self.engine.handle_comment(self.post,self.comment,self.provider)
+        self.provider.text_chat.return_value=NS(completion_text=json.dumps(social.decision(self.now)))
+        await self.engine.queue_followup(self.post,self.comment)
+        self.provider.text_chat.assert_not_awaited()
+        await self.engine.tick()
         packet=json.loads(self.provider.text_chat.await_args.kwargs['prompt'])
         self.assertTrue(packet['private_context']['relationship_memory'])
         self.assertNotIn('relationship_memory',packet['public_material'])

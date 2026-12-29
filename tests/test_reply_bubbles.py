@@ -1,5 +1,6 @@
 """Run native decoration and QQ sending with captured OneBot calls; no external services."""
 import asyncio
+from contextlib import asynccontextmanager
 import copy
 import importlib
 import inspect
@@ -401,6 +402,103 @@ class OwnerBubbleDelivery(unittest.IsolatedAsyncioTestCase):
         event, _, body = await self.generate('在吗？', '在。你说。')
         texts, intervals = await self.send_with_arrivals(event, body, [])
         self.assertEqual(intervals, texts)
+
+    async def test_queued_follow_up_shortens_only_confirmed_gaps_without_consuming_the_turn(self):
+        from astrbot.core.agent.runners.tool_loop_agent_runner import FollowUpTicket
+        from astrbot.core.pipeline.process_stage import follow_up
+        from astrbot.core.pipeline.process_stage.method.agent_sub_stages import internal
+        from astrbot.core.utils.session_lock import session_lock_manager as locks
+        from dafeiyu.runtime import diagnostics
+
+        words = ['窗台上有只小鸟。', '它还在唱歌。', '这会儿飞走了。']
+        event, _, body = await self.generate('刚才怎么样？', '\n\n'.join(words), split_bubbles=True)
+        self.assertTrue(event.get_extra(INTERRUPTIBLE_TAIL))
+        turn = diagnostics.Turn(event)
+        event.set_extra(diagnostics.KEY, turn)
+        child = f.event('后来呢？')
+        child.message_obj.message_id = 'next'
+        ticket = FollowUpTicket(0, child.message_str)
+        runner = NS(run_context=NS(context=NS(event=event)), follow_up=Mock(return_value=ticket))
+        origin = event.unified_msg_origin
+        self.enterContext(patch.dict(follow_up._ACTIVE_AGENT_RUNNERS, {origin: runner}))
+        self.enterContext(patch.dict(follow_up._FOLLOW_UP_ORDER_STATE, clear=True))
+        for key in ('try_capture_follow_up', 'prepare_follow_up_capture',
+                    'register_active_runner', 'unregister_active_runner'):
+            self.enterContext(patch.object(internal, key, getattr(follow_up, key)))
+        original = locks.acquire_lock
+        self.enterContext(patch.object(locks, 'acquire_lock', original))
+        queued, captured = asyncio.Event(), asyncio.Event()
+
+        @asynccontextmanager
+        async def observed(session):
+            queued.set()
+            async with original(session):
+                yield
+
+        rt = object.__new__(DafeiyuRuntime)
+        rt.replies, rt.work_hooks, rt.original_session_lock = self.reliability, [], observed
+        rt._install_world_queues()
+        delivered = []
+
+        async def next_turn():
+            capture = internal.try_capture_follow_up(child)
+            captured.set()
+            consumed, activated = await internal.prepare_follow_up_capture(capture)
+            try:
+                if not consumed:
+                    async with locks.acquire_lock(origin):
+                        delivered.append(child.message_obj.message_id)
+            finally:
+                await internal.finalize_follow_up_capture(capture, activated=activated, consumed_marked=consumed)
+
+        async with original(origin):
+            pending = asyncio.create_task(next_turn())
+            await asyncio.wait_for(captured.wait(), 1)
+            self.assertFalse(queued.is_set())
+            ticket.resolved.set()
+            await asyncio.wait_for(queued.wait(), 1)
+            texts, _ = await self.send_with_arrivals(event, body, [], delay=60)
+            self.assertEqual(texts, words)
+            self.assertFalse(ticket.consumed)
+            self.assertFalse(delivered)
+            self.after.assert_awaited_once()
+            self.assertEqual(turn.calls.get('bubble_accelerated'), 2)
+            from data.plugins.dafeiyu_runtime.text_pacing import QUEUED_GAP
+            self.assertGreaterEqual(turn.phases['bubble_gap'], 2*QUEUED_GAP*1000-30)
+            self.assertLess(turn.phases['bubble_gap'], 2*QUEUED_GAP*1000+700)
+        await asyncio.wait_for(pending, 1)
+        self.assertEqual(delivered, ['next'])
+        self.assertFalse(self.reliability.pacing._waiting)
+
+        for consume in (True, False):
+            queued.clear()
+            ticket = FollowUpTicket(1, child.message_str, consumed=consume)
+            runner.follow_up.return_value = ticket
+            ticket.resolved.set()
+            async with original(origin):
+                pending = asyncio.create_task(next_turn())
+                if not consume:
+                    await asyncio.wait_for(queued.wait(), 1)
+                    pending.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await pending
+                else:
+                    await asyncio.wait_for(pending, 1)
+                    self.assertFalse(queued.is_set())
+                self.assertFalse(self.reliability.pacing._waiting)
+        self.assertEqual(delivered, ['next'])
+
+    async def test_paceable_self_reply_does_not_enable_interruption_or_swallow_continuations(self):
+        from dafeiyu.dialogue.bubbles import PACEABLE_TAIL
+        parts = ['想了想。', '还是更喜欢安静一点。']
+        self.plugin.reviewed = AsyncMock(return_value=NS(segments=['\n'.join(parts)]))
+        event, _, body = await self.generate('你喜欢哪一种？', '\n'.join(parts), focus=['self'], split_bubbles=True)
+        self.assertTrue(event.get_extra(PACEABLE_TAIL))
+        self.assertFalse(event.get_extra(INTERRUPTIBLE_TAIL))
+        arrival = f.event('你接着讲。')
+        texts, _ = await self.send_with_arrivals(event, body, [arrival], delay=.03)
+        self.assertEqual(texts, parts)
+        self.assertFalse(arrival.is_stopped())
 
     async def test_owner_answer_wakes_a_long_pause_and_only_visible_words_enter_next_turn(self):
         parts = ['周五还是周六？', '你挑一天呗。', '想好了告诉我。']

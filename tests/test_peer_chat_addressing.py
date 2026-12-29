@@ -78,16 +78,16 @@ class PeerChatAddressing(unittest.IsolatedAsyncioTestCase):
         self.directory.side_effect = None
         self.directory.return_value = NS(content=[NS(type='text', text='云杉#4211、云杉#4212')], isError=False)
         event, _ = await self.request('云杉回复了吗？')
-        self.assertIn('哪个编号', await fact_check.wording(self.plugin, event, '没回。'))
+        self.assertIn('匹配到多人', await fact_check.wording(self.plugin, event, '没回。'))
         self.tools.history.call.assert_not_awaited()
 
     async def test_explicit_missing_and_ambiguous_peer(self):
         missing, _ = await self.request('鱼友回你了吗？')
-        self.assertIn('名字或编号', await fact_check.wording(self.plugin, missing, '回了。'))
+        self.assertIn('缺少姓名', await fact_check.wording(self.plugin, missing, '回了。'))
         self.contacts['青禾#5111'] = 1
         ambiguous, _ = await self.request('青禾回消息了吗？')
         self.assertTrue(ambiguous.get_extra(fact_check.KEY)['social']['ambiguous'])
-        self.assertIn('哪个编号', await fact_check.wording(self.plugin, ambiguous, '回了。'))
+        self.assertIn('匹配到多人', await fact_check.wording(self.plugin, ambiguous, '回了。'))
         self.directory.assert_awaited_once()
         self.tools.history.call.assert_not_awaited()
 

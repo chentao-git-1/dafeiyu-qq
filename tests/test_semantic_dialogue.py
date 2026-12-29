@@ -65,20 +65,27 @@ class ReadOnlyCatalog(unittest.TestCase):
             self.assertEqual(list(Path(tmp).iterdir()),[])
 
     def test_session_acl_and_shared_ownership_are_preserved(self):
+        from dafeiyu.memory.exchanges import ExchangeStore
         with tempfile.TemporaryDirectory() as tmp:
-            path=Path(tmp)/'plugin_data/dafeiyu_natural_chat/interaction.db';path.parent.mkdir(parents=True)
-            with sqlite3.connect(path) as db:
-                db.execute('CREATE TABLE exchanges(id,qq,origin,human,reply,at)')
-                db.executemany('INSERT INTO exchanges VALUES(?,?,?,?,?,?)',[
-                    (1,OWNER,ORIGIN,'我领养了年糕','好呀',NOW-10),
-                    (2,FRIEND,'dafeiyu-qq:FriendMessage:'+FRIEND,'私人片段','保留',NOW-10),
-                    (3,OWNER,'dafeiyu-qq:GroupMessage:7000000101','群片段','保留',NOW-10),
-                    (4,OWNER,ORIGIN,'过期片段','保留',NOW-31*86400)])
+            path=Path(tmp)/'plugin_data/dafeiyu_natural_chat/interaction.db'
+            db=ExchangeStore(path,clock=lambda:NOW-10)
+            friend=identity(FRIEND)
+            group='dafeiyu-qq:GroupMessage:7000000101'
+            self.assertTrue(db.record(OWNER,ORIGIN,'1','我领养了年糕','好呀',confirmed=True))
+            self.assertTrue(db.record(FRIEND,friend.origin,'2','私人片段','保留',confirmed=True))
+            self.assertTrue(db.record(OWNER,group,'3','群片段','保留',confirmed=True))
+            self.assertTrue(db.record(OWNER,ORIGIN,'4','尚未送达','草稿',confirmed=False))
+            db.clock=lambda:NOW-31*86400
+            self.assertTrue(db.record(OWNER,ORIGIN,'5','近期窗口外的片段','保留',confirmed=True))
             before=path.read_bytes();snap=MemoryCatalog(tmp).read(identity(),NOW)
             self.assertEqual([m.id for m in snap.items],['exchange:1'])
+            self.assertEqual([m.id for m in MemoryCatalog(tmp).read(friend,NOW).items],['exchange:2'])
             self.assertEqual(path.read_bytes(),before)
             self.assertFalse(memory(owner=FRIEND).visible_to(identity()))
-            self.assertTrue(memory(owner=FRIEND,visibility='shared').visible_to(identity()))
+            legacy=memory(owner=FRIEND,origin=friend.origin,visibility='shared')
+            self.assertTrue(legacy.visible_to(friend))
+            self.assertFalse(legacy.visible_to(identity()))
+            self.assertFalse(memory(owner=FRIEND,visibility='shared').visible_to(identity()))
             del db;gc.collect()
 
     def test_corrupt_source_does_not_hide_other_available_sources(self):
@@ -402,7 +409,7 @@ class NativeHooks(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.plugin,'catalog',return_value=catalog):
             result=json.loads(await self.plugin.recall(e,'毛孩子叫什么'))
         self.assertEqual(result['records'],[])
-        self.context.get_using_provider_async.return_value.text_chat.assert_awaited_once()
+        self.context.get_using_provider_async.return_value.text_chat.assert_not_awaited()
         e.send.assert_not_awaited()
 
     async def reviewer(self, e, text='我刚把画到一半的画翻出来了。', raw=None):

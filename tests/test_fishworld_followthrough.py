@@ -72,7 +72,7 @@ class World:
             return result('开始换上'+NAMES[self.changing]+'，2 分钟后换好。')
         return result('没有执行')
     def get(self,url,**kw):
-        assert url=='https://api.yuyuworld.app/v1/state' and not kw['allow_redirects']
+        assert url=='https://api.yuyuworld.com/v1/state' and not kw['allow_redirects']
         class Read:
             status=200
             async def __aenter__(slf):return slf
@@ -195,7 +195,7 @@ async def regression(folder):
         sent_prompts.append(prompt);return b'local-test-image','.png',(20,20)
     with patch.object(drawing,'generate',generate):
         blocked=await drawing.DafeiyuDraw.draw_tool(drawer,e,'在家看新毛衣','story_photo')
-        assert '还没核实' in blocked and not sent_prompts and not e.sent
+        assert '未核实' in blocked and not sent_prompts and not e.sent
         underway=await s.grounded_wording(e,'我刚去换上了姜黄毛衣，穿好就拍。',final=True)
         assert '还没换好' in underway and '去换上了' not in underway,underway
         w.worn=GOLD;w.changing=''
@@ -232,7 +232,12 @@ async def regression(folder):
     assert await final(s,f1,msg,{'share':'progress','topic':'到家'})==msg
     f1.set_extra('dafeiyu_confirmed_delivery',[{'kind':'reply','text':msg}]);await followthrough.delivered(s,f1)
     f2,_=await prepare(s,w,'自动',True)
-    assert await final(s,f2,'我还在家，过会去补胎。',{'share':'progress','topic':'等饭'})==''
+    again='我还在家，过会去补胎。'
+    assert await final(s,f2,again,{'share':'progress','topic':'等饭'})==again
+    # Generating an intentional follow-up is not evidence of another delivery.
+    before_shares=list(fish.store.data['world_shares'])
+    await followthrough.delivered(s,f2)
+    assert fish.store.data['world_shares']==before_shares
     silent,rr=await prepare(s,w,'自动',True)
     fish._active_plan_offer=None;fish.config['plan_wakes']=True;fish.store.data['cursor']='fixture-cursor'
     await FishWorldPlugin.offer_plans(fish,silent,rr)
@@ -274,7 +279,8 @@ async def regression(folder):
     await call(s,e,r,'world_update',{'outfit':GOLD})
     assert fish.store.data['outfit_photo']['stage']=='held' and not w.changing
     missing=dict(e.get_extra(FLOW),view=None,facts={})
-    assert '我还没确认换好了' in outfit_wording('我已经换上了。',missing,e)
+    uncertain=outfit_wording('我已经换上了。',missing,e)
+    assert '未核实' in uncertain and '换装' in uncertain and '已经换上了' not in uncertain
     w.fails.clear()
     e,r=await prepare(s,w,'换上今天的新衣服拍给我看看')
     await final(s,e,'吃完就换好拍给你。',{'photo':{'op':'defer','after':'meal','outfit':GOLD}})
@@ -320,7 +326,7 @@ async def portrait_regression(folder):
         assert not s.active_portraits
         replay,_=await prepare(s,w,'好吧，我想看看你')
         replay.message_obj.message_id=event.message_obj.message_id
-        assert '已经发过' in await draw(replay) and not replay.sent
+        assert '已发送' in await draw(replay) and not replay.sent
         generated.assert_awaited_once()
 
         with patch.object(followthrough,'current_route',AsyncMock(return_value=None)) as lookup:
@@ -366,7 +372,7 @@ async def portrait_regression(folder):
 
         strict,req=await prepare(s,w,'换上姜黄粗针毛衣再拍一张')
         before=generated.await_count
-        assert '还没核实' in await draw(strict,'站在窗边') and generated.await_count==before
+        assert '未核实' in await draw(strict,'站在窗边') and generated.await_count==before
         await call(s,strict,req,'world_update',{'outfit':GOLD})
         w.worn=GOLD
         ready,req=await prepare(s,w,'照片呢')
@@ -381,13 +387,13 @@ async def portrait_regression(folder):
         event,_=await prepare(s,w,'照片呢')
         before=generated.await_count
         assert fish.store.data['outfit_photo']['stage']=='sent'
-        assert '已经发过' in await draw(event) and generated.await_count==before and not event.sent
+        assert '已发送' in await draw(event) and generated.await_count==before and not event.sent
         # Another request for the same clothes has no receipt. Only a new human follow-up may retry it.
         reload_with(dict(sent,stage='sending',id='a'*24))
         tick,req=await prepare(s,w,'自动',True)
         assert fish.store.data['outfit_photo']['stage']=='held' and not tick.get_extra(FLOW)['resume']
         report,req=await prepare(s,w,'照片发了吗')
-        assert '没有确认送达' in await draw(report) and not report.sent
+        assert '送达未确认' in await draw(report) and not report.sent
         retry,req=await prepare(s,w,'那张照片呢')
         assert json.loads(await draw(retry,'窗边'))['delivery']=='sent' and len(retry.sent)==1
         assert fish.store.data['outfit_photo']['id']!='a'*24

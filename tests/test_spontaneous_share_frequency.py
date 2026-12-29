@@ -133,6 +133,10 @@ class SpontaneousShareFrequency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.decisions, [])
         self.world_event(fish, 'done', '洗碗：碗筷都洗干净了，手还是湿的')
         first, = self.engine.world_candidates()
+        self.assertEqual(len(first['also_recorded_as']),1)
+        self.assertEqual(first['note'],'碗筷都洗干净了，手还是湿的')
+        prior_growth=fish.growth_world_actions()['actions']
+        self.assertEqual([row['activity'] for row in prior_growth],['housework'])
         self.draft_world_share(first, '碗洗完了，我宣布今天这双手可以下班了。')
         await self.tick()
         self.send.assert_awaited_once()
@@ -145,7 +149,7 @@ class SpontaneousShareFrequency(unittest.IsolatedAsyncioTestCase):
         fish.store = type(fish.store)(fish.store.path, self.now)
         self.world_event(fish, 'done', '洗碗：碗筷都洗干净了，手还是湿的')
         self.assertEqual(self.engine.world_candidates(), [first])
-        self.assertEqual(fish.growth_world_actions()['actions'], [])
+        self.assertEqual(fish.growth_world_actions()['actions'], prior_growth)
         self.now += 120
         self.world_event(fish, 'done', '在门口试骑一辆新车结束了')
         second, = [s async for s in self.engine.candidates()]
@@ -162,6 +166,19 @@ class SpontaneousShareFrequency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.send.await_count, 3)
         self.now += 86400
         self.assertEqual(self.engine.world_candidates(), [])
+
+    async def test_two_real_completions_and_a_legacy_attempt(self):
+        fish=self.bind_world()
+        self.world_event(fish,'done','洗碗：碗筷都洗干净了，手还是湿的')
+        first,=self.engine.world_candidates()
+        legacy=first['also_recorded_as'][0]
+        self.now+=120
+        self.world_event(fish,'done','洗碗：碗筷都洗干净了，手还是湿的')
+        second,original=self.engine.world_candidates()
+        self.assertEqual(original,first)
+        self.assertNotEqual(second['id'],first['id'])
+        with patch.object(self.store,'used',side_effect=lambda *keys:legacy in keys):
+            self.assertEqual([row async for row in self.engine.candidates()],[second])
 
     async def test_world_share_rechecks_binding_and_respects_quiet_or_already_shared_time(self):
         fish = self.bind_world()

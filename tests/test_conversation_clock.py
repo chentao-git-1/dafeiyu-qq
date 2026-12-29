@@ -1,4 +1,5 @@
 """QQ source times, delayed replies and calendar references through the native request hooks."""
+import asyncio
 import copy
 from datetime import datetime
 import json
@@ -154,6 +155,80 @@ class ConversationClock(unittest.IsolatedAsyncioTestCase):
             e, _, clock = await self.turn([], text=text, flags=flags)
             self.assertEqual(clock, {})
             e.bot.call_action.assert_not_awaited()
+
+
+    def ordinary_request(self):
+        event=fixture.event('晚上好')
+        event.message_obj.raw_message.update(time=NOW,message_type='private')
+        contexts=[{'role':'user','content':'上一个话题'},{'role':'assistant','content':'回复'}]
+        req=fixture.ProviderRequest(prompt=event.message_str,system_prompt='trusted',contexts=contexts)
+        return event,req
+
+    async def test_clock_overlaps_growth_without_changing_contexts(self):
+        event,req=self.ordinary_request()
+        original=copy.deepcopy(req.contexts)
+        reading,growing=asyncio.Event(),asyncio.Event()
+        async def history(*args,**kwargs):
+            reading.set()
+            await asyncio.wait_for(growing.wait(),2)
+            return []
+        async def growth(turn):
+            growing.set()
+            await asyncio.wait_for(reading.wait(),2)
+            return {}
+        with patch.object(self.natural,'read_chat_history',side_effect=history) as reader,\
+                patch.object(self.plugin,'growth_enabled',return_value=True),\
+                patch.object(self.plugin,'growth_profile',side_effect=growth) as profile,\
+                patch.object(self.plugin,'own_activity',new_callable=AsyncMock) as activity:
+            await self.run_hooks(event,req)
+        reader.assert_awaited_once()
+        profile.assert_awaited_once()
+        activity.assert_not_awaited()
+        self.assertEqual(req.contexts,original)
+        evidence=event.get_extra('dafeiyu_dialogue_evidence')
+        self.assertIn('conversation_time',evidence['current_confirmed_facts'])
+
+    async def test_world_rebind_falls_back_to_serial_qq_clock(self):
+        event,req=self.ordinary_request()
+        binding=[None]
+        async def history(*args,**kwargs):
+            binding[0]=(event.unified_msg_origin,'replacement')
+            return []
+        with patch.object(dialogue,'binding_scope',side_effect=lambda *_:binding[0]),\
+                patch.object(self.natural,'read_chat_history',side_effect=history) as reader:
+            await self.run_hooks(event,req)
+        self.assertFalse(event.is_stopped())
+        self.assertEqual(reader.await_count,2)
+        self.assertIn('conversation_time',event.get_extra('dafeiyu_dialogue_evidence')['current_confirmed_facts'])
+
+    async def test_cancel_joins_clock_reader_without_publishing(self):
+        event,req=self.ordinary_request()
+        started,closed=asyncio.Event(),asyncio.Event()
+        async def history(*args,**kwargs):
+            started.set()
+            try:await asyncio.Event().wait()
+            finally:closed.set()
+        with patch.object(self.natural,'read_chat_history',side_effect=history):
+            task=asyncio.create_task(self.run_hooks(event,req))
+            await asyncio.wait_for(started.wait(),2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):await task
+        self.assertTrue(closed.is_set())
+        self.assertIsNone(event.get_extra('dafeiyu_clock_snapshot'))
+        self.assertIsNone(event.get_extra('dafeiyu_dialogue_evidence'))
+
+    async def test_privacy_change_while_reading_does_not_publish_previous_context(self):
+        event,req=self.ordinary_request()
+        async def history(*args,**kwargs):
+            with self.plugin.learning_store().db() as db:
+                db.execute('UPDATE context_privacy_clock SET epoch=epoch+1 WHERE id=1')
+            return []
+        with patch.object(self.natural,'read_chat_history',side_effect=history):
+            await self.run_hooks(event,req)
+        self.assertFalse(event.is_stopped())
+        self.assertIsNone(event.get_extra('dafeiyu_clock_snapshot'))
+        self.assertNotIn('conversation_time',event.get_extra('dafeiyu_dialogue_evidence')['current_confirmed_facts'])
+        self.assertNotEqual(event.get_extra('dafeiyu_context_epoch'),self.plugin.learning_store().context_epoch())
 
 
 if __name__ == '__main__':

@@ -46,6 +46,7 @@ class OrdinaryChat(unittest.IsolatedAsyncioTestCase):
                              ("在干嘛呢", "歇着呢，想赖一会儿。")]:
             with self.subTest(human=human):
                 event = f.event(human)
+                event.message_obj.raw_message["message_type"]="private"
                 fish = NS(config={}, store=NS(data={"binding": {"umo": event.unified_msg_origin, "group_id": "",
                           "sender_id": str(event.get_sender_id())}, "key_hash": "fixture", "talk_at": {"檀月#9104": 1}}))
                 registered = self.context.get_registered_star
@@ -67,9 +68,15 @@ class OrdinaryChat(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(response.completion_text, draft)
                     self.assertEqual(fetch.await_count, int(checkin))
                     if checkin:
+                        own_words="休息着呢，我想再赖一会儿。"
+                        author=AsyncMock(return_value=NS(completion_text=json.dumps({"parts":[own_words]})))
+                        req._dafeiyu_word_provider=NS(text_chat=author)
                         args = dict(messages=[dict(type="plain", text="我在电影院。"), dict(type="plain", text="你呢？")])
                         await self.plugin.review_tool_message(event, NS(name="send_message_to_user"), args)
-                        self.assertEqual([m["text"] for m in args["messages"]], ["我正在休息。", "你呢？"])
+                        self.assertEqual([m["text"] for m in args["messages"]], [own_words, "你呢？"])
+                        author.assert_awaited_once()
+                        self.assertIsNone(author.await_args.kwargs['func_tool'])
+                        self.assertIn("休息",json.loads(author.await_args.kwargs['prompt'])['事实组'][0]['依据'])
                         self.context.get_using_provider_async.return_value.text_chat.assert_not_awaited()
                         self.plugin.config.update(chat_model_verification=True, response_review="enforce")
                         free = "这颗脑袋今天决定放假，谁劝都没用。"
@@ -85,7 +92,10 @@ class OrdinaryChat(unittest.IsolatedAsyncioTestCase):
                             check.update(view=None, view_read=False, dirty=True)
                             fetch.return_value = verified.Verify.view(self, "面馆", "洗碗")
                             self.assertNotEqual(await fact_check.wording(self.plugin, event, free), free)
-                self.assertEqual(world.log, [])
+                self.assertEqual(world.log, [("world_now",{})] if checkin else [])
+                if checkin:
+                    self.assertEqual(self.plugin.review_stats['private_current_parallel'], 1)
+                    self.assertIsNone(event.get_extra('dafeiyu_direct_reads'))
                 event.send.assert_not_awaited()
 
 

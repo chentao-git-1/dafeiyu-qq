@@ -92,13 +92,13 @@ class Verify(unittest.IsolatedAsyncioTestCase):
     async def test_partial_results_timeout_and_peer_binding_are_not_negative_proof(self):
         self.tools.history.call.side_effect=TimeoutError()
         e,_=await self.request('今天青禾约你了吗？')
-        self.assertIn('查不到',await check.wording(self.plugin,e,'翻了，肯定没约。'))
+        self.assertIn('未能读取',await check.wording(self.plugin,e,'翻了，肯定没约。'))
         self.tools.history.call.side_effect=None
         self.tools.history.call.return_value=NS(content=[NS(type='text',text=HISTORY.replace('青禾#4242','青禾#4243'))],isError=False)
         e,_=await self.request('青禾回复了吗？');self.assertNotIn('地图柜旁边',await check.wording(self.plugin,e,'她回了。'))
         self.state['talk_at']['青禾#8080']=1
         n=self.tools.history.call.await_count;e,_=await self.request('青禾回消息了吗？')
-        self.assertIn('编号',await check.wording(self.plugin,e,'她还没回。'));self.assertEqual(n,self.tools.history.call.await_count)
+        self.assertIn('匹配到多人',await check.wording(self.plugin,e,'她还没回。'));self.assertEqual(n,self.tools.history.call.await_count)
         del self.state['talk_at']['青禾#8080']
         e,_=await self.request('青禾约你了吗？')
         self.state['key_hash']='another'
@@ -109,7 +109,7 @@ class Verify(unittest.IsolatedAsyncioTestCase):
         with patch.object(check,'current_route',route):
             e,req=await self.request('现在在干嘛呢')
             out=await check.wording(self.plugin,e,'刚把碗洗完，早上煎了两个荷包蛋配面包。')
-            self.assertIn('正在洗碗',out);self.assertIn('早上煎了两个荷包蛋',out);self.assertNotIn('把碗洗完',out)
+            self.assertRegex(out,'进行中.*洗碗');self.assertIn('早上煎了两个荷包蛋',out);self.assertNotIn('把碗洗完',out)
             self.assertEqual(route.await_count,1)
             route.return_value=self.view('潮汐生活超市','')
             e,_=await self.request('好呀')
@@ -119,7 +119,7 @@ class Verify(unittest.IsolatedAsyncioTestCase):
             route.return_value=self.view(task='做白米饭')
             e,_=await self.request('嗯嗯好')
             out=await check.wording(self.plugin,e,'我这锅拆开了还没上电，米也没淘。')
-            self.assertIn('正在做白米饭',out);self.assertNotIn('没淘',out)
+            self.assertRegex(out,'进行中.*做白米饭');self.assertNotIn('没淘',out)
             self.assertEqual(await check.wording(self.plugin,e,'饭还没好，我等会儿再去盛。'),'饭还没好，我等会儿再去盛。')
             e,_=await self.request('哈哈');n=route.await_count
             self.assertEqual(await check.wording(self.plugin,e,'你路上慢点呀。'),'你路上慢点呀。')
@@ -130,7 +130,7 @@ class Verify(unittest.IsolatedAsyncioTestCase):
         e,_=await self.request('自行车不是留在菜市场了吗？')
         with patch.object(check,'current_route',AsyncMock(return_value=self.view('家',''))):
             out=await check.wording(self.plugin,e,'刚才我说“正骑车去”是讲岔了，人这会儿在家。')
-        self.assertIn('09:02',out);self.assertIn('骑车到菜市场',out);self.assertIn('我在家',out);self.assertNotIn('讲岔了',out)
+        self.assertIn('09:02',out);self.assertIn('骑车到菜市场',out);self.assertRegex(out,'当前位置.*家');self.assertNotIn('讲岔了',out)
 
     async def test_unrelated_group_and_unbound_turns(self):
         for human in ('晚安','我跟你的聊天记录在吗','如果青禾约你去呢？','帮我约青禾去看书'):
@@ -148,7 +148,7 @@ class Verify(unittest.IsolatedAsyncioTestCase):
         self.tools.tools.append(lookup)
         before=self.tools.history.call.await_count
         event,_=await self.request('看看青禾的聊天记录吧',previous)
-        self.assertIn('编号',await check.wording(self.plugin,event,'跟她约好了。'))
+        self.assertIn('匹配到多人',await check.wording(self.plugin,event,'跟她约好了。'))
         lookup.call.assert_not_awaited()
         self.assertEqual(before,self.tools.history.call.await_count)
 
@@ -167,7 +167,7 @@ class Verify(unittest.IsolatedAsyncioTestCase):
         s=dict(id='4242',name='青禾',topic='reply',target=datetime.now(SHANGHAI).date(),context='')
         s['records']=[];check.accept_page(s,later,s['target']);check.accept_page(s,earlier,s['target'],older=True)
         out=peer.verified_wording(s,'她回了。')
-        self.assertIn('你先看',out);self.assertIn('还没看到',out)
+        self.assertIn('你先看',out);self.assertIn('未看到青禾后续答复',out)
 
     async def test_late_returned_state_and_other_people_or_future_plans(self):
         with patch.object(check,'current_route',AsyncMock(return_value=self.view('潮汐生活超市',''))) as route:

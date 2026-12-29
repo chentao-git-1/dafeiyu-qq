@@ -35,12 +35,14 @@ class PrivateStatus(unittest.IsolatedAsyncioTestCase):
             self.assertIn("灶边闲话",req.system_prompt)
             self.assertNotIn("until",req.system_prompt)
             self.assertEqual(await check.wording(self.plugin,event,"窝着看书呢。你忙完啦？"),"窝着看书呢。你忙完啦？")
-            self.assertEqual(await check.wording(self.plugin,event,"读《另一本书》呢。"),"我正在读《灶边闲话》。")
+            self.assertRegex(await check.wording(self.plugin,event,"读《另一本书》呢。"),"进行中.*读《灶边闲话》")
             event, req = await self.request("思思刚走。你现在在哪儿？")
             self.assertNotIn("灶边闲话",req.system_prompt)
             self.assertEqual(await check.wording(self.plugin,event,"在家呢，怎么啦？"),"在家呢，怎么啦？")
-            self.assertEqual(await check.wording(self.plugin,event,"在车站呢。"),"我在家。")
-            self.assertEqual(await check.wording(self.plugin,event,"在车站呢，你吃了吗？"),"我在家。你吃了吗？")
+            self.assertRegex(await check.wording(self.plugin,event,"在车站呢。"),"当前位置.*家")
+            out=await check.wording(self.plugin,event,"在车站呢，你吃了吗？")
+            self.assertRegex(out,"当前位置.*家.*你吃了吗？")
+            self.assertNotIn("车站",out)
             self.assertEqual(route.await_count,2)
 
     async def test_current_clock_only_for_a_timing_question(self):
@@ -55,7 +57,7 @@ class PrivateStatus(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await check.wording(self.plugin,event,accurate),accurate)
             event, _ = await self.request("你在干嘛呢？")
             out = await check.wording(self.plugin,event,"碗洗完了。你吃了吗？")
-            self.assertIn("正在洗碗",out)
+            self.assertRegex(out,"进行中.*洗碗")
             self.assertIn("你吃了吗",out)
             self.assertNotIn(deadline,out)
 
@@ -78,7 +80,7 @@ class PrivateStatus(unittest.IsolatedAsyncioTestCase):
         with patch.object(check,"current_route",AsyncMock(return_value=self.view("家","洗碗"))):
             event, _ = await self.request("饭好了吗？")
             out = await check.wording(self.plugin,event,"我在家洗碗，饭肯定好了。")
-            self.assertIn("还说不准",out)
+            self.assertRegex(out,"未核实.*做饭")
             event, _ = await self.request("碗洗完了吗？")
             out = await check.wording(self.plugin,event,"我正在洗碗呢。")
             self.assertEqual(out,"我正在洗碗呢。")
@@ -98,8 +100,8 @@ class PrivateStatus(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(route.await_count, 3)
             for wrong in ("我在车站歇着呢。", "刚买了电影票。", "我没有在休息。"):
                 self.assertNotIn(wrong, await check.wording(self.plugin, event, wrong + "\n你下班啦？"))
-            self.assertEqual(await check.wording(self.plugin, event, "我在电影院。想再赖一会儿。"),
-                             "我正在休息。想再赖一会儿。")
+            self.assertRegex(await check.wording(self.plugin, event, "我在电影院。想再赖一会儿。"),
+                             "进行中.*休息.*想再赖一会儿。")
             self.assertEqual(await check.wording(self.plugin, event, "歇着呢，刚买了电影票。"), "歇着呢。")
 
     async def test_idle_requires_a_current_view_and_does_not_invent_an_activity(self):
@@ -134,7 +136,7 @@ class PrivateStatus(unittest.IsolatedAsyncioTestCase):
         with patch.object(check, "current_route", AsyncMock(return_value=self.view("家", "洗碗"))) as route:
             event, _ = await self.request("你在干嘛呢？")
             self.assertEqual(await check.wording(self.plugin, event, "刷着碗呢。\n你下班啦？"), "刷着碗呢。\n你下班啦？")
-            self.assertEqual(await check.wording(self.plugin, event, "碗洗完了。\n你下班啦？"), "我正在洗碗。\n你下班啦？")
+            self.assertRegex(await check.wording(self.plugin, event, "碗洗完了。\n你下班啦？"), "进行中.*洗碗.*\n你下班啦？")
             route.return_value = self.view("家", "读《灶边闲话》")
             event, _ = await self.request("在做什么呢？")
             self.assertNotIn("另一本", await check.wording(self.plugin, event, "在翻书呢，读的是《另一本》。"))

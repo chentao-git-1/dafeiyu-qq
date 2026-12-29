@@ -221,6 +221,96 @@ class Outbound(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r['message_id'] for r in delivery.receipts(e)],['123'])
         self.assertEqual(store.status()['sent_today'],1)
 
+    async def test_fishworld_burst_then_short_question_keeps_every_confirmed_bubble(self):
+        from astrbot.api.event import MessageChain
+        from data.plugins.dafeiyu_runtime.reliability import ReplyReliability
+        from dafeiyu.runtime import share_receipts
+        wake, store = self.world_share('ferry')
+        turn = d.Turn(wake)
+        turn.calls['agent_runs'] = 1
+        bubbles = ['我算错时间了', '末班船走了', '我还在岛上', '今晚住民宿', '明早八点再坐船']
+        send = self.bot.call_action
+        send.side_effect = [{'data': {'message_id': mid}} for mid in (52, -4, 20, 3, 91)]
+        times = iter([NOW-298, NOW-296, NOW-293, NOW-290, NOW-288])
+        async def routed(event, chain):
+            at = next(times)
+            self.obj.store.clock = lambda: at
+            await self.send(chain.chain[0].text, uid=OWNER)
+        replies = ReplyReliability(routed)
+        token = d.CURRENT.set(turn)
+        try:
+            for text in bubbles:
+                self.assertTrue(await replies._send_direct(wake, MessageChain([Plain(text)])))
+        finally:
+            d.CURRENT.reset(token)
+        self.assertEqual(store.status()['sent_today'], 1)
+        self.assertEqual(len(share_receipts.find(self.obj.store.path, OWNER, ['world:ferry'])), 5)
+        human = event('什么！', uid=OWNER)
+        human.set_extra('dafeiyu_generation_contract', True)
+        old = [user('生日是哪天', NOW-1140), {'role': 'assistant', 'content': '生日还没记下。'}]
+        req = self.req(old.copy())
+        await self.obj.prepare(human, req)
+        await self.obj.prepare(human, req)
+        rows = human.get_extra('dafeiyu_confirmed_outgoing')
+        self.assertEqual([row['text'] for row in rows], bubbles)
+        expected = old + [dict(role='assistant', content=row['anchor']) for row in rows]
+        self.assertEqual(req.contexts, expected)
+        self.assertFalse(req.extra_user_content_parts)
+        messages = req.contexts + [user(human.message_str, NOW)]
+        self.assertEqual(o.project_history(messages, rows), messages)
+        self.assertTrue(all(text in o.reply_note(rows, human.message_str, []) for text in bubbles))
+        self.assertEqual(send.await_count, 5)
+        human.send.assert_not_awaited()
+
+    async def test_fishworld_tool_progress_ignores_unconfirmed_and_duplicate_sends(self):
+        from data.plugins.dafeiyu_runtime import delivery
+        from dafeiyu.runtime import share_receipts
+        wake, store = self.world_share('progress')
+        wake.set_extra('fishworld_confirmed_progress', True)
+        wake.set_extra('dafeiyu_world_tool_inflight', True)
+        turn = d.Turn(wake)
+        turn.calls['agent_runs'] = 1
+        self.bot.call_action.side_effect = [
+            {'message_id': 52}, {'message_id': 52}, {'status': 'failed', 'message_id': 44},
+            True, {'message_id': -4}, {'message_id': 53}]
+        self.obj.store.clock = lambda: NOW-15
+        token = d.CURRENT.set(turn)
+        world = delivery.WORLD_TURN.set(wake)
+        try:
+            for text in ('已经到了', '重复回执', '失败消息', '没拿到编号', '正在找路'):
+                await self.send(text, uid=OWNER)
+            wake.set_extra('dafeiyu_world_tool_inflight', False)
+            await self.send('普通同会话答复', uid=OWNER)
+        finally:
+            delivery.WORLD_TURN.reset(world)
+            d.CURRENT.reset(token)
+        req = self.req()
+        await self.obj.prepare(event('然后呢', uid=OWNER), req)
+        self.assertEqual([m['content'].splitlines()[-1] for m in req.contexts], ['已经到了', '正在找路'])
+        self.assertEqual(len(share_receipts.find(self.obj.store.path, OWNER, ['world:progress'])), 2)
+        self.assertEqual(store.status()['sent_today'], 1)
+
+    async def test_fishworld_share_respects_session_isolation_and_forgetting(self):
+        from data.plugins.dafeiyu_runtime import delivery
+        wake, _ = self.world_share('scope')
+        turn = d.Turn(wake)
+        turn.calls['agent_runs'] = 1
+        token = d.CURRENT.set(turn)
+        try:
+            await delivery.send_world(wake, 'world_share', lambda: self.send('岛上的夜景', uid=OWNER))
+        finally:
+            d.CURRENT.reset(token)
+        self.obj.store = o.OutboundStore(self.obj.store.path)
+        self.assertEqual(len(self.obj.store.recent(OWNER, 'native-one')), 1)
+        for e, req in [(event(uid=FRIEND), self.req()), (event(uid=OWNER), self.req(cid='switched')),
+                       (wake, self.req()), (event(uid=OWNER, group='7000000101'), self.req())]:
+            await self.obj.prepare(e, req)
+            self.assertFalse(req.contexts)
+            self.assertFalse(e.get_extra('dafeiyu_confirmed_outgoing'))
+        await self.obj.prepare(event('忘记所有聊天记录', uid=OWNER), self.req())
+        await delivery.send_world(wake, 'world_share', lambda: self.send('岛上的夜景', uid=OWNER))
+        self.assertFalse(self.obj.store.recent(OWNER, 'native-one'))
+
     async def test_metadata_failure_never_replays_or_changes_confirmed_send(self):
         await self.obj.observe_bot();original = self.obj.wrappers[0][1]
         with patch.object(self.obj.store, 'record', side_effect=OSError('synthetic')):

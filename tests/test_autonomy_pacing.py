@@ -81,6 +81,7 @@ class DrawingContinuity(unittest.IsolatedAsyncioTestCase):
         module=importlib.import_module('data.plugins.astrbot_plugin_dafeiyu_draw.main')
         with tempfile.TemporaryDirectory() as tmp:
             draw=module.DafeiyuDraw.__new__(module.DafeiyuDraw)
+            draw.context=NS(get_config=lambda *args: {})
             draw.config={'enabled':True,'api_key':'synthetic','cooldown_seconds':0};draw.lock=asyncio.Lock();draw.last={}
             draw.image_dir=Path(tmp)/'images';draw.image_dir.mkdir();draw.works=WorkHistory(draw.image_dir)
             draw._allowed=lambda event:True;draw._prune=lambda:None;draw.intent_context=NS(remember=lambda *args:None)

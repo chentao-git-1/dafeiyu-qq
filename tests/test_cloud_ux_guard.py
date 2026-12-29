@@ -177,27 +177,26 @@ class UXGuardTests(unittest.IsolatedAsyncioTestCase):
         self.context.get_using_provider_async.assert_not_awaited()
         event.send.assert_not_awaited()
 
-    async def test_fallback_is_delivered_once_and_excluded_from_history(self):
+    async def test_failed_generation_has_no_side_delivery_and_no_history_edit(self):
         event = Event()
-        fallback = "刚走神了一下，你再说一遍？"
-        response = SimpleNamespace(completion_text=fallback)
-        part = SimpleNamespace(type="text", text=fallback)
-        message = SimpleNamespace(role="assistant", content=[part], _no_save=False)
-        await self.guard.finish(event, SimpleNamespace(messages=[message]), response)
-        msg = event.send.await_args.args[0]
-        self.assertEqual(msg.chain, [fallback])
-        event.send.assert_awaited_once()
-        self.assertTrue(message._no_save)
-        self.assertEqual(response.completion_text, "")
-        self.assertFalse(self.guard._recent(event.unified_msg_origin))
+        event.set_extra("dafeiyu_generation_failure_kind", "format")
+        for text in ("", "这次没弄清你说的那段。"):
+            response = SimpleNamespace(completion_text=text)
+            part = SimpleNamespace(type="text", text=text)
+            message = SimpleNamespace(role="assistant", content=[part], _no_save=False)
+            await self.guard.finish(event, SimpleNamespace(messages=[message]), response)
+            event.send.assert_not_awaited()
+            self.assertFalse(message._no_save)
+            self.assertEqual(response.completion_text, text)
+            self.assertFalse(self.guard._recent(event.unified_msg_origin))
 
-    async def test_fallback_send_failure_retains_normal_delivery_path(self):
+    async def test_normal_words_have_no_exceptional_delivery_path(self):
         event = Event()
-        event.send.side_effect = OSError()
         original = "刚走神了一下，你再说一遍？"
         response = SimpleNamespace(completion_text=original)
         await self.guard.finish(event, None, response)
         self.assertEqual(response.completion_text, original)
+        event.send.assert_not_awaited()
 
     async def test_rewrite_updates_response_and_matching_assistant_message(self):
         event = Event()

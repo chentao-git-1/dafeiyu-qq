@@ -46,6 +46,7 @@ class PeerRig(ContinuityRig):
 
     async def base_event(self,peer="9101",text="有新消息",auto=True):
         e=native.Event(text,auto=auto)
+        if hasattr(self,"privacy_epoch"):e.set_extra("dafeiyu_context_epoch",self.privacy_epoch)
         if auto:e.set_extra("fishworld_peer_notifications",[dict(id="source",kind="message",**{"from":"栖墨#"+peer})] if peer else [])
         action.begin(self.plugin,e,{"text":text})
         mem=e.get_extra(action.KEY)["memory"]

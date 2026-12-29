@@ -46,6 +46,44 @@ def seed_works(root):
 
 
 class Persistence(unittest.TestCase):
+    def test_backlog_spreads_dates_and_preserves_private_slots_and_versions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now=[dt.datetime(2026,11,14,9,tzinfo=TZ).timestamp()]
+            store=GrowthStore(Path(tmp)/'growth.db',clock=lambda:now[0])
+            rows=observations(count=103,at=now[0]-104*86400)
+            store.reconcile(GLOBAL,rows)
+            first=store.claim(GLOBAL)
+            self.assertTrue(store.finish(first,proposal(first),True))
+            state=store.current(GLOBAL)
+            seen=set(first['packet']['new_evidence_ids'])
+            self.assertTrue(any(48<=int(r['episode'].split(':')[1])<=54
+                                for r in first['packet']['experiences']))
+            self.assertIsNone(store.claim(GLOBAL,catchup=True))
+            rel=relation(f.OWNER,f.ORIGIN)
+            store.reconcile(rel,observations(rel,f.OWNER,f.ORIGIN,at=now[0]-4*86400),f.OWNER,f.ORIGIN)
+            self.assertIsNone(store.claim(rel,catchup=True))
+            normal=store.claim(rel)
+            self.assertTrue(store.finish(normal,proposal(normal),True))
+            hold=dict(decision='hold',when='',tendency='',target_id='',counterweight='',evidence_ids=[],reason='')
+            for _ in range(3):
+                now[0]+=3601
+                batch=store.claim(GLOBAL,catchup=True)
+                ids=batch['packet']['new_evidence_ids']
+                self.assertLessEqual(len(batch['packet']['experiences']),32)
+                self.assertTrue(seen.isdisjoint(ids))
+                seen.update(ids)
+                self.assertFalse(store.finish(batch,hold,True))
+            self.assertEqual(len(seen),103)
+            self.assertEqual(store.current(GLOBAL),state)
+            counts=store.status()
+            self.assertEqual((counts['global_unreviewed'],counts['normal_attempts_today'],
+                              counts['catchup_attempts_today']),(0,2,3))
+            now[0]+=3601
+            store.reconcile(GLOBAL,rows+[dict(r,episode='more:'+r['episode']) for r in rows])
+            self.assertIsNone(store.claim(GLOBAL,catchup=True))
+            now[0]+=86400
+            self.assertIsNotNone(store.claim(GLOBAL))
+
     def test_gradual_change_persists_and_repeat_experiences_or_restart_do_not_create_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'growth.db';store=GrowthStore(path);rows=observations()
@@ -89,6 +127,43 @@ class Persistence(unittest.TestCase):
 
 
 class Policy(unittest.IsolatedAsyncioTestCase):
+    async def test_busy_foreground_yields_catchup_without_consuming_its_evidence(self):
+        from data.plugins.dafeiyu_dialogue.growth_lifecycle import GrowthLifecycle
+        with tempfile.TemporaryDirectory() as tmp:
+            now=[dt.datetime(2026,11,14,9,tzinfo=TZ).timestamp()]
+            store=GrowthStore(Path(tmp)/'growth.db',clock=lambda:now[0])
+            store.reconcile(GLOBAL,observations(count=103,at=now[0]-104*86400))
+            regular=store.claim(GLOBAL)
+            store.finish(regular,proposal(regular),True)
+            now[0]+=3601
+            before=store.status()['global_unreviewed']
+            app=GrowthLifecycle()
+            app.growth_enabled=lambda:True
+            app.growth_store=lambda:store
+            app.growth_lock=asyncio.Lock()
+            app.sync_growth=AsyncMock(return_value={})
+            app.natural=lambda:NS(actor_owner=lambda:f.OWNER)
+            app.review_stats={}
+            busy={'active':1}
+            runtime=NS(activated=True,star_cls=NS(replies=NS(stats=busy)))
+            app.context=NS(get_registered_star=lambda name:runtime if name=='dafeiyu_runtime' else None,
+                           get_using_provider_async=AsyncMock(return_value=object()))
+            async def slow(**options):
+                self.assertEqual(options['request_max_retries'],0)
+                busy['active']=1
+                await asyncio.Event().wait()
+            app.metered_provider=lambda *args:NS(text_chat=slow)
+            self.assertEqual(await app.review_growth(),0)
+            app.sync_growth.assert_not_awaited()
+            self.assertEqual(store.status()['catchup_attempts_today'],0)
+            busy['active']=0
+            await asyncio.wait_for(app.review_growth(),3)
+            self.assertEqual(store.status()['catchup_yielded_today'],1)
+            self.assertEqual(store.status()['global_unreviewed'],before)
+            self.assertIsNone(store.claim(GLOBAL,catchup=True))
+            now[0]+=3601
+            self.assertIsNotNone(store.claim(GLOBAL,catchup=True))
+
     async def test_forged_sources_and_large_or_unsafe_semantic_changes_never_apply(self):
         with tempfile.TemporaryDirectory() as tmp:
             store=GrowthStore(Path(tmp)/'growth.db');store.reconcile(GLOBAL,observations());claim=store.claim(GLOBAL)

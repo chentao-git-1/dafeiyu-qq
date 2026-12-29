@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import test_cognition as base
 from data.plugins.dafeiyu_companion.spontaneous_store import InitiativeStore,TZ
@@ -72,6 +72,39 @@ class AutonomousInitiative(unittest.TestCase):
 
 class NoActionDecision(unittest.IsolatedAsyncioTestCase):
     initiative_fixture=base.BackgroundExecution.initiative_fixture
+
+    async def test_private_thread_uses_only_current_visible_turns_and_recent_receipts(self):
+        from dafeiyu.initiative import continuity
+        from dafeiyu.dialogue.contracts import CatalogSnapshot,MemoryItem
+        from data.plugins.dafeiyu_companion.spontaneous import OWNER,SESSION
+        with tempfile.TemporaryDirectory() as tmp:
+            result=dict(candidate_id='',text='',source_quote='',reason='还在想',
+                        related_message_ids=[],activity_day='',reconsider_after_minutes=15)
+            model=AsyncMock(return_value=NS(completion_text=json.dumps(result)))
+            send=AsyncMock()
+            engine,_=await self.initiative_fixture(tmp,model,send)
+            now=engine.clock()
+            def pair(index,words,age,origin=SESSION,actor=OWNER):
+                body=json.dumps(dict(human=words,reply='我听着呢。'),ensure_ascii=False)
+                return MemoryItem('exchange:'+str(index),actor,origin,'session','exchange',body,
+                                  now-age,'confirmed_exchange')
+            rows=[pair(1,'已撤回的旧话',800),pair(2,'我明天有场面试',180),
+                  pair(3,'我有点紧张',90),pair(4,'别人的经历',60,'other','other')]
+            engine.semantic_controller().catalog=lambda:NS(read=lambda *_:CatalogSnapshot(tuple(rows),privacy_cutoff=now-600))
+            sent=(continuity.Said(now-9,'我刚想到一道好玩的题。','private_api'),
+                  continuity.Said(now-700,'已经撤回的分享','private_api'))
+            with patch.object(continuity,'recent',return_value=sent):
+                await engine.tick_semantic()
+            model.assert_awaited_once()
+            send.assert_not_awaited()
+            packet=json.loads(model.await_args.kwargs['prompt'])
+            view=packet['timing']['对话脉络']
+            self.assertEqual([r['记录'] for r in view['最近来回']],['exchange:3','exchange:2'])
+            self.assertIn('感受',view['最近来回'][0]['可能涉及'])
+            self.assertIn('打算',view['最近来回'][1]['可能涉及'])
+            self.assertEqual(view['最近已发'][0]['距今秒'],9)
+            self.assertNotIn('撤回',str(view))
+            self.assertNotIn('别人的经历',str(packet))
 
     async def test_model_chooses_wait_and_unchanged_context_does_not_cause_more_calls(self):
         with tempfile.TemporaryDirectory() as tmp:

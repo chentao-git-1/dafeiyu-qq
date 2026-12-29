@@ -23,7 +23,7 @@ from dafeiyu.life.planning import parse_choice
 from astrbot.core.agent.mcp_client import MCPTool
 from astrbot.core.message.components import Image
 from data.plugins.astrbot_plugin_dafeiyu_draw import main as adapter
-from data.plugins.astrbot_plugin_dafeiyu_draw.photo_reference import FACE_SHEET, VIEWS, photo_input
+from data.plugins.astrbot_plugin_dafeiyu_draw.photo_reference import FACE_SHEET, FILM_STYLE, VIEWS, photo_input
 from data.plugins.astrbot_plugin_fishworld.main import FishWorldPlugin
 from data.plugins.astrbot_plugin_qzone.core.editorial import EditorialPolicy
 from data.plugins.astrbot_plugin_qzone.core.post_images import prepare_post_images
@@ -284,7 +284,7 @@ class PhotoTool(unittest.IsolatedAsyncioTestCase):
             self.assertIn('从窗边看向临湾的街道', generate.await_args.args[1])
             self.assertIsNone(generate.await_args.kwargs['reference'])
             self.assertNotIn('蓝紫色长发的女孩', generate.await_args.args[1])
-            self.assertIn('二维动画插画',generate.await_args.args[1])
+            self.assertIn(FILM_STYLE,generate.await_args.args[1])
             self.assertEqual(result['presentation'],'story_photo');self.assertEqual(result['delivery'],'sent')
             self.assertTrue(result['generated']);self.assertFalse(result['physical_camera_used'])
             rows=draw.conversation_works(f.OWNER,f.ORIGIN)
@@ -302,8 +302,8 @@ class PhotoTool(unittest.IsolatedAsyncioTestCase):
                 third=json.loads(await draw.draw_tool(f.event('换成照片'),'拍下门口挂着的临湾标志','story_photo'))
             self.assertEqual([first['presentation'],second['presentation'],third['presentation']],['artwork','artwork','story_photo'])
             self.assertEqual(generate.await_count,3)
-            self.assertNotIn('二维动画插画',generate.await_args_list[1].args[1])
-            self.assertIn('二维动画插画',generate.await_args_list[2].args[1])
+            self.assertNotIn(FILM_STYLE,generate.await_args_list[1].args[1])
+            self.assertIn(FILM_STYLE,generate.await_args_list[2].args[1])
 
     async def test_unconfirmed_send_does_not_create_a_delivered_photo_memory(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -524,6 +524,10 @@ class WorldDiaryCover(unittest.IsolatedAsyncioTestCase):
         _, first = prompt.split('第1格', 1)
         first, second = first.split('第2格', 1)
         second, third = second.split('第3格', 1)
+        self.assertIn('冬季，上午', first)
+        self.assertIn('冬季，正午', second)
+        self.assertIn('冬季，夜晚', third)
+        self.assertNotIn('夜景', first)
         for panel, record, details, excluded in (
             (first, morning, ('白瓷杯', '赭石色工装外套'), ('紫色浮标', '纸鸢', '松绿色绒衣')),
             (second, harbor, ('紫色浮标', '镜头后'), ('白瓷杯', '纸鸢', '赭石色工装外套', '松绿色绒衣')),
@@ -743,6 +747,7 @@ class WorldDiaryCover(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(other, prompt)
 
     async def test_missing_face_sheet_blocks_only_an_explicit_likeness_request(self):
+        self.enterContext(patch.object(framing, 'STORY_REFERENCE', None))
         text = '我坐在陶坊里给白瓷杯画了一圈波纹。'
         await self.candidate(text, ['09:15  完成：坐在陶坊里给白瓷杯画了一圈波纹'])
         self.sheet.unlink()

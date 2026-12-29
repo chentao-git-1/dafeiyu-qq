@@ -16,6 +16,10 @@ class Event:
     unified_msg_origin = 'dafeiyu-qq:FriendMessage:7000000001'
     def __init__(self):
         self.values = {}
+        self.message_obj = NS(raw_message={'post_type':'message','message_type':'private'})
+        self.message_str = '给我看看你画的海边'
+    def is_stopped(self):
+        return False
     def get_extra(self, k, default=None):
         return self.values.get(k, default)
     def set_extra(self, k, v):
@@ -39,6 +43,8 @@ class Progress(unittest.IsolatedAsyncioTestCase):
     async def test_confirmed_before_media_and_failure_context(self):
         args = {'interim_text':'我先调个颜色'}
         await turn_progress.before(self.plugin,self.event,self.tool,args)
+        self.assertFalse(self.order)
+        await self.event.get_extra(turn_progress.DRAW_INTERIM)(self.event)
         self.order.append('tool failed')
         self.assertEqual(self.order,['我先调个颜色','tool failed'])
         self.assertEqual(args,{})
@@ -62,7 +68,8 @@ class Progress(unittest.IsolatedAsyncioTestCase):
 
     async def test_unconfirmed_text_never_becomes_history(self):
         self.plugin.context.get_registered_star=lambda _:NS(star_cls=NS(replies=NS(send_interim=AsyncMock(return_value=False))))
-        await turn_progress.before(self.plugin,self.event,self.tool,{'interim_text':'试试'})
+        await turn_progress.before(self.plugin,self.event,self.tool,{'interim_text':'我先调个颜色'})
+        await self.event.get_extra(turn_progress.DRAW_INTERIM)(self.event)
         self.assertEqual(turn_progress.project([],self.req),[])
 
     async def test_format_retries_stop_at_budget_and_zero_preserves_legacy(self):

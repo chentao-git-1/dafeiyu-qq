@@ -105,7 +105,7 @@ class OwnerReplyNudge(unittest.IsolatedAsyncioTestCase):
         if confirmed:
             event.set_extra("dafeiyu_confirmed_delivery", [{"kind":"reply","text":reply,"at":self.now}])
             if record_exchange:
-                self.exchanges.record(OWNER, fixture.ORIGIN, event.message_obj.message_id, human, reply)
+                self.exchanges.record(OWNER, fixture.ORIGIN, event.message_obj.message_id, human, reply, confirmed=True)
         await self.plugin.initiative_outgoing(event)
         return event
 
@@ -177,9 +177,9 @@ class OwnerReplyNudge(unittest.IsolatedAsyncioTestCase):
         stamp = self.now
         self.now += 1
         mid = event.message_obj.message_id
-        self.exchanges.record(OWNER, fixture.ORIGIN, mid, "我过一会要上车。", QUESTION)
+        self.exchanges.record(OWNER, fixture.ORIGIN, mid, "我过一会要上车。", QUESTION, confirmed=True)
         self.now += 1
-        self.exchanges.record(OWNER, fixture.ORIGIN, "other", "后来才说的私事。", "哦。")
+        self.exchanges.record(OWNER, fixture.ORIGIN, "other", "后来才说的私事。", "哦。", confirmed=True)
         question, recent = self.engine.review_input("chat:"+mid, stamp)
         self.assertEqual(question, QUESTION)
         self.assertEqual([item["爸爸原话"] for item in recent], ["我过一会要上车。"])
@@ -187,7 +187,7 @@ class OwnerReplyNudge(unittest.IsolatedAsyncioTestCase):
     async def test_unstructured_question_plans_only_then_sends_once_across_restarts(self):
         question = "还有五分钟关检票口，要我订刚才那一班车吗？"
         self.now -= 90
-        self.exchanges.record(OWNER, fixture.ORIGIN, "earlier", "下车后我要开会，手机会收起来。", "记得带车票。")
+        self.exchanges.record(OWNER, fixture.ORIGIN, "earlier", "下车后我要开会，手机会收起来。", "记得带车票。", confirmed=True)
         self.exchanges.record("90001234", "dafeiyu-qq:FriendMessage:90001234", "elsewhere", "旁人的计划", "好。")
         self.now += 90
         await self.exchange("我现在就在站台。", reply=question, record_exchange=True)
@@ -205,7 +205,10 @@ class OwnerReplyNudge(unittest.IsolatedAsyncioTestCase):
         await self.engine.tick()
         self.assertEqual(self.provider.text_chat.await_count, 1)
         self.now += 1
-        await asyncio.gather(self.engine.tick(), self.engine.tick())
+        with patch.object(self.fish, "record_reply_wait_mood", wraps=self.fish.record_reply_wait_mood) as mood:
+            await asyncio.gather(self.engine.tick(), self.engine.tick())
+            mood.assert_awaited_once()
+            self.assertEqual(mood.await_args.args[2:], (self.start, "委屈"))
         self.reopen()
         self.now += 8 * 86400
         await self.engine.tick()
@@ -434,15 +437,37 @@ class OwnerReplyNudge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.provider.text_chat.await_count, 2)
         self.context.send_message.assert_not_awaited()
 
+    async def test_failed_mood_write_never_repeats_an_acknowledged_message(self):
+        await self.exchange(after_minutes=1)
+        self.now += 60
+        with patch.object(self.fish, "record_reply_wait_mood", AsyncMock(side_effect=OSError)) as mood:
+            await self.engine.tick()
+            mood.assert_awaited_once()
+        self.reopen()
+        self.now += 3600
+        await self.engine.tick()
+        self.assertEqual(self.sends, [NUDGE])
+        self.assertIsNone(self.store.reply_wait_due())
+
+    async def test_matching_recent_send_suppresses_duplicate_and_mood(self):
+        await self.exchange()
+        self.provider.text_chat.side_effect = [model_decision("wait", minutes=9), SEND]
+        await self.engine.tick()
+        self.now += 9 * 60
+        self.assertTrue(self.outgoing.record(OWNER, NUDGE, {"data":{"message_id":7777}}))
+        await self.engine.tick()
+        self.context.send_message.assert_not_awaited()
+        self.assertFalse(self.fish.store.data.get("self_mood"))
+
     async def test_transport_without_a_new_receipt_never_retries_or_changes_mood(self):
         await self.exchange()
         self.provider.text_chat.side_effect = [model_decision("wait", minutes=9), SEND]
         await self.engine.tick()
         self.now += 9 * 60
-        # A matching message already existed in this second. It cannot acknowledge this send.
-        self.assertTrue(self.outgoing.record(OWNER, NUDGE, {"data":{"message_id":7777}}))
         self.acknowledge = False
-        await self.engine.tick()
+        # A matching old receipt cannot acknowledge the new transport attempt.
+        with patch.object(self.plugin.initiative_engine, "question_receipt", AsyncMock(return_value="7777")):
+            await self.engine.tick()
         self.reopen()
         self.now += 24 * 3600
         await self.engine.tick()

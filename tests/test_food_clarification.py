@@ -48,12 +48,14 @@ class FoodClarification(unittest.IsolatedAsyncioTestCase):
         e=native.Event('清炒青菜在冰箱里吗？')
         self.ledger.pending(self.ctx,e,self.put,self.args,self.at)
         self.ledger.observe(self.ctx,e,self.put,self.args,'[E_RULE] 清炒青菜已经在冰箱里了',True,self.at+1)
-        self.assertEqual(self.say(e.message_str,OLD,2),'清炒青菜在冰箱里。')
-        self.assertEqual(self.say(e.message_str,'我刚把清炒青菜又放进冰箱了。',2),'清炒青菜在冰箱里。')
+        for draft in (OLD,'我刚把清炒青菜又放进冰箱了。'):
+            result=self.say(e.message_str,draft,2)
+            self.assertRegex(result,r'冰箱现存.*清炒青菜')
+            self.assertNotIn('冰箱存入',result)
         self.assertFalse(self.ledger.current_acks(self.ctx,e,self.at+2))
         self.assertFalse(self.ledger.completed)
         self.fish.store.data['key_hash']='new-fish'
-        self.assertNotIn('在冰箱里。',self.say(e.message_str,OLD,2))
+        self.assertNotIn('冰箱现存',self.say(e.message_str,OLD,2))
 
     def put_dish(self, event, number, second, failed=False):
         args = {'id': 'fridge-dish-' + str(number)}
@@ -105,7 +107,8 @@ class FoodClarification(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.ledger._supports('stored','一份煎荷包蛋','',self.at+6))
         self.assertFalse(self.ledger._supports('stored','两份煎荷包蛋','',self.at+6))
         reply = self.say('冰箱里还剩几份？', '两份煎荷包蛋都在冰箱里。', 6)
-        self.assertRegex(reply,r'(?:一|1)份煎荷包蛋在冰箱里')
+        self.assertRegex(reply,r'冰箱现存.*(?:一|1)份煎荷包蛋')
+        self.assertNotIn('两份',reply)
         self.assertTrue(self.ledger._supports('store','两份煎荷包蛋','',self.at+6,past=True))
         self.ledger.observe(self.ctx,event,self.put,{'id':'eat-dish-102'},'好的，你开始吃煎荷包蛋，11:50 吃完。',False,self.at+7)
         self.assertFalse(self.ledger._supports('stored','荷包蛋','',self.at+8))

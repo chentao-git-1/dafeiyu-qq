@@ -51,7 +51,7 @@ class Followthrough(IntentRig, IsolatedAsyncioTestCase):
         for draft in ("你看，车和电瓶锁都到手了。 就是旧的自行车还没卖，我这就问老板收不收。",
                       "还没卖成，旧车应该还停在车行里。 我这就推去问老板，看能给多少贝。"):
             fixed = ledger.wording(self.plugin.context,human[0],draft,"旧车呢",self.clock)
-            self.assertIn("收了100贝",fixed)
+            self.assertRegex(fixed,"自行车.*已卖出.*收入 100 贝")
             self.assertNotIn("问老板",fixed)
             self.assertNotIn("还没卖",fixed)
         other_fish = "她的旧车还没卖。"

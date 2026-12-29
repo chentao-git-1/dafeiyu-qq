@@ -13,7 +13,7 @@ from data.plugins.dafeiyu_companion.social import SocialEngine
 
 class Switches(unittest.IsolatedAsyncioTestCase):
     def test_swearing_is_selected_at_assembly_for_private_and_every_group(self):
-        card=(Path(__file__).resolve().parents[1]/'persona/live.md').read_text()
+        card=(Path(__file__).resolve().parents[1]/'persona/live.md').read_text(encoding='utf-8')
         for p in (card,semantic_persona(card)):
             for mode,private,allow in [('off',True,False),('off',False,False),('private_only',True,True),
                                        ('private_only',False,False),('on',False,True)]:
@@ -41,7 +41,7 @@ class Switches(unittest.IsolatedAsyncioTestCase):
         engine=SocialEngine.__new__(SocialEngine)
         engine.plugin=NS(config={'qzone_dm_followup_enabled':False})
         engine.context=NS(send_message=AsyncMock())
-        self.assertIsNone(await engine.handle_comment(None,None,None))
+        self.assertIsNone(await engine.queue_followup(None,None))
         await engine.send({},0)
         await engine.tick()
         engine.context.send_message.assert_not_called()

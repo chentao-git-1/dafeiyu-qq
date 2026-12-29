@@ -157,7 +157,7 @@ class ChoiceHooks(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(e.get_extra('dafeiyu_generation_valid'))
         self.assertFalse(e.send.called)
 
-    async def test_transit_only_closes_without_an_extra_model_call_or_action(self):
+    async def test_transit_only_without_available_provider_never_fakes_a_closing(self):
         self.plugin.config.update(chat_model_verification=False,response_review='off')
         e,req=await self.ready('嗯嗯好')
         req._dafeiyu_settled_private=True
@@ -165,7 +165,7 @@ class ChoiceHooks(unittest.IsolatedAsyncioTestCase):
         self.context.get_using_provider_async.return_value=NS(text_chat=model)
         reply=NS(completion_text=base.envelope('我快到家了，换双鞋就出门。'),tools_call_name=[])
         await self.plugin.review_response(e,reply)
-        self.assertEqual(reply.completion_text,'嗯。')
+        self.assertEqual(reply.completion_text,'')
         model.assert_not_awaited()
         self.assertTrue(e.get_extra('dafeiyu_generation_valid'))
         self.assertFalse(e.get_extra('fishworld_plan_change') or e.send.called)

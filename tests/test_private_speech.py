@@ -3,6 +3,7 @@ import asyncio
 import time
 import unittest
 from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 import test_cognition as base
 import test_recent_dialogue_repair as receipts
@@ -28,7 +29,8 @@ class PrivateSpeech(unittest.IsolatedAsyncioTestCase):
     async def say(self, event, text, span, source='world_do'):
         claim = dict(kind='external_action', span=span, evidence_ids=['tool:'+source])
         result = NS(completion_text=base.envelope(text,claims=[claim]), tools_call_name=[])
-        await self.plugin.review_response(event,result)
+        with patch.object(self.plugin,'current_dialogue',return_value=self.plugin):
+            await self.plugin.review_response(event,result)
         self.assertTrue(event.get_extra('dafeiyu_generation_valid'))
         return result.completion_text
 
@@ -61,7 +63,7 @@ class PrivateSpeech(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('拿到确认',text)
         span='我把猪肉、鸡蛋和辣椒都放进冰箱了'
         reply=await self.plugin.grounded_wording(event,span+'。',final=True)
-        self.assertIn('猪肉和鸡蛋放进冰箱了',reply)
+        self.assertRegex(reply,'冰箱存入.*猪肉.*鸡蛋')
         self.assertNotIn('辣椒',reply)
         exaggerated='我把两份猪肉放进冰箱了。'
         self.assertNotEqual(await self.plugin.grounded_wording(event,exaggerated,final=True),exaggerated)
@@ -73,13 +75,17 @@ class PrivateSpeech(unittest.IsolatedAsyncioTestCase):
         await self.observe(event,'world_do',{'id':'eat-bread'},'好的，你开始吃面包，00:53 吃完。')
         span='这片面包我已经吃完了'
         reply=await self.say(event,span+'。你呢？',span)
-        self.assertEqual(reply,'面包吃上了。你呢？')
+        self.assertRegex(reply,'用餐.*面包.*开始吃.*你呢？')
+        self.assertNotIn('吃完',reply)
+        self.assertNotIn('⟦',reply)
 
     async def test_sleep_receipt_confirms_bedtime(self):
         event,_=await self.turn('去鱼世界床上睡觉')
         await self.observe(event,'world_do',{'id':'sleep'},'好的，你开始睡觉了。')
         span='我已经上床躺好了'
-        self.assertEqual(await self.say(event,span+'。晚安。',span),'我躺下睡了。晚安。')
+        reply=await self.say(event,span+'。晚安。',span)
+        self.assertRegex(reply,'睡眠.*开始睡觉.*晚安。')
+        self.assertNotIn('⟦',reply)
 
     async def test_offered_sleep_action_does_not_confirm_bedtime(self):
         other,_=await self.turn('准备睡了吗')
@@ -146,12 +152,26 @@ class WireProvider:
 
 
 class PrivateReasoningWire(unittest.IsolatedAsyncioTestCase):
+    async def test_expression_follows_the_provider_that_actually_succeeded(self):
+        from test_provider_rebind import primary_contexts
+        owner=contract.ProviderContracts()
+        self.addCleanup(owner.close)
+        fallback=WireProvider('deepseek','deepseek-flash',{})
+        self.assertTrue(owner.install(fallback))
+        contexts=primary_contexts()
+        contexts.request=NS(_dafeiyu_word_provider=object())
+        await fallback.text_chat(contexts=contexts)
+        self.assertIs(contexts.request._dafeiyu_word_provider,fallback)
+        await fallback.text_chat(contexts=[])
+        self.assertIs(contexts.request._dafeiyu_word_provider,fallback)
+
     async def test_scopes_and_provider_protocols(self):
         from test_provider_rebind import primary_contexts
         owner=contract.ProviderContracts()
         self.addCleanup(owner.close)
         for source,model,initial,switch in [
             ('aliyun-bailian','deepseek-v4.1-flash',{'enable_thinking':False},('enable_thinking',True)),
+            ('opendesign','deepseek-v4.1-flash-1214',{'thinking':{'type':'disabled'}},('thinking',{'type':'enabled'})),
             ('deepseek','deepseek-flash',{'thinking':{'type':'disabled'}},('thinking',{'type':'enabled'}))]:
             provider=WireProvider(source,model,initial)
             self.assertTrue(owner.install(provider))
@@ -166,7 +186,7 @@ class PrivateReasoningWire(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('reasoning_effort',nonprivate.wire)
                 self.assertEqual(nonprivate.wire[switch[0]],initial[switch[0]])
             self.assertEqual(provider.extra,initial)
-        self.assertEqual(owner.private_low_requests,2)
+        self.assertEqual(owner.private_low_requests,3)
 
 
 if __name__=='__main__':

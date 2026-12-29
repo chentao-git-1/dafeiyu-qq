@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 import test_cognition as base
 import test_fishworld_followthrough as native
-from data.plugins.dafeiyu_dialogue import fact_check, turn_audit, world_prefetch as pre
+from data.plugins.dafeiyu_dialogue import action_continuity, fact_check, personal_actions, turn_audit, world_prefetch as pre
 from data.plugins.dafeiyu_dialogue.prompt_cache import project_turn_data
 from data.plugins.dafeiyu_dialogue.main import Dialogue
 from data.plugins.dafeiyu_dialogue.world_activity import FLOW
@@ -95,6 +95,7 @@ class NativePrefetch(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
         self.app,self.fish,self.world=native.app(Path(tmp.name))
+        self.app.root=Path(tmp.name)
         self.event=native.Event("",auto=True)
         self.req=NS(func_tool=native.toolset(self.world),system_prompt="contract")
         self.audit=turn_audit.Turn("fixture")
@@ -169,6 +170,82 @@ class NativePrefetch(unittest.IsolatedAsyncioTestCase):
         await self.prefetch()
         self.assertFalse(self.world.log)
 
+    async def test_first_private_outfit_turn_has_the_complete_menu_and_can_act_immediately(self):
+        human = "听澜，去换件衣服吧"
+        self.event = native.Event(human)
+        self.req.contexts = []
+        self.event.set_extra("dafeiyu_current_world_detail", True)
+        action_continuity.begin(self.app, self.event, {"text":human})
+        raw = self.world.now().replace("衣柜（", "\n" + "景" * 5100 + "\n衣柜（")
+        self.world.now = lambda:raw
+        await self.prefetch()
+        await self.prefetch()
+        with patch.object(fact_check,"read",AsyncMock(side_effect=AssertionError("duplicate wardrobe lookup"))):
+            await fact_check.prepare(self.app,self.event,self.req,{"text":human})
+        self.assertEqual(self.world.log,[("world_now",{"full":True})])
+        self.assertTrue(self.event.get_extra(action_continuity.KEY)["menu"][2].full)
+        self.assertIn(native.GOLD,self.event.get_extra(fact_check.KEY)["personal"]["choices"])
+        wire=[{"role":"system","content":self.req.system_prompt},{"role":"user","content":"保留前文"},
+              {"role":"assistant","content":"前文回答"},{"role":"user","content":human}]
+        project_turn_data(wire,"contract")
+        self.assertEqual(wire[1]["content"],"保留前文")
+        self.assertIn('"full": true',wire[-1]["content"])
+        self.assertIn(json.dumps(raw[raw.index("衣柜（"):],ensure_ascii=False)[1:-1],wire[-1]["content"])
+        self.assertNotIn("景" * 100,wire[-1]["content"])
+        self.assertIn("穿着：",wire[-1]["content"])
+        await native.call(self.app,self.event,self.req,"world_update",{"outfit":native.GOLD})
+        self.assertEqual(self.world.log[-1],("world_update",{"outfit":native.GOLD}))
+        self.assertIsNone(pre.fresh_menu(self.app,self.event))
+        self.assertIsNone(pre.latest(self.app,self.event))
+
+    async def test_incomplete_wardrobe_keeps_native_fallback(self):
+        self.event = native.Event("去换件衣服")
+        self.world.now = lambda:overview()
+        await self.prefetch()
+        read = AsyncMock(side_effect=["",native.World().now()])
+        action = dict(kind="outfit",mode="act",target="衣服")
+        await personal_actions.prepare(self.app,self.event,{},action,None,read)
+        self.assertEqual([call.args[3] for call in read.await_args_list],["world_profile","world_now"])
+        self.assertIn(native.GOLD,action["choices"])
+
+    async def test_only_explicit_private_menu_requests_and_fresh_receipts(self):
+        for text in ("你去换身衣服吧", "换上今天新买的毛衣，拍一张给我看看", "看看你的衣柜",
+                     "你衣柜里都有哪些衣服", "查看鱼世界完整现状", "鱼世界现在都能做什么", "查看可用操作列表"):
+            self.event = native.Event(text)
+            self.req = NS(func_tool=native.toolset(self.world),system_prompt="")
+            self.world.log.clear()
+            await self.prefetch()
+            self.assertEqual(self.world.log,[("world_now",{"full":True})],text)
+        manual = {"after":"test-cursor"}
+        await native.call(self.app,self.event,self.req,"world_now",manual)
+        self.assertEqual(self.world.log[-1],("world_now",manual))
+        self.assertIsNone(pre.fresh_menu(self.app,self.event))
+        refreshed = pre.latest(self.app,self.event)
+        await self.prefetch()
+        self.assertNotIn("WORLD_PREFETCH",self.req.system_prompt)
+        self.assertIs(pre.latest(self.app,self.event),refreshed)
+        self.world.log.clear()
+        for text in ("我想换一套衣服", "昨天你换衣服了吗", "你换了毛衣", "你已经换上毛衣了吗", "我想看你的穿搭照",
+                     "先别换毛衣", "如果你换身衣服", "她说“换套衣服吧”", "你衣柜真好看", "看看今天的菜单",
+                     "你昨天穿什么", "发张照片", "给我画一张穿着毛衣的自拍", "去吧"):
+            self.event = native.Event(text)
+            await self.prefetch()
+            self.assertFalse(self.world.log,text)
+        self.event = native.Event("你现在穿什么")
+        self.req = NS(func_tool=native.toolset(self.world),system_prompt="")
+        await self.prefetch()
+        await self.prefetch()
+        self.assertEqual(self.world.log,[("world_now",{})])
+        self.assertIn("穿着：",self.req.system_prompt)
+        self.assertNotIn("衣柜（",self.req.system_prompt)
+        self.assertEqual(self.req.system_prompt.count("BEGIN_DAFEIYU_WORLD_PREFETCH"),1)
+        self.event.set_extra("dafeiyu_context_epoch",99)
+        self.assertIsNone(pre.latest(self.app,self.event))
+        self.world.log.clear()
+        self.event = native.Event("去换件毛衣吧",auto=True)
+        await self.prefetch()
+        self.assertEqual(self.world.log,[("world_now",{})])
+
     async def test_stomach_answer_uses_only_the_bound_fish_body_line(self):
         question = "你自己检查一下，你肚子不是不舒服吗？"
         self.event = native.Event(question)
@@ -176,7 +253,7 @@ class NativePrefetch(unittest.IsolatedAsyncioTestCase):
         await self.prefetch()
         false_claim = "我刚翻了自己现在的状态，肚子一点没闹。"
         actual = await fact_check.wording(self.app, self.event, false_claim)
-        self.assertIn("说不准", actual)
+        self.assertIn("是否舒服未核实", actual)
         self.assertIn("有点饱", actual)
         self.assertNotIn("肚子疼", actual)
         self.event = native.Event(question)
@@ -186,7 +263,7 @@ class NativePrefetch(unittest.IsolatedAsyncioTestCase):
         self.event = native.Event(question)
         self.world.fails.add("world_now")
         await self.prefetch()
-        self.assertIn("没查到", await fact_check.wording(self.app, self.event, false_claim))
+        self.assertIn("无当前观察", await fact_check.wording(self.app, self.event, false_claim))
 
     async def test_direct_inventory_read_without_state_header_preserves_its_evidence(self):
         tool=self.req.func_tool.get_tool("world_now")

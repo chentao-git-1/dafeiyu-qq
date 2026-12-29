@@ -174,9 +174,9 @@ class DirectDrawing(unittest.IsolatedAsyncioTestCase):
         drawing = self.drawing();event = drawing_fixture.event('画一张图')
         with patch.object(d, 'generate', new=AsyncMock()) as call:
             async with drawing.lock:
-                self.assertIn('这次没有开始生成', await drawing._draw(event, '一只蓝鲸'))
+                self.assertIn('未开始生成，服务忙', await drawing._draw(event, '一只蓝鲸'))
             drawing.config['cooldown_seconds'] = 30;drawing.last[event.unified_msg_origin] = time.monotonic()
-            self.assertIn('这次没有开始生成', await drawing._draw(event, '一只蓝鲸'))
+            self.assertIn('未开始生成，间隔未到', await drawing._draw(event, '一只蓝鲸'))
             call.assert_not_awaited();event.send.assert_not_awaited()
 
     async def test_terminal_drawing_does_not_replace_natural_model_wording(self):

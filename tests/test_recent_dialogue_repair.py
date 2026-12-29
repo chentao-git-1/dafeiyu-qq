@@ -258,10 +258,11 @@ class RecentDialogueRepair(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.completion_text,'本轮有图片已经发出了。');e.send.assert_not_awaited()
 
     async def test_numeric_diagnostics_preserve_delivery_and_content_failure_separately(self):
-        e=f.event('你好');e.set_extra('dafeiyu_confirmed_delivery',[dict(kind='reply',text=UNAVAILABLE)])
+        e=f.event('你好');visible='私密内容样例'
+        e.set_extra('dafeiyu_confirmed_delivery',[dict(kind='reply',text=visible)])
         e.set_extra('dafeiyu_generation_failure_kind','format');turn=diagnostics.Turn(e);turn.calls['agent_runs']=1
         row=diagnostics.clean_row(turn.finish(e));self.assertEqual(row['outcome'],'reply');self.assertEqual(row['content_status'],'unavailable')
-        self.assertEqual(row['generation_failure'],'format');self.assertNotIn(UNAVAILABLE,json.dumps(row,ensure_ascii=False))
+        self.assertEqual(row['generation_failure'],'format');self.assertNotIn(visible,json.dumps(row,ensure_ascii=False))
         e.set_extra('dafeiyu_generation_failure_kind',None);e.set_extra('dafeiyu_generation_valid',True);e.set_extra('dafeiyu_recovery_attempts',1)
         self.assertEqual(diagnostics.Turn(e).finish(e)['content_status'],'recovered')
 

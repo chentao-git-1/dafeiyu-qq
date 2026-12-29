@@ -96,6 +96,7 @@ class NativeDiary(unittest.IsolatedAsyncioTestCase):
 
     async def setup_turn(self,human='昨晚为什么那么写？',*,actor=None,wake=False,world='',init=True):
         yesterday=datetime.now(diary.TZ).date()-timedelta(days=1)
+        self.enterContext(patch.object(self.plugin,'current_dialogue',return_value=self.plugin))
         self.entry=write(self.root,yesterday.isoformat(),BODY)
         self.plugin.config.update(generation_contract=True,chat_model_verification=False,response_review='off',
                                   all_allowed_private=True)
@@ -161,7 +162,7 @@ class NativeDiary(unittest.IsolatedAsyncioTestCase):
 
     async def test_native_reader_uses_original_when_format_fails_and_when_user_requests_full_text(self):
         for query,expected in [('昨天日记里怎么写漏这件事的？','记岔了'),('把昨天日记的全文读给我',BODY),
-                               ('你2030年3月2日那篇日记写了什么？','没翻到')]:
+                               ('你2030年3月2日那篇日记写了什么？','未找到匹配条目')]:
             e,req=await self.setup_turn(query)
             response=NS(completion_text='没有可验证的 JSON',tools_call_name=[])
             await self.plugin.review_response(e,response)
@@ -174,10 +175,10 @@ class NativeDiary(unittest.IsolatedAsyncioTestCase):
         e,req=await self.setup_turn('你昨晚的日记里那件事，实际上买了蛤蜊吗？')
         day=self.entry.stem;question=diary.purchase_question(e,e.message_str)
         self.assertIn(day,question);self.assertIn('当天',question)
-        for state,expected in [(None,'说不准'),(dict(date=day,read=True,items=['两份蛤蜊'],failed=[]),'两份蛤蜊')]:
+        for state,expected in [(None,'日记不足以证实是否购买'),(dict(date=day,read=True,items=['两份蛤蜊'],failed=[]),'两份蛤蜊')]:
             e.set_extra(diary.PURCHASE,state)
             answer=diary.reading_reply(e,e.message_str)
-            self.assertIn(expected,answer);self.assertIn('写的是',answer)
+            self.assertIn(expected,answer);self.assertRegex(answer,'「.*记岔了.*」')
             self.assertFalse(answer.startswith('买了') or answer.startswith('没买'))
 
     async def test_private_question_queries_the_real_tool_shape_with_only_the_diary_date(self):
@@ -223,7 +224,9 @@ class NativeDiary(unittest.IsolatedAsyncioTestCase):
         ans=NS(completion_text=base.envelope(bad),tools_call_name=[])
         await self.plugin.review_response(e,ans)
         self.assertNotIn('前天',ans.completion_text)
-        self.assertIn('我写的是',ans.completion_text)
+        day=datetime.fromisoformat(self.entry.stem)
+        self.assertIn(f'{day.month}月{day.day}日',ans.completion_text)
+        self.assertRegex(ans.completion_text,'「.+」')
         note=diary.pages(e)[0]
         self.assertFalse(diary._misdated_summary(dict(note,text='昨天的事我还一直惦记着。'),bad))
 

@@ -30,7 +30,7 @@ class SpeechReceipts(TestCase):
         self.finish(result=action.local_note(PENDING))
         answer = self.say("好，"+CLAIM+"\n"+GO)
         self.assertNotIn(CLAIM, answer)
-        self.assertIn("没发出去", answer)
+        self.assertIn("发送没有成功", answer)
         self.assertIn(GO, answer)
         for untouched in ("我等会儿跟她说。", "我这就跟她说现在就走。", "我没跟她说过。", "昨天下午我跟她说过这件事。", "我刚跟你说现在就走。",
                           "她刚跟我说现在就走。", "以前，我跟她说了要早点回家。", "我跟她说过那天发生的事。", "我跟她说一声再出发。",
@@ -42,32 +42,32 @@ class SpeechReceipts(TestCase):
     def test_ambiguous_transport_and_mixed_outcomes(self):
         self.finish(result=action.local_note("这次邀请没有收到回执，可能已送出。"))
         self.finish(result=action.local_note(PENDING))
-        self.assertIn("不确定",self.say(CLAIM))
+        self.assertIn("送达情况不明",self.say(CLAIM))
         self.finish()
         self.assertEqual(self.say(CLAIM),CLAIM)
         self.turn["speech_receipts"].clear()
         self.finish(result=native.native.result("已说出。",True))
-        self.assertIn("不确定",self.say(CLAIM))
+        self.assertIn("送达情况不明",self.say(CLAIM))
         self.finish(result=native.native.result("[E_RULE] 已经不能这样做了",True))
-        self.assertIn("不确定",self.say(CLAIM))
+        self.assertIn("送达情况不明",self.say(CLAIM))
 
     def test_recipient_and_words_both_have_to_match(self):
         self.finish(result=action.local_note(PENDING))
         self.finish(name="阿澄#9999",words="现在就走。")
-        self.assertIn("没发出去",self.say(CLAIM))
+        self.assertIn("发送没有成功",self.say(CLAIM))
         confirmed = "我刚跟阿澄说现在就走。"
         self.assertEqual(self.say(confirmed),confirmed)
         confirmed = "我刚告诉阿澄现在就走。"
         self.assertEqual(self.say(confirmed),confirmed)
         self.finish(words="等吃完饭再走。",result=native.native.result("消息已送到。"))
-        self.assertIn("没发出去",self.say(CLAIM))
+        self.assertIn("发送没有成功",self.say(CLAIM))
         confirmed = "我刚跟她说等吃完饭再走。"
         self.assertEqual(self.say(confirmed),confirmed)
         confirmed = "我刚刚给她发消息说等吃完饭再走。"
         self.assertEqual(self.say(confirmed),confirmed)
         self.assertNotIn("陪她过夜",self.say("我刚跟她说要陪她过夜。"))
         self.finish(words="我不想现在就走。")
-        self.assertIn("没发出去",self.say(CLAIM))
+        self.assertIn("发送没有成功",self.say(CLAIM))
 
     def test_only_moves_and_previous_turns_do_not_prove_new_speech(self):
         self.finish()
@@ -84,18 +84,18 @@ class SpeechReceipts(TestCase):
         self.assertEqual(self.say("好，"+CLAIM+"\n"+GO),"好。\n"+GO)
         self.assertEqual(self.say(CLAIM+"\n"+GO),GO)
         self.turn["human"]="你跟她说现在就走了吗？"
-        self.assertIn("没发出去",self.say(CLAIM+"\n"+GO))
+        self.assertIn("发送没有成功",self.say(CLAIM+"\n"+GO))
         self.turn["human"]="你转告楠枝一声，再出发吧"
-        self.assertIn("没发出去",self.say(CLAIM+"\n"+GO))
+        self.assertIn("发送没有成功",self.say(CLAIM+"\n"+GO))
         self.turn["human"]="现在就去吧"
-        self.assertIn("没发出去",self.say(CLAIM))
+        self.assertIn("发送没有成功",self.say(CLAIM))
 
     def test_only_native_delivery_and_exact_id_are_positive(self):
         local = {"_meta":{action.LOCAL:True},"content":[{"type":"text","text":"已说出。"}]}
         self.finish(name="#9103",result=local)
-        self.assertIn("没发出去", self.say("我刚告诉楠枝现在就走。"))
+        self.assertIn("发送没有成功", self.say("我刚告诉楠枝现在就走。"))
         self.finish(name="#9103",result=native.native.result("好的。\n> 已说出。"))
-        self.assertIn("不确定",self.say(CLAIM))
+        self.assertIn("送达情况不明",self.say(CLAIM))
         self.finish(name="#9103",result=native.native.result("已说出。\n—— 现在 16:52 · 在东操场"))
         self.assertEqual(self.say(CLAIM), CLAIM)
 
@@ -104,7 +104,7 @@ class SpeechReceipts(TestCase):
         other=args.copy()
         speech.begin(self.turn,args);speech.begin(self.turn,other)
         speech.finish(self.turn,other,action.local_note(PENDING))
-        self.assertIn("不确定",self.say(CLAIM))
+        self.assertIn("送达情况不明",self.say(CLAIM))
         speech.finish(self.turn,args,native.native.result("消息已送到。"))
         self.assertEqual(self.say(CLAIM),CLAIM)
 
@@ -145,10 +145,10 @@ class Execution(IsolatedAsyncioTestCase):
         self.assertIn(GO,await fact_check.wording(self.plugin,event,text))
         msg={"messages":[{"type":"plain","text":CLAIM},{"type":"plain","text":"已经出发了。"}]}
         await self.plugin.review_tool_message(event,NS(name="send_message_to_user"),msg)
-        self.assertNotIn("刚跟她说",msg["messages"][0]["text"]);self.assertIn("没发出去",msg["messages"][0]["text"])
+        self.assertNotIn("刚跟她说",msg["messages"][0]["text"]);self.assertIn("发送没有成功",msg["messages"][0]["text"])
         response=NS(completion_text=native.base.envelope(CLAIM),tools_call_name=[])
         await self.plugin.review_response(event,response)
-        self.assertIn("没发出去",response.completion_text)
+        self.assertIn("发送没有成功",response.completion_text)
         self.assertEqual(world.calls,[]);event.send.assert_not_awaited()
 
 

@@ -91,22 +91,22 @@ class OwnerActions(IsolatedAsyncioTestCase):
         raw = self.overview(place="去健身房的路上（步行），09:05 到")
         with patch("data.plugins.dafeiyu_dialogue.world_outing.read_world",return_value=raw):
             _,_,answer = await self.owner("先等等")
-        self.assertIn("还显示",answer)
+        self.assertIn("暂不改道",answer)
         self.assertIn("去健身房的路上",answer)
         meal = self.overview(place="汉堡店",running="吃一份汉堡套餐（09:10 结束）",
                              menu="在这里能做（world_do）：\n· 停止进食 throw-bag")
         with patch("data.plugins.dafeiyu_dialogue.world_outing.read_world",return_value=meal):
             e,q,answer = await self.owner("别吃了")
-            self.assertIn("还显示这顿在吃",answer)
+            self.assertRegex(answer,"仍在吃.*停止进食未确认")
             self.assertTrue(action.is_local(await self.call(e,q,"world_go",place="street",by="walk")))
             next_event,_ = self.turn("你都吃撑了",auto=False)
             reply = await fact_check.wording(self.plugin,next_event,"那半个汉堡我已经放下了。")
-            self.assertIn("还显示这顿在吃",reply)
+            self.assertRegex(reply,"仍在吃.*停止进食未确认")
         self.assertEqual(self.world.calls,[])
 
     async def test_advertised_cancellation_checks_receipt_and_reads_again(self):
         meal = self.overview(running="吃汉堡",menu="在这里能做（world_do）：\n· 结束用餐 end-meal")
-        for after,expected in [(meal,"还显示这顿在吃"),(self.overview(),"这顿已经停了")]:
+        for after,expected in [(meal,"停止进食未确认"),(self.overview(),"已停止进食")]:
             self.world.do_result = "好的，你结束了用餐。"
             with patch("data.plugins.dafeiyu_dialogue.world_outing.read_world",side_effect=[meal,after]):
                 _,_,answer = await self.owner("不要再吃了")
@@ -149,7 +149,7 @@ class OwnerActions(IsolatedAsyncioTestCase):
         waiting = self.overview(place="在去湾口药房的路上（等出租车），09:05 到",
                                 menu="当前行程（world_do）：\n· 取消行程 cancel-trip")
         self.world.do_result = "好的，行程已取消。"
-        for after, expected in ((waiting, "等出租车"), (self.overview(), "这趟行程已经停了")):
+        for after, expected in ((waiting, "等出租车"), (self.overview(), "行程已停止")):
             with patch("data.plugins.dafeiyu_dialogue.world_outing.read_world", side_effect=[waiting, after]):
                 _, _, answer = await self.owner("直接取消，不去了")
             self.assertIn(expected, answer)
@@ -264,7 +264,7 @@ class OwnerActions(IsolatedAsyncioTestCase):
         stock=self.stock_transport(fail="bait-shrimp")
         _,_,answer=await self.owner("把竹竿、活虾饵和折叠钓凳放进储物柜")
         self.assertIn("1根竹竿",answer)
-        self.assertIn("还没确认",answer)
+        self.assertIn("存放未确认",answer)
         self.assertIn("活虾饵",answer)
         self.assertEqual(stock,{"rod-bamboo"})
         _,_,ask=await self.owner("那就放进储物柜")

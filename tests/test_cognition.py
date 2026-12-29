@@ -491,7 +491,7 @@ class SingleGeneration(unittest.IsolatedAsyncioTestCase):
         bad=NS(completion_text=envelope('已经恢复了。',[resumed],claims=[dict(kind='memory',span='不对齐',evidence_ids=[eid])]),tools_call_name=[])
         await self.plugin.review_response(later,bad);self.assertEqual(bad.completion_text,UNAVAILABLE)
         self.assertEqual(store.current(OWNER,ORIGIN)[0]['status'],'cancelled')
-        later.set_extra('dafeiyu_confirmed_delivery',[dict(kind='reply',text=UNAVAILABLE)])
+        later.set_extra('dafeiyu_confirmed_delivery',[dict(kind='reply',text='说的是这回的陶艺课呀。')])
         await self.plugin.commit_learning(later)
         self.assertEqual(store.current(OWNER,ORIGIN)[0]['status'],'planned')
 
@@ -543,7 +543,7 @@ class SingleGeneration(unittest.IsolatedAsyncioTestCase):
         await self.plugin.review_response(e,response);self.assertEqual(response.completion_text,UNAVAILABLE)
         await self.plugin.commit_learning(e);call.assert_not_awaited()
         self.assertEqual(store.current(OWNER,ORIGIN)[0]['status'],'planned')
-        e.set_extra('dafeiyu_confirmed_delivery',[dict(kind='reply',text=UNAVAILABLE)])
+        e.set_extra('dafeiyu_confirmed_delivery',[dict(kind='reply',text='听到了，是那次体验。')])
         await self.plugin.commit_learning(e);await self.plugin.commit_learning(e)
         call.assert_awaited_once();self.assertEqual(store.current(OWNER,ORIGIN)[0]['status'],'cancelled')
         self.assertEqual(store.current(OWNER,ORIGIN)[0]['evidence'],e.message_str)
@@ -768,7 +768,8 @@ class BackgroundExecution(unittest.IsolatedAsyncioTestCase):
                 json.dumps([dict(slot=0,at=now-60,until=now+1800)]),now-120))
         provider=NS(text_chat=generate)
         controller=NS(catalog=lambda:NS(read=lambda *args:CatalogSnapshot(())),metered_provider=lambda p,*args:p)
-        context=NS(get_using_provider_async=AsyncMock(return_value=provider),send_message=send)
+        context=NS(get_using_provider_async=AsyncMock(return_value=provider),send_message=send,
+                   get_registered_star=lambda name:None)
         plugin=NS(context=context,lock=asyncio.Lock(),state={},save=lambda:None)
         engine=InitiativeEngine(plugin,store,clock=lambda:now)
         engine.semantic_controller=lambda:controller;engine.allowed=lambda:True;engine.source_valid=AsyncMock(return_value=True)
@@ -783,7 +784,9 @@ class BackgroundExecution(unittest.IsolatedAsyncioTestCase):
                 entered.set();await release.wait()
                 return NS(completion_text=json.dumps(dict(candidate_id='life:today',text='透明的边缘真有意思。',source_quote='透明的边缘',reason='新的作品',related_message_ids=[],activity_day='2026-10-30')))
             send=AsyncMock(return_value=True);engine,store=await self.initiative_fixture(tmp,generate,send)
-            task=asyncio.create_task(engine.tick_semantic());await entered.wait();store.observe_incoming('real-human',engine.clock());release.set();await task
+            task=asyncio.create_task(engine.tick_semantic())
+            await asyncio.wait_for(entered.wait(),10)
+            store.observe_incoming('real-human',engine.clock());release.set();await task
             send.assert_not_awaited();await engine.tick_semantic();send.assert_not_awaited()
 
     async def test_unknown_send_is_not_automatically_repeated(self):
