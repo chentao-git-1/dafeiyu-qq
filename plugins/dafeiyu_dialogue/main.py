@@ -66,7 +66,7 @@ from . import owner_context
 from dafeiyu.initiative import continuity
 
 
-@register('dafeiyu_dialogue', 'Local', '自主表达、真实相处记忆与送达后学习', '0.11.75')
+@register('dafeiyu_dialogue', 'Local', '自主表达、真实相处记忆与送达后学习', '0.11.76')
 class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicSharing, RelationshipContext, Star):
     optional_world_share=True
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -1326,7 +1326,9 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
     async def status(self):
         relationship_state=await asyncio.to_thread(self.relationship_store().status) if self.relationship_enabled() else {}
         album=getattr(self,'memory_album',None)
-        return json_response({'version': '0.11.75', 'mode': self.config.get('mode', 'shadow'),
+        from .owner_window import policy_status
+        policy = policy_status(self)
+        return json_response({'version': '0.11.76', 'mode': self.config.get('mode', 'shadow'),
             'model_routes_ready':getattr(self,'model_routes_ready',False),
             'peer_portraits':self.peer_portraits.status() if getattr(self,'peer_portraits',None) else {},
             'home_dinner_roster':True,
@@ -1380,7 +1382,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
             'initial_interests_optional':True,
             'automatic_exchange_recall':False,
             'owner_memory':dict(scope='owner_private_only',enabled=self.feature('learning_v2') and self.config.get('generation_contract',True),
-                max_turns=120,days=180,daily_index=True,confirmed_only=True,versioned_sources=True,
+                max_turns=policy['max_turns'],window_policy=policy,days=180,daily_index=True,confirmed_only=True,versioned_sources=True,
                 confirmed_archive_retention='until_explicit_forgetting',archive_limit=None,
                 adaptive_window=True,archive_topics=True,index_errors=self.review_stats['private_index_refresh_failed'],
                 recall_turns=self.review_stats['private_recall_turns'],recall_rows=self.review_stats['private_recall_rows']),

@@ -132,6 +132,8 @@ def _log_usage(result, nonce, started, scope, *, repair=False, window=None, pref
             counts += f' close_skipped={prefix.close_skipped}'
     if window is not None and window.extended:
         counts += f" layout={getattr(window,'window_mode','normal')} retained_extra={getattr(window,'saved_turns',0)}"
+        if hasattr(window, 'wire_kept'):
+            counts += f" wire_kept={window.wire_kept} wire_items={window.wire_items} estimate={window.wire_tokens}"
     if savings := getattr(prefix, 'savings', None):
         counts += ''.join(f' {k}_chars_saved={savings.get(k,0)}' for k in ('example','menu','memory'))
         counts += f" reused_replies={savings.get('reused',0)}"
@@ -264,6 +266,9 @@ def constrain_payload(payload,allow_contract=False,allow_structured=False,saniti
     if allow_contract:
         prefix = WIRE_PREFIX.get()
         closing = bool(prefix and prefix.closing and world_wake)
+        window = getattr(private_request, '_dafeiyu_history_window', None)
+        if private_chat and cache_window and callable(getattr(window, 'fit', None)):
+            window.fit(payload, messages, closing=bool(prefix and prefix.closing))
         savings = {}
         savings['example'] = _project_examples(messages, world_wake=world_wake,
                                   cache_window=cache_window and (private_chat or world_wake),
@@ -629,7 +634,9 @@ class ProviderContracts:
                             return await super().process(messages, trusted_token_usage)
 
                     runner.request_context_manager = WindowedLocalContext(runner)
-                    runner.req._dafeiyu_history_window = window
+                    runner.req._dafeiyu_history_window = window  # default policy before scoping the route
+                from .owner_window import configure
+                configure(runner, owner)
                 return result
 
             original_steps=ToolLoopAgentRunner.step_until_done
@@ -938,6 +945,8 @@ class ProviderContracts:
                 if prefix and WIRE_SCOPE.get()[0]:
                     prefix.prepare(provider, payload, extra_body, bool(WIRE_SCOPE.get()[3]))
                     self.observe_prefix(prefix,provider,payload,bool(WIRE_SCOPE.get()[3]))
+                    if WIRE_SCOPE.get()[3] and callable(getattr(prefix.window, 'verify', None)):
+                        prefix.window.verify(payload, extra_body)
                 turn_audit.observe_payload(payload, extra_body)
             wrappers['_apply_provider_specific_request_overrides']=request_overrides
         stream=getattr(provider,'text_chat_stream',None)

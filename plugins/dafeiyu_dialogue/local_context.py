@@ -14,6 +14,9 @@ class LocalContext:
         # not the current messages' size, especially after trimming or a tool step.
         provider=self.runner.provider
         window=int(provider.provider_config.get('max_context_tokens') or 16384)
+        config=getattr(self.runner,'request_context_manager_config',None)
+        if getattr(config,'max_context_tokens',0)>0:
+            window=min(window,config.max_context_tokens)
         tools=getattr(self.runner.req.func_tool,'tools',[]) or []
         schema=json.dumps([dict(name=t.name,description=t.description,parameters=t.parameters) for t in tools],ensure_ascii=False,default=str)
         overhead=self.counter._estimate_tokens(schema)
