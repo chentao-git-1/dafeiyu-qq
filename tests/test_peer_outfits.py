@@ -105,3 +105,7 @@ class Frame(unittest.IsolatedAsyncioTestCase):
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("DELETE FROM scopes")
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM peer_visual_choices").fetchone()[0],0)
+
+
+if __name__ == "__main__":
+    unittest.main(argv=[__file__])
