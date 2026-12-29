@@ -33,6 +33,7 @@ class WorldGrowth(unittest.IsolatedAsyncioTestCase):
         self.broken = False
         self.life = None
         self.app = GrowthLifecycle()
+        self.app.root = self.root
         self.app._growth = self.store = GrowthStore(self.root / 'growth.db', clock=lambda: self.now)
         self.app.growth_enabled = lambda: True
         self.app.review_stats = {'personality_growth_evaluation_failed': 0}
@@ -122,6 +123,28 @@ class WorldGrowth(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result['tendencies'])
         self.assertEqual(sum(r['payload']['nature']=='noticed_public_wording'
                              for r in world_experiences(self.snapshot, self.now)), 1)
+
+    async def test_in_place_change_invalidates_cached_receipts_and_reuses_unchanged_reads(self):
+        with patch('data.plugins.dafeiyu_dialogue.growth_lifecycle.world_experiences',
+                   wraps=world_experiences) as collect:
+            await self.app.sync_growth()
+            self.assertEqual(collect.call_count, 1)
+            self.commit('出门前想读一会儿书')
+            self.actions[0]['id'] = identity('corrected receipt')
+            self.assertFalse((await self.app.growth_profile())['global']['tendencies'])
+            self.assertEqual(collect.call_count, 2)
+
+    async def test_still_bound_reader_with_missing_verification_only_hides(self):
+        await self.app.sync_growth()
+        self.commit('读完一页会停一下')
+        fish = self.star('astrbot_plugin_fishworld')
+        fish.star_cls.store = SimpleNamespace(data={'binding': {'umo': 'fixture'}})
+        fish.star_cls.growth_world_actions = lambda: None
+        with patch.object(self.app.context, 'get_registered_star',
+                          side_effect=lambda n: fish if n=='astrbot_plugin_fishworld' else self.star(n)):
+            self.assertFalse((await self.app.growth_profile())['global']['tendencies'])
+        self.assertEqual(len(self.store.current(GLOBAL)['tendencies']), 1)
+        self.assertEqual(len((await self.app.growth_profile())['global']['tendencies']), 1)
 
     async def test_unavailable_world_hides_its_tendency_and_unbinding_preserves_independent_life_growth(self):
         await self.app.sync_growth()

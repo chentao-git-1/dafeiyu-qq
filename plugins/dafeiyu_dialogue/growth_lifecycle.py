@@ -3,6 +3,7 @@
 Business rules live in dafeiyu; event registration remains in main.py.
 """
 import asyncio
+import copy
 import sqlite3
 import threading
 import time
@@ -32,13 +33,21 @@ class GrowthLifecycle:
             read = getattr(fish, 'growth_world_actions', None)
             if not callable(read):return None
             snapshot=read()
-            if snapshot is None:return None
+            if snapshot is None:
+                # A successful read of an unbound resident withdraws its evidence.
+                # Missing plugins, storage failures and a temporarily mismatched
+                # credential must only hide it until a trustworthy read succeeds.
+                state=getattr(getattr(fish,'store',None),'data',None)
+                if state and state.get('binding'):return None
+                self._growth_receipts=None
+                return []
             # Reading the signed view again still checks the live binding. Avoid grouping
             # hundreds of identical receipts three times during the same foreground turn.
             prior=getattr(self,'_growth_receipts',None)
             if prior and prior[0]==snapshot:return prior[1]
             rows=world_experiences(snapshot)
-            self._growth_receipts=(snapshot,rows)
+            # Readers can reuse their dictionaries and mutate nested lists.
+            self._growth_receipts=(copy.deepcopy(snapshot),rows)
             return rows
         except Exception as error:
             logger.warning('FishWorld growth evidence unavailable: %s', type(error).__name__)
