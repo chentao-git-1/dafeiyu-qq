@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#064c4c">
+<meta name="referrer" content="no-referrer">
+<title>海湾手账 · 全城工价</title>
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="board.css">
+<script src="board.js" defer></script>
+</head>
+<body>
+<svg class="sprites" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+<symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
+<symbol id="arrow" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+<symbol id="down" viewBox="0 0 24 24"><path d="m5 9 7 7 7-7"/></symbol>
+<symbol id="find" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.2"/><path d="m16 16 5 5"/></symbol>
+<symbol id="refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 0 0-14-4L3 9m0-5v5h5M4 14a8 8 0 0 0 14 4l3-3m0 5v-5h-5"/></symbol>
+<symbol id="timeIcon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+<symbol id="calc" viewBox="0 0 24 24"><rect x="4" y="2.5" width="16" height="19" rx="3"/><path d="M8 7h8M8 12h.2m3.8 0h.2m3.8 0h.2M8 16h.2m3.8 0h.2m3.8 0h.2"/></symbol>
+<symbol id="shop" viewBox="0 0 24 24"><path d="m3 10 2-6h14l2 6a3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0ZM5 13v7h14v-7m-9 7v-4h4v4"/></symbol>
+<symbol id="book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-1v14c4-1 7-1 10 1 3-2 6-2 10-1V5c-4-1-7-1-10 1Zm0 0v14"/></symbol>
+<symbol id="save" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+<symbol id="x" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></symbol>
+<symbol id="fish" viewBox="0 0 24 24"><path d="M2 6q6 2 7 6-1 4-7 6l1-6Zm6 6q7-11 14 0-7 11-14 0"/><path d="M17 11h.3"/></symbol>
+<symbol id="food" viewBox="0 0 24 24"><path d="M3 12h18a9 9 0 0 1-18 0Zm5 9h8M8 3c-2 2 2 3 0 5m5-6c-2 2 2 3 0 6m5-4c-2 2 2 2 0 4"/></symbol>
+<symbol id="fitness" viewBox="0 0 24 24"><path d="m7 17 10-10M2 14l8 8m4-20 8 8M5 11l8 8M11 5l8 8M3 15l3-3m3 9 3-3m0-12 3-3m3 9 3-3"/></symbol>
+<symbol id="leaf" viewBox="0 0 24 24"><path d="M7 18C2 12 5 5 21 3c0 14-6 19-14 15Zm-4 3 12-11"/></symbol>
+<symbol id="pin" viewBox="0 0 24 24"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/></symbol>
+<symbol id="shell" viewBox="0 0 24 24"><path d="M8 19 2 11C2 1 22 1 22 11l-6 8v2H8Zm0 0h8m-6 0L6 6m8 13 4-13m-6 13V4"/></symbol>
+</svg>
+<header class="mast">
+  <div class="wrap mast-in">
+    <a class="brand" href="#jobs"><img src="logo.svg" width="39" height="39" alt="">海湾手账</a>
+    <nav aria-label="导航">
+      <a href="#jobs" id="jobsLink" aria-current="page">全城工价</a>
+      <a href="#ledger" id="bookLink">听澜账本 <svg class="ico" id="padlock"><use href="#lock"/></svg></a>
+    </nav>
+    <div class="sync"><span id="status" role="status">正在读取报价</span><button class="icon" id="reload" title="检查最新数据" aria-label="检查最新数据"><svg class="ico"><use href="#refresh"/></svg></button></div>
+  </div>
+</header>
+<main class="wrap">
+  <noscript>请开启 JavaScript 查看实时工价和私人账本。</noscript>
+  <div class="hero">
+    <div class="hero-inner">
+      <div class="kicker"><svg class="ico"><use href="#pin"/></svg>鱼的世界 <span>/</span> 海湾城<span class="dot"></span><time id="localTime"></time></div>
+      <h1 id="title">全城零工价目表</h1>
+      <div id="stats" class="stats" aria-live="polite"></div>
+    </div>
+  </div>
+  <p id="notice" class="notice" role="status" hidden></p>
+  <section id="jobs">
+    <div class="grid">
+      <div class="panel listings">
+        <div class="control">
+          <h2>招工店铺 <span class="count" id="count">…</span></h2>
+          <label class="search"><svg class="ico"><use href="#find"/></svg><input type="search" id="keyword" placeholder="搜索店铺或区域" aria-label="搜索店铺或区域" maxlength="45"></label>
+          <button class="soft export" id="jobCsv"><svg class="ico"><use href="#save"/></svg>导出</button>
+        </div>
+        <div class="chips" id="regions" role="group" aria-label="选择区域"></div>
+        <div class="list-options">
+          <label class="switch"><input type="checkbox" id="available"><span></span>只看能上满一班</label>
+          <label class="time-field" title="预计到店时间（北京时间）"><svg class="ico"><use href="#timeIcon"/></svg>到店<input id="clock" type="time" aria-label="预计到店时间（北京时间）"></label>
+          <button id="resetClock" class="text" hidden>此刻</button>
+          <label class="sort"><select id="sort" aria-label="排序"><option value="desc">工资从高到低</option><option value="asc">工资从低到高</option><option value="next">最早能开工</option></select><svg class="ico"><use href="#down"/></svg></label>
+        </div>
+        <table class="jobs-table">
+          <thead><tr><th>店铺</th><th>区域</th><th>工作时段</th><th>基础工钱</th><th>全做完</th><th aria-label="试算"></th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <div class="empty" id="empty">正在查询各区工价…</div>
+        <p class="caption">绿点表示按所选时间到店能做满 60 分钟，剩余名额以店内为准。工价取自听澜看到的挂牌价，每 30 分钟按需更新。</p>
+      </div>
+      <aside>
+        <div id="calculator" class="panel calc" tabindex="-1">
+          <div class="calc-heading"><h2><svg class="ico"><use href="#calc"/></svg>班次试算</h2><button class="icon" id="closeCalc" aria-label="关闭试算"><svg class="ico"><use href="#x"/></svg></button></div>
+          <div class="chosen"><select id="shopChoice" aria-label="试算店铺"></select><svg class="ico"><use href="#down"/></svg></div>
+          <div id="openNote" class="minor"></div>
+          <div class="label-line">处理了几件活 <small>共 4 件</small></div>
+          <div class="steps" id="tasks" role="group" aria-label="已处理任务数量"></div>
+          <div class="inputs">
+            <label>小费（贝）<input id="tip" type="number" min="0" max="9999" step="1" inputmode="numeric" value="0"></label>
+            <label>往返车费（贝）<input id="fare" type="number" min="0" max="9999" step="1" inputmode="numeric" value="0"></label>
+          </div>
+          <div class="result" aria-live="polite">
+            <div>本班预计到手</div><div class="money"><span id="take">—</span> 贝</div>
+            <div id="math"></div>
+          </div>
+          <button id="resetCalc" class="text">重置试算</button>
+        </div>
+        <div class="panel tips">
+          <h3><svg class="ico"><use href="#book"/></svg>上班须知</h3>
+          <ul><li>每天最多 <b>4 班</b>，每班 60 分钟。</li><li>每件活有 10 分钟处理时间，4 件全处理加 <b>10 贝</b>。</li><li>漏一件扣 6 贝。早退按时长结算，试算仅适用于整班。</li></ul>
+        </div>
+      </aside>
+    </div>
+  </section>
+  <section id="private" hidden>
+    <div id="locked" class="panel lockbox">
+      <div class="seal"><svg class="ico"><use href="#lock"/></svg></div>
+      <h2>打开听澜的私人账本</h2>
+      <p>通过专属链接进入，或在这里输入访问码。</p>
+      <form id="login">
+        <input aria-label="私人访问码" type="password" placeholder="私人访问码" autocomplete="current-password" id="access" required maxlength="100">
+        <button class="primary" type="submit">打开账本</button>
+      </form>
+      <div role="alert" id="loginError"></div>
+    </div>
+    <div id="ledger" hidden>
+      <div class="ledger-head">
+        <div id="period" class="chips" role="group" aria-label="账本统计范围"></div>
+        <button class="text" id="logout"><svg class="ico"><use href="#lock"/></svg>退出账本</button>
+      </div>
+      <div id="overview" class="overview"></div>
+      <div class="grid">
+        <div class="panel lists">
+          <div class="ledger-tabs"><div id="types" role="group" aria-label="流水类型"></div><button id="ledgerCsv" class="soft export"><svg class="ico"><use href="#save"/></svg>导出</button></div>
+          <div id="history"></div>
+          <div class="pager" id="pager"></div>
+          <p class="caption" id="bookFoot"></p>
+        </div>
+        <aside id="insights"></aside>
+      </div>
+    </div>
+  </section>
+  <footer><span>海湾手账　·　非官方工具</span><span>数据取自 <a href="https://yuyuworld.com/help/api#mcp" rel="noreferrer" target="_blank">鱼的世界</a>　按北京时间结算</span></footer>
+</main>
+<div id="shade" hidden></div>
+<div role="status" id="toast" hidden></div>
+</body></html>

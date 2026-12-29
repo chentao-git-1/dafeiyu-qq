@@ -1,0 +1,15 @@
+[Unit]
+Description=Tinglan private room local data socket
+
+[Socket]
+ListenStream=/run/tinglan-room-bridge.sock
+Accept=yes
+SocketUser=root
+SocketGroup=tlroomweb
+SocketMode=0660
+MaxConnections=6
+Backlog=16
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,45 @@
+[Unit]
+Description=Tinglan private room single data request
+
+[Service]
+Type=exec
+User=root
+Group=root
+WorkingDirectory=/opt/tinglan-remote
+ExecStart=/usr/bin/python3 -I -B /opt/tinglan-remote/bridge.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+Environment=DOCKER_HOST=unix:///run/docker.sock DOCKER_CONFIG=/nonexistent
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=/root/workspace/napcat/astrbot/data
+BindReadOnlyPaths=-/root/backups/dafeiyu
+# Bookmarks use living.db and its journal. Other stores open read-only.
+ReadWritePaths=/root/workspace/napcat/astrbot/data/plugin_data/dafeiyu_dialogue
+ReadOnlyPaths=-/root/workspace/napcat/astrbot/data/plugin_data/dafeiyu_dialogue/learning.db
+ReadOnlyPaths=-/root/workspace/napcat/astrbot/data/plugin_data/dafeiyu_dialogue/personality_growth.db
+ReadWritePaths=-/root/workspace/napcat/astrbot/data/plugin_data/dafeiyu_natural_chat/interaction.db-shm
+ReadWritePaths=-/root/workspace/napcat/astrbot/data/plugin_data/astrbot_plugin_memory_system/memory_system.db-shm
+ReadWritePaths=-/root/workspace/napcat/astrbot/data/plugin_data/astrbot_plugin_dafeiyu_draw/works.db-shm
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0
+LimitNOFILE=128
+TasksMax=48
+MemoryMax=192M
+RuntimeMaxSec=35s
+TimeoutStopSec=3s

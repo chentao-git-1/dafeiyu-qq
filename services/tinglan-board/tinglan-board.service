@@ -1,0 +1,34 @@
+[Unit]
+Description=Tinglan Bay City jobs and private ledger
+After=network-online.target tinglan-source.service
+Wants=tinglan-source.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=tlboard
+WorkingDirectory=/opt/tinglan-board
+ExecStart=/usr/bin/python3 -B /opt/tinglan-board/web.py
+LoadCredential=digest:/etc/tinglan-board/digest
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+TasksMax=48
+MemoryMax=128M
+Restart=on-failure
+RestartSec=8
+
+[Install]
+WantedBy=multi-user.target

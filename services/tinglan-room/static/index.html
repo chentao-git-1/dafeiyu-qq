@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>听澜手记</title>
+<link rel="icon" href="./seal.svg"><link rel="stylesheet" href="./room.css">
+<link rel="stylesheet" href="./friends.css">
+<link rel="stylesheet" href="./bonds.css">
+<link rel="stylesheet" href="./kitchen.css">
+<script defer src="./kitchen.js"></script>
+<script defer src="./friends.js"></script>
+<script defer src="./bonds.js"></script>
+<script defer src="./room.js"></script>
+</head>
+<body>
+<a href="#content" class="skip">跳到内容</a>
+<div class="frame">
+<aside>
+<div class="brand"><img src="./seal.svg" alt="" width="42" height="42"><div>听澜手记<small>CHEN TINGLAN</small></div></div>
+<nav id="sections" aria-label="手记目录"></nav>
+<footer><span id="privacy"></span><button type="button" class="quiet" id="exit">退出</button></footer>
+</aside>
+<main id="content" tabindex="-1">
+<header><div><div class="date" id="date"></div><h1 id="headline">听澜的此刻</h1></div><div id="refresh-box"><span id="updated" aria-live="polite"></span><button class="button" type="button" id="refresh">刷新</button></div></header>
+<div id="view" aria-live="polite"><div class="loading">正在连接她的手记…</div></div>
+</main>
+</div>
+<dialog id="detail" aria-labelledby="detail-title"><div id="inside"></div><button type="button" id="dismiss" aria-label="关闭详情">×</button></dialog>
+<div id="notice" role="status" hidden></div>
+</body>
+</html>

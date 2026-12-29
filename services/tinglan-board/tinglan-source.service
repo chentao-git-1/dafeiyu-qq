@@ -1,0 +1,36 @@
+[Unit]
+Description=Tinglan read-only Fish World data projection
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=tlsource
+WorkingDirectory=/opt/tinglan-board
+ExecStart=/usr/bin/python3 -B /opt/tinglan-board/source.py
+LoadCredential=world:/etc/dafeiyu-world-notify/config.json
+StateDirectory=tinglan-source
+StateDirectoryMode=0700
+RuntimeDirectory=tinglan-source
+RuntimeDirectoryMode=0755
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+TasksMax=48
+MemoryMax=128M
+Restart=on-failure
+RestartSec=8
+
+[Install]
+WantedBy=multi-user.target
