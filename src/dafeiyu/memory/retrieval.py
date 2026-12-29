@@ -97,6 +97,8 @@ def rank(rows, query, now, terms, special, exclude=(), diagnostics=None):
             continue
         seen.add(signature)
         result.append({'at': row['at'], 'human': row['human'][:450], 'reply': row['reply'][:450]})
+        if row.get('observed'):
+            result[-1].update(human=row['human'],observed=row['observed'])
         if len(result) == 3:
             break
     if diagnostics is not None:

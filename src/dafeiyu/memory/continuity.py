@@ -15,13 +15,19 @@ DELAY=re.compile(r'^(?!.*(?:他|她|别人|朋友|老板|老师)).*(?:(?:怎么|
 LABEL=re.compile(r'QQ\s*([1-9]\d{4,11})(?:\s*[（(][^）)]{0,60}[）)])?\s*(?:被(?:爸爸|听澜|鲸鲸)?称(?:作|为)|(?:爸爸)?称(?:作|为)|叫作|叫)\s*[“「『"]?([^\s。.!！?？,，:：;；“”「」『』"（(]{1,16})')
 
 
-def verified_names(data_path, allowed=None):
+def verified_names(data_path, allowed=None, *, actor=None, origin=None):
     rows={qq:{'name':name,'source':'configured'} for qq,name in BASE_NAMES.items()}
     path=Path(data_path)/'plugin_data/astrbot_plugin_memory_system/memory_system.db'
     if path.exists():
         try:
             with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
-                memories=db.execute('SELECT id,content,merged_into FROM memories WHERE user_id=? ORDER BY id DESC LIMIT 1000',(OWNER,)).fetchall()
+                clause,params='',()
+                if actor is not None:
+                    from dafeiyu.dialogue.contracts import long_term_filter
+                    visible,params=long_term_filter(str(actor),origin,origin.split(':',1)[0],':GroupMessage:' in origin)
+                    clause=' AND '+visible
+                memories=db.execute('SELECT id,content,merged_into FROM memories WHERE user_id=?'+clause+
+                                    ' ORDER BY id DESC LIMIT 1000',(OWNER,*params)).fetchall()
             seen=set()
             historical={}
             for number,content,merged_into in memories:
@@ -45,6 +51,17 @@ def verified_names(data_path, allowed=None):
 
 
 def message_text(value):
+    if ((isinstance(value,str) and value.lstrip().startswith('[CQ:markdown,'))
+            or isinstance(value,list) and value and isinstance(value[0],dict) and value[0].get('type')=='markdown'):
+        from dafeiyu.runtime.qq_markdown import extract_markdown
+        from .qq_transcript import unsafe_for_prompt
+        parsed=extract_markdown(value)
+        if parsed:
+            content=parsed.text.strip()
+            if unsafe_for_prompt(content):
+                content=parsed.first.strip()
+                if unsafe_for_prompt(content):return ''
+            return content[:700]
     if isinstance(value,str):
         return re.sub(r'\[CQ:([^,\]]+)[^\]]*\]',lambda m:'['+m[1]+']',value)[:700]
     if not isinstance(value,list):return ''

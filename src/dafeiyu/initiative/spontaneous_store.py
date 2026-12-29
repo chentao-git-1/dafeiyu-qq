@@ -1,6 +1,7 @@
 """Durable model-led initiative decisions and reply gates; no transport here."""
 from contextlib import contextmanager
 import datetime as dt
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -12,7 +13,53 @@ from dafeiyu.runtime import share_receipts
 
 TZ=dt.timezone(dt.timedelta(hours=8))
 _LAST_LOCAL_TIMESTAMP = dt.datetime.max.replace(tzinfo=TZ, microsecond=0).timestamp()
-SELF_SHARE_KINDS = frozenset(('life', 'intention', 'world_activity'))
+SELF_SHARE_KINDS = frozenset(('life', 'intention', 'world_activity','album'))
+
+
+def initiative_signals(candidates, recent, journal, growth, day):
+    """Only independent events can advance the next model-chosen review.
+
+    Keep opaque identities and event times. An outgoing receipt, a different
+    ordering of the same material or a newly visible older memory is not news.
+    """
+    signals = {}
+
+    def add(kind, identity, at=None):
+        raw = json.dumps(identity, ensure_ascii=False, sort_keys=True).encode()
+        signals[kind + ':' + hashlib.sha256(raw).hexdigest()[:32]] = at
+
+    pages = {'living:' + str(r['id']) + ':' + str(r['revision']): r
+             for r in journal.get('pages', ()) if 'id' in r and 'revision' in r}
+    for row in candidates:
+        kind = row['kind']
+        if kind == 'album' or row.get('recollection'):
+            continue
+        source = row['id']
+        if source.startswith('living:memory-'):
+            add('anniversary', day, dt.datetime.fromisoformat(day).replace(tzinfo=TZ).timestamp())
+            continue
+        at = row.get('recorded_at', row.get('completed_at', row.get('updated')))
+        if source in pages:
+            page = pages[source]
+            at = max(page.get('updated') or 0, page.get('due') or 0)
+        add(kind, (source, row.get('version')), at)
+    for row in recent:
+        add('exchange', row['id'], row.get('recorded_at'))
+    for scope in ('global', 'with_current_person'):
+        profile = (growth or {}).get(scope) or {}
+        if profile.get('version'):
+            add('growth', (scope, profile['version']))
+    # Journal moments are ordered newest first. Observing the same location
+    # again does not turn the previous visit into a new experience.
+    latest = set()
+    for row in journal.get('moments', ()):
+        kind = row.get('kind')
+        if not kind or kind in latest:
+            continue
+        latest.add(kind)
+        identity = (kind, row.get('label')) if kind == 'visit' else (kind, row.get('source'), row.get('at'))
+        add('moment', identity, row.get('at'))
+    return signals
 
 
 def valid_reply_review_minutes(minutes, start=None):
@@ -94,8 +141,8 @@ class InitiativeStore:
 
     def _slot_ready(self,db,day,slot,now):
         if type(slot) is not int or slot<0 or day!=self.day(now):return False
-        # A decision from before the latest share's chosen return time is stale.
-        pause = self.get(db, 'share_pause') or {}
+        # Only restricted profiles tie new evaluations to the old sharing slot.
+        pause = {} if self.independent_topics else self.get(db, 'share_pause') or {}
         earliest = max(now - 120, pause.get('resume_at') or 0)
         row=db.execute('SELECT status,at FROM evaluations WHERE day=? AND slot=?',(day,slot)).fetchone()
         if row:return row['status'] in ('started','selected') and earliest<=row['at']<=now
@@ -110,7 +157,7 @@ class InitiativeStore:
             return (self.day(now),self._next_slot(db,self.day(now)))
     def _automatic_care_ready(self,db,now):
         owner = self.get(db, 'reply_last_incoming') or {}
-        return not self.get(db,'pending_at') and now >= owner.get('space_reconsider_at', 0)
+        return (self.independent_topics or not self.get(db,'pending_at')) and now >= owner.get('space_reconsider_at', 0)
 
     def _space_reconsider_at(self, db, received_at):
         minutes = self.get(db, 'last_model_reconsider_minutes')
@@ -127,6 +174,11 @@ class InitiativeStore:
     @staticmethod
     def _has_reply_wait(db):
         return db.execute('SELECT 1 FROM reply_waits WHERE current=1').fetchone() is not None
+
+    @property
+    def independent_topics(self):
+        """The companion's explicit permission also covers conversation-based shares."""
+        return self.config.get('allow_repeated_shares_without_reply') is True
 
     def _config_minutes(self, key):
         try:
@@ -159,14 +211,24 @@ class InitiativeStore:
         return last is not None and now < float(last) + gap_seconds
 
     def _eligible(self, db, now, *, sharing_again=None, allow_self_share=True):
-        if not contact_budget.available(db, now, self.config) or self._has_reply_wait(db):
+        if not contact_budget.available(db, now, self.config):
             return False
-        awaiting_reply = bool(self.get(db, 'pending_at'))
+        question = self._has_reply_wait(db)
+        if question and not self.independent_topics:
+            return False
+        awaiting_reply = bool(self.get(db, 'pending_at')) or question
         if sharing_again is not None and sharing_again is not awaiting_reply:
             return False
         owner = self.get(db, 'reply_last_incoming') or {}
-        if owner.get('needs_space') and (awaiting_reply or now < owner['space_reconsider_at']):
+        if owner.get('needs_space') and (now < owner['space_reconsider_at'] or
+                                         (awaiting_reply and not self.independent_topics)):
             return False
+        if self.independent_topics:
+            # Old pending_at and reply_waits survive upgrades. Only the original
+            # question's nudge uses the wait; an unrelated topic can proceed.
+            return not self._active_chat_quiet(db, now) and not db.execute(
+                "SELECT 1 FROM share_dispatches WHERE day IS NOT NULL AND outcome='pending' AND started>? LIMIT 1",
+                (now - contact_budget.LEASE_SECONDS,)).fetchone()
         if not awaiting_reply:
             return not self._active_chat_quiet(db, now)
         pause = self.get(db, 'share_pause')
@@ -174,7 +236,7 @@ class InitiativeStore:
                     and pause['resume_at'] is not None and now >= pause['resume_at'])
 
     def sharing_again_without_reply(self):
-        """Only an independent share about Tinglan herself is eligible in this state."""
+        """Tell the model when a previous message still has no owner response."""
         with self.connect() as db:
             db.execute('BEGIN')
             return self._eligible(db, self.clock(), sharing_again=True)
@@ -183,8 +245,11 @@ class InitiativeStore:
         with self.connect() as db:return self._eligible(db,self.clock())
     def epoch(self):
         with self.connect() as db:return self.get(db,'epoch')
-    def used(self,source):
-        with self.connect() as db:return db.execute('SELECT 1 FROM attempts WHERE source=?',(source,)).fetchone() is not None
+    def used(self,source,*aliases):
+        keys = (source, *aliases)
+        slots = ','.join('?' for _ in keys)
+        with self.connect() as db:
+            return db.execute(f'SELECT 1 FROM attempts WHERE source IN ({slots}) LIMIT 1',keys).fetchone() is not None
     def reserve(self,day,slot,source,kind,epoch,*,sharing_again=None):
         now=self.clock()
         with self.connect() as db:
@@ -195,7 +260,34 @@ class InitiativeStore:
             except sqlite3.IntegrityError:return False
         return True
 
-    def claim_evaluation(self,day,slot,epoch,context_key='',*,sharing_again=None):
+    def _consideration(self, db, signals, now):
+        """Compare new inputs inside the same transaction as the claim."""
+        owner = (self.get(db, 'reply_last_incoming') or {}).get('epoch', 0)
+        snapshot = dict(owner=owner, keys=sorted(signals))
+        last = self.get(db, 'last_evaluation_at')
+        prior = self.get(db, 'initiative_inputs_v1')
+        if not last or now >= self.get(db, 'next_evaluation_at'):
+            return snapshot, 'scheduled'
+        if not prior:
+            # Upgrade without waking the owner just because the key format changed.
+            incoming = self.get(db, 'reply_last_incoming') or {}
+            if owner and db.execute('SELECT 1 FROM incoming WHERE mid=? AND at>?',
+                                    (incoming.get('mid'), last)).fetchone():
+                return snapshot, 'incoming'
+        elif owner != prior['owner']:
+            return snapshot, 'incoming'
+        seen = set(prior['keys']) if prior else set()
+        for marker, at in signals.items():
+            if marker in seen:
+                continue
+            if ((at is None and prior) or
+                    (type(at) in (int, float) and last <= at <= now)):
+                return snapshot, marker.partition(':')[0]
+        if not prior:
+            self.set(db, 'initiative_inputs_v1', snapshot)
+        return snapshot, None
+
+    def claim_evaluation(self,day,slot,epoch,context_key='',*,sharing_again=None,signals=None):
         now=self.clock()
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -203,9 +295,19 @@ class InitiativeStore:
                     or not self._eligible(db, now, sharing_again=sharing_again)
                     or now-self.get(db,'last_evaluation_at')<60
                     or db.execute('SELECT 1 FROM attempts WHERE day=? AND slot=?',(day,slot)).fetchone()):return False
-            if context_key==self.get(db,'last_context_key') and now<self.get(db,'next_evaluation_at'):return False
+            if signals is not None:
+                snapshot,reason=self._consideration(db,signals,now)
+                if not reason:
+                    self.set(db,'last_consideration_check','waiting_for_choice')
+                    return False
+                context_key=hashlib.sha256(json.dumps(snapshot,sort_keys=True).encode()).hexdigest()
+            elif context_key==self.get(db,'last_context_key') and now<self.get(db,'next_evaluation_at'):return False
             if not db.execute('INSERT OR IGNORE INTO evaluations VALUES(?,?,?,?,?)',
                     (day,slot,epoch,'started',now)).rowcount:return False
+            if signals is not None:
+                self.set(db,'initiative_inputs_v1',snapshot)
+                self.set(db,'last_consideration_trigger',reason)
+                self.set(db,'last_consideration_check','evaluated')
             # An interrupted/failed call cannot become a model call on every scheduler tick.
             db.execute('INSERT INTO initiative_decisions VALUES(?,?,?,?)',(day,slot,context_key,now+3600))
             self.set(db,'last_evaluation_at',now);self.set(db,'last_context_key',context_key)
@@ -253,6 +355,10 @@ class InitiativeStore:
                     or not self._eligible(db,now,sharing_again=sharing_again,allow_self_share=row['kind'] in SELF_SHARE_KINDS)):return False
             if not contact_budget.reserve(db, f'ordinary:{day}:{slot}', now, self.config):
                 return False
+            if self.independent_topics:
+                # Invalidate concurrent drafts without relying on a global reply gate.
+                epoch += 1
+                self.set(db, 'epoch', epoch)
             if reply_mode is not None:
                 source = 'daily_chat' if row['kind'] in SELF_SHARE_KINDS else 'initiative_other'
                 previous = {k:self.get(db,k) for k in ('share_pause','pending_at','last_push')}
@@ -261,9 +367,12 @@ class InitiativeStore:
                            (f'ordinary:{day}:{slot}', source, now, day, slot, epoch, reply_mode, minutes,json.dumps(previous)))
             # Private discussion text stays in its source store, where forgetting can remove it.
             db.execute("UPDATE attempts SET status='sending',body=? WHERE day=? AND slot=?",(None if row['kind']=='conversation' else body,day,slot))
-            # Replace the previous permission before transport. Only this send's
-            # confirmed, reply-optional delivery can open the next consideration.
-            pause = dict(day=day, slot=slot, epoch=epoch, resume_at=None) if row['kind'] in SELF_SHARE_KINDS else 0
+            # The legacy timed continuation only applies to restricted profiles.
+            rearm = not self.independent_topics and (
+                self.config.get('allow_repeated_shares_without_reply', True) or not self.get(db, 'pending_at'))
+            pause = dict(day=day, slot=slot, epoch=epoch, resume_at=None) if (
+                row['kind'] in SELF_SHARE_KINDS and rearm
+            ) else 0
             self.set(db, 'share_pause', pause)
             self.set(db,'pending_at',now);self.set(db,'last_activity',now);self.set(db,'last_push',now)
         return True
@@ -301,8 +410,8 @@ class InitiativeStore:
 
     def track_world_send(self, key, source, budgeted):
         with self.connect() as db:
-            db.execute('INSERT OR IGNORE INTO share_dispatches(key,source,started,budgeted) VALUES(?,?,?,?)',
-                       (key, source, self.clock(), int(budgeted)))
+            return bool(db.execute('INSERT OR IGNORE INTO share_dispatches(key,source,started,budgeted) VALUES(?,?,?,?)',
+                                   (key, source, self.clock(), int(budgeted))).rowcount)
 
     def unconfirmed_share(self, key, *, failed=False):
         with self.connect() as db:
@@ -337,7 +446,7 @@ class InitiativeStore:
                 contact_budget.settle(db, key, sent_at, True)
             if row['day']:
                 db.execute("UPDATE attempts SET status='sent',error='' WHERE day=? AND slot=?", (row['day'],row['slot']))
-                if allow_followup and row['reply_mode'] == 'share':
+                if allow_followup and row['reply_mode'] == 'share' and not self.independent_topics:
                     self._confirm_share_pause(db,row['day'],row['slot'],row['epoch'],row['minutes'],sent_at)
                 elif allow_followup and row['reply_mode'] == 'question':
                     self._arm_reply_wait(db,'qq:'+str(mid),sent_at,row['epoch'])
@@ -517,9 +626,14 @@ class InitiativeStore:
                 'initiative_min_gap_minutes':facts['initiative_min_gap_minutes'],
                 'active_chat_quiet_minutes':self._config_minutes('active_chat_quiet_minutes'),
                 'world_share_min_gap_minutes':self._config_minutes('world_share_min_gap_minutes'),'attempts_today':attempted,
-                'awaiting_reply':bool(self.get(db,'pending_at')),'windows_beijing':[],
+                'independent_topics':self.independent_topics,
+                'awaiting_reply':self._has_reply_wait(db) if self.independent_topics else bool(self.get(db,'pending_at')),
+                'unanswered_outgoing':bool(self.get(db,'pending_at')),'windows_beijing':[],
                 'cooldown_minutes_range':None,'next_push_allowed_at':None,
                 'next_consideration_at':self.get(db,'next_evaluation_at'),'scheduler_poll_seconds':60,
+                'consideration_policy':'independent_inputs_v1',
+                'last_consideration_trigger':self.get(db,'last_consideration_trigger') or None,
+                'last_consideration_check':self.get(db,'last_consideration_check') or None,
                 'last_check_at':self.get(db,'last_check_at'),'last_skip_reason':self.get(db,'last_skip_reason'),'last_skip_at':self.get(db,'last_skip_at'),
                 'skip_count':self.get(db,'skip_count'),'last_error_type':self.get(db,'last_error_type'),
                 'last_error_at':self.get(db,'last_error_at'),'error_count':self.get(db,'error_count'),

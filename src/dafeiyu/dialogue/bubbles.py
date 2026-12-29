@@ -6,6 +6,7 @@ from itertools import pairwise
 OWNER_BUBBLES = 'dafeiyu_owner_text_bubbles'
 BUBBLE_PLAN = 'dafeiyu_owner_bubble_plan'
 INTERRUPTIBLE_TAIL = 'dafeiyu_interruptible_text_tail'
+PACEABLE_TAIL = 'dafeiyu_plain_text_bubbles'
 BLANK_LINE = re.compile(r"\r?\n(?:[ \t]*\r?\n)+")
 FORMATTED = re.compile(
     r"(?m)^(?:[ \t]*(?:\|[^\n]*\||[-*+][ \t]+|\d+[.)][ \t]+|\d+[、）]|"

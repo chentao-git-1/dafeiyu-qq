@@ -1,5 +1,6 @@
 """Private, restart-safe receipts and reservations for the fish's vehicle trades."""
 from contextlib import closing
+from dafeiyu.dialogue.free_expression import fact
 import hashlib
 import re
 import sqlite3
@@ -59,7 +60,7 @@ class TradeMemory:
             if prior and prior[0] == command:
                 if prior[3] == "pending":
                     if not new_order or prior[1] == occasion or ownership_at <= prior[2]:
-                        return "上次交易还没拿到确切回执，先核对鱼世界的库存和流水。"
+                        return "车辆交易状态=前笔未确认，需查库存和流水，未发起第二笔"
                 elif prior[1] == occasion or now - prior[2] < 86400 and not new_order:
                     return self.trade(prior).description() + "。这次没有重复交易。"
             self.write(db, (command,occasion,now,"pending",None,None))
@@ -118,7 +119,7 @@ class TradeMemory:
         skip_offer = False
         for part in parts:
             if pattern.fullmatch(part.strip()):
-                output.append("旧自行车已经卖了，收了"+str(latest[4])+"贝。")
+                output.append(fact("旧自行车交易",f"已卖出，收入 {latest[4]} 贝","自行车",latest[4],"贝",mode="已确认"))
                 skip_offer = True
             elif skip_offer and re.fullmatch(r"\s*我这就(?:推去|去)问老板[，,]看能给多少贝[。！]?",part):
                 skip_offer = False

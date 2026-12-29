@@ -1,5 +1,6 @@
 """Best-effort numeric telemetry. Never retain prompts, responses or credentials."""
 import asyncio
+import bisect
 import contextlib
 import contextvars
 import hashlib
@@ -14,13 +15,43 @@ from pathlib import Path
 
 KEY = 'dafeiyu_turn_diagnostics'
 CURRENT = contextvars.ContextVar('dafeiyu_diagnostic_turn', default=None)
-PHASES = {'preparation', 'session_wait', 'first_response', 'history', 'memory', 'schedule', 'agent', 'tools', 'vision', 'tts', 'send'}
+PHASES = {'preparation', 'merge_wait', 'follow_up_wait', 'session_wait', 'first_response',
+          'history', 'memory', 'schedule', 'agent', 'model', 'tools', 'vision', 'tts',
+          'bubble_gap', 'send', 'first_reply', 'history_bind', 'catalog', 'index'}
 METRICS = {'recall_candidates', 'recall_selected', 'recall_time_filter', 'recall_synonym_matches', 'schedule_selected', 'schedule_unavailable',
            'prompt_characters', 'context_messages', 'context_characters', 'extra_characters'}
-CALLS = {'agent_runs', 'reported_agent_runs', 'vision', 'tts', 'tools', 'tts_characters'}
+CALLS = {'agent_runs', 'reported_agent_runs', 'vision', 'tts', 'tools', 'tts_characters',
+         'model', 'bubble_accelerated'}
 OUTCOMES = {'reply', 'partial', 'timeout', 'delivery_failed', 'notice', 'no_reply', 'cancelled'}
 CONTENT_STATES={'untracked','accepted','recovered','unavailable'}
 GENERATION_STAGES={'format','source','learning','privacy','review','context'}
+TIMING_VERSION='0.4.18'
+BOUNDS_MS=(1,10,50,100,300,500,1000,2000,3000,5000,8000,10000,15000,20000,30000,60000,120_000)
+DAILY_COUNTERS={'turns','replies','timeouts','delivery_failed','partial','cancelled','model_calls','accelerated'}
+
+
+def _day(at):
+    return int((at+8*3600)//86400)
+
+
+def _valid_daily(rows, today):
+    """Only accept numeric aggregates for seven complete Beijing days plus today."""
+    if not isinstance(rows,dict):
+        return {}
+    daily={}
+    for key,record in rows.items():
+        match=re.fullmatch(r'(\d{1,6})/(?:private|group|world|other)/\d{1,3}\.\d{1,3}\.\d{1,3}',key)
+        if not match or not today-7 <= int(match[1]) <= today or not isinstance(record,dict):
+            continue
+        clean={}
+        for k,v in record.items():
+            if k in DAILY_COUNTERS and number(v):
+                clean[k]=v
+            if ((k in PHASES or k=='total') and isinstance(v,list) and len(v)==len(BOUNDS_MS)+3
+                    and all(number(n) for n in v)):
+                clean[k]=v[:]
+        if clean:daily[key]=clean
+    return daily
 
 
 def number(value):
@@ -49,7 +80,7 @@ def active(event=None):
 def phase(name, event=None, characters=None):
     turn = active(event)
     started = time.monotonic()
-    if turn and name in ('vision', 'tts'):
+    if turn and name in ('vision', 'tts', 'model'):
         turn.calls[name] = turn.calls.get(name, 0) + 1
         if name == 'tts' and number(characters):
             turn.calls['tts_characters'] = turn.calls.get('tts_characters', 0) + int(characters)
@@ -105,6 +136,8 @@ class Turn:
         self.session = hashlib.sha256(str(event.unified_msg_origin).encode()).hexdigest()[:16]
         mid = str(getattr(getattr(event, 'message_obj', None), 'message_id', ''))
         self.message_id = mid if re.fullmatch(r'-?\d{1,24}', mid) else ''
+        self.lane = ('world' if event.get_extra('fishworld_wake_id',None) else
+                     self.scope if self.message_id else 'other')
         self.phases, self.calls, self.failures, self.metrics = {}, {}, {}, {}
         self.usage = {'main': None, 'vision': None}
         self.agent_started = None
@@ -180,7 +213,7 @@ class Turn:
         content=('unavailable' if failure in GENERATION_STAGES else
             'recovered' if event.get_extra('dafeiyu_generation_valid',False) and attempts else
             'accepted' if event.get_extra('dafeiyu_generation_valid',False) else 'untracked')
-        return {'trace_id': self.trace_id, 'at': self.at, 'scope': self.scope, 'session_hash': self.session,
+        return {'trace_id': self.trace_id, 'at': self.at, 'scope': self.scope, 'lane': self.lane, 'session_hash': self.session,
                 'message_id': self.message_id, 'outcome': outcome, 'total_ms': round(max(0, now - self.started) * 1000, 2),
                 'content_status':content,'generation_failure':failure if failure in GENERATION_STAGES else None,'recovery_attempts':attempts,
                 'phases_ms': {k: round(v, 2) for k, v in self.phases.items()},
@@ -196,6 +229,7 @@ def clean_row(row):
     if row.get('scope') not in ('private', 'group') or not re.fullmatch(r'[a-f0-9]{16}', str(row.get('session_hash', ''))):
         return None
     result = {k: row[k] for k in ('trace_id', 'at', 'scope', 'session_hash', 'outcome', 'total_ms')}
+    result['lane']=row.get('lane') if row.get('lane') in ('private','group','world','other') else 'other'
     result['content_status']=row.get('content_status') if row.get('content_status') in CONTENT_STATES else 'untracked'
     result['generation_failure']=row.get('generation_failure') if row.get('generation_failure') in GENERATION_STAGES else None
     result['recovery_attempts']=1 if row.get('recovery_attempts')==1 else 0
@@ -213,11 +247,13 @@ class Journal:
     def __init__(self, path):
         self.path = Path(path)
         self.rows = deque(maxlen=200)
+        self.daily = {}
         self.io_failures = 0
         self.lock = asyncio.Lock()
         try:
-            if self.path.exists() and self.path.stat().st_size <= 512 * 1024:
+            if self.path.exists() and self.path.stat().st_size <= 2 * 1024 * 1024:
                 data = json.loads(self.path.read_text(encoding='utf-8'))
+                self.daily = _valid_daily(data.get('daily'),_day(time.time()))
                 for raw in data.get('turns', [])[-200:]:
                     row = clean_row(raw)
                     if row and time.time() - 7 * 86400 <= row['at'] <= time.time() + 60:
@@ -229,22 +265,56 @@ class Journal:
         row = clean_row(row)
         if row:
             self.rows.append(row)
+            key=f"{_day(row['at'])}/{row['lane']}/{TIMING_VERSION}"
+            stats=self.daily.setdefault(key,{})
+            for name,delta in (('turns',1),('replies',int(row['outcome']=='reply')),
+                               ('timeouts',int(row['outcome']=='timeout')),
+                               ('model_calls',row['calls'].get('model',0)),
+                               ('accelerated',row['calls'].get('bubble_accelerated',0))):
+                stats[name]=stats.get(name,0)+delta
+            if row['outcome'] in ('delivery_failed','partial','cancelled'):
+                stats[row['outcome']]=stats.get(row['outcome'],0)+1
+            for name,ms in dict(row['phases_ms'],total=row['total_ms']).items():
+                hist=stats.setdefault(name,[0]*(len(BOUNDS_MS)+3))
+                hist[0]=round(hist[0]+ms,2)
+                hist[1]=max(hist[1],ms)
+                hist[2+bisect.bisect_left(BOUNDS_MS,ms)]+=1
 
     def status(self):
         cutoff = time.time() - 7 * 86400
+        self.daily=_valid_daily(self.daily,_day(time.time()))
         self.rows = deque((r for r in self.rows if r['at'] >= cutoff), maxlen=200)
         return {'enabled': True, 'retained_turns': len(self.rows), 'retention_days': 7, 'max_turns': 200,
+                'daily':{time.strftime('%Y-%m-%d',time.gmtime(int(k.split('/')[0])*86400))+'/'+k.split('/',1)[1]:v
+                         for k,v in self.daily.items()},
+                'daily_schema':{'key':'Beijing day/lane/runtime','phases':'sum_ms, max_ms, bucket counts, overflow',
+                                'upper_ms':BOUNDS_MS},
                 'io_failures': self.io_failures, 'turns': list(self.rows)[-20:][::-1],
                 'coverage': 'main=core cumulative reported usage; vision=separate caption calls; TTS=characters, not tokens; no price estimate',
-                'timing': 'milliseconds; preparation includes session_wait/history/memory/schedule/vision; agent includes tools; first_response is first complete model response, not first token; phases overlap',
+                'timing': ('Milliseconds. preparation includes merge_wait, follow_up_wait, session_wait and context reads. '
+                           'follow_up_wait includes ticket resolution and activation in arrival order. '
+                           'model sums main provider calls. first_response includes any preceding tool rounds. '
+                           'first_reply runs from arrival to the first confirmed reply, excluding progress notices. '
+                           'bubble_gap counts actual waits between paced text segments. Phases overlap.'),
                 'persist_interval_seconds': 120, 'contains_chat_content': False}
 
     async def flush(self):
         async with self.lock:
             try:
                 self.status()  # Physically expire old rows even if nobody opens diagnostics.
-                payload = json.dumps({'turns': list(self.rows)}, ensure_ascii=True, allow_nan=False)
-                await asyncio.to_thread(self._write, payload)
+                payload = json.dumps({'turns': list(self.rows),'daily':self.daily}, ensure_ascii=True, allow_nan=False)
+                # Cancelling the await cannot stop an in-flight os.replace.
+                # Keep the lock until this write ends, even on repeated cancellation.
+                write = asyncio.get_running_loop().run_in_executor(None, self._write, payload)
+                try:
+                    await asyncio.shield(write)
+                except asyncio.CancelledError:
+                    while not write.done():
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await asyncio.wait((write,))
+                    if not write.cancelled() and write.exception() is not None:
+                        self.io_failures += 1
+                    raise
             except Exception:
                 self.io_failures += 1
 

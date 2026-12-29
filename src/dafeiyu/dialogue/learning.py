@@ -83,8 +83,16 @@ class LearningStore:
                 CREATE TABLE IF NOT EXISTS context_epochs(origin TEXT PRIMARY KEY,epoch INTEGER);
                 CREATE TABLE IF NOT EXISTS privacy_barriers(platform TEXT PRIMARY KEY,at REAL);
             ''')
+            # Existing private facts predate the opt-in public scope. Keep the
+            # original evidence, revision chain and timestamps intact.
+            db.execute("""UPDATE learned SET visibility='session'
+                          WHERE visibility='shared' AND origin='dafeiyu-qq:FriendMessage:'||owner
+                          AND EXISTS (SELECT 1 FROM learning_sources s WHERE s.id=learned.source_id
+                                      AND s.owner=learned.owner AND s.origin=learned.origin)""")
             from .relationships import SCHEMA
             db.executescript(SCHEMA)
+            from .continuity import SCHEMA as TOOL_SCHEMA
+            db.executescript(TOOL_SCHEMA)
         self.path.chmod(0o600)
 
     @contextmanager
@@ -130,16 +138,18 @@ class LearningStore:
 
     def current(self, owner, origin, include_events=True):
         with self.db() as db:
-            group=':GroupMessage:' in origin
             rows = db.execute("SELECT l.* FROM learned l JOIN learning_sources s ON s.id=l.source_id "
                 "WHERE l.owner=? AND l.status='current' AND s.revoked=0 AND "
-                "((?=0 AND l.visibility='shared' AND instr(l.origin,?)=1) OR l.origin=?) ORDER BY l.updated DESC LIMIT 200",
-                (owner,int(group),origin.split(':',1)[0]+':',origin)).fetchall()
+                "l.origin=? AND s.owner=l.owner AND s.origin=l.origin ORDER BY l.updated DESC LIMIT 200",
+                (owner,origin)).fetchall()
         return [self.view(dict(row)) for row in rows if include_events or row['kind'] == 'preference']
 
     @staticmethod
     def view(row):
-        return {k: row[k] for k in ('id', 'owner', 'origin', 'kind', 'version', 'visibility', 'updated', 'occurred_at')} | json.loads(row['payload'])
+        result=json.loads(row['payload']) | {k:row[k] for k in ('id','owner','origin','kind','version','visibility','updated','occurred_at')}
+        if result['visibility']=='shared':
+            result['visibility']='group' if ':GroupMessage:' in row['origin'] else 'session'
+        return result
 
     def apply_privacy(self, source, privacy, offered_ids):
         action = privacy['action']
@@ -159,11 +169,16 @@ class LearningStore:
             epoch = self._epoch(db, source['owner']) + 1
             db.execute('INSERT OR REPLACE INTO learning_meta VALUES(?,?)', (source['owner'], epoch))
             db.execute('UPDATE learning_sources SET revoked=1 WHERE id=?', (source['id'],))
+            db.execute('DELETE FROM dialogue_tools WHERE source_id=?',(source['id'],))
             if action == 'deny_turn':
                 return 0
+            if action=='forget_all':
+                db.execute('DELETE FROM dialogue_tools WHERE owner=?'+(' AND origin=?' if ':GroupMessage:' in source['origin'] else ''),
+                    (source['owner'],source['origin']) if ':GroupMessage:' in source['origin'] else (source['owner'],))
             # Legacy native histories lack source lineage; invalidate their disposable AI context.
             db.execute('UPDATE context_privacy_clock SET epoch=epoch+1 WHERE id=1')
-            db.execute('INSERT OR REPLACE INTO privacy_barriers VALUES(?,?)',(source['origin'].split(':',1)[0],self.clock()))
+            if action=='forget_all':
+                db.execute('INSERT OR REPLACE INTO privacy_barriers VALUES(?,?)',(source['origin'].split(':',1)[0],self.clock()))
             rows = db.execute('SELECT id,source_id FROM learned WHERE owner=?'+
                 (' AND origin=?' if ':GroupMessage:' in source['origin'] else ''),
                 (source['owner'],source['origin']) if ':GroupMessage:' in source['origin'] else (source['owner'],)).fetchall()
@@ -172,14 +187,16 @@ class LearningStore:
             for eid in ids:
                 sources.update(r[0] for r in db.execute('SELECT source_id FROM learned_versions WHERE entity_id=?',(eid,)))
             from .relationships import purge
-            unknown_lineage=any(not key.startswith(('learned:','relationship:')) for key in selected)
             relationship_removed=purge(db,source['owner'],source['origin'] if ':GroupMessage:' in source['origin'] else None,
-                None if action=='forget_all' or unknown_lineage else selected,sources)
+                None if action=='forget_all' else selected,sources)
             for eid in ids:
                 # Remove history and quoted evidence as well as the current projection.
                 db.execute('DELETE FROM learned_versions WHERE entity_id=?', (eid,))
                 db.execute('DELETE FROM learned WHERE id=?', (eid,))
-            db.execute('DELETE FROM learning_commits WHERE source_id IN (SELECT id FROM learning_sources WHERE owner=?)', (source['owner'],))
+            if action=='forget_all':
+                db.execute('DELETE FROM learning_commits WHERE source_id IN (SELECT id FROM learning_sources WHERE owner=?)', (source['owner'],))
+            else:
+                db.executemany('DELETE FROM learning_commits WHERE source_id=?',[(key,) for key in sources])
             return len(ids)+relationship_removed
 
     def context_epoch(self):
@@ -207,7 +224,7 @@ class LearningStore:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM learning_sources WHERE id=?', (source['id'],)).fetchone()
             if (not row or row['revoked'] or row['epoch'] != self._epoch(db, source['owner'])
-                    or row['human_hash'] != source['human_hash']):
+                    or any(row[k]!=source[k] for k in ('owner','origin','mid','epoch','human_hash'))):
                 return []
             if db.execute('SELECT 1 FROM learning_commits WHERE source_id=?', (source['id'],)).fetchone():
                 return []
@@ -217,10 +234,7 @@ class LearningStore:
                 if item['supersedes']:
                     old = db.execute('SELECT * FROM learned WHERE id=?', (item['supersedes'],)).fetchone()
                     expected = offered_versions.get(item['supersedes'])
-                    if (not old or old['owner'] != source['owner']
-                            or (old['origin']!=source['origin'] and (old['kind']=='preference'
-                                or ':GroupMessage:' in old['origin'] or ':GroupMessage:' in source['origin']
-                                or old['origin'].split(':',1)[0]!=source['origin'].split(':',1)[0]))
+                    if (not old or old['owner'] != source['owner'] or old['origin']!=source['origin']
                             or old['kind'] != item['kind'] or old['status'] != 'current'
                             or expected != item['expected_version'] or old['version'] != expected):
                         continue
@@ -232,7 +246,7 @@ class LearningStore:
                         continue
                     eid, version = 'learned:' + digest([source['id'], index])[:24], 1
                 payload = json.dumps({k: item[k] for k in ('summary', 'condition', 'evidence', 'status', 'event_day')}, ensure_ascii=False)
-                visibility = 'session' if item['kind'] == 'preference' else ('group' if ':GroupMessage:' in source['origin'] else 'shared')
+                visibility = 'group' if item['kind']!='preference' and ':GroupMessage:' in source['origin'] else 'session'
                 db.execute('INSERT OR REPLACE INTO learned VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                     (eid, source['owner'], source['origin'], item['kind'], payload, source['id'], version,
                      'current', visibility, self.clock(), item['event_day']))
@@ -250,22 +264,20 @@ class LearningStore:
         if not expected or len(expected)>50:raise ValueError('Select between 1 and 50 offered records')
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
-            platforms=set()
             learned_ids=[];relationship_ids=[];sources=set()
             for eid,version in expected.items():
                 table='relationship_notes' if eid.startswith('relationship:') else 'learned'
                 row=db.execute('SELECT owner,version,origin,source_id FROM '+table+' WHERE id=?',(eid,)).fetchone()
                 if not row or row['owner']!=owner or row['version']!=version:raise ValueError('Owned record changed')
-                platforms.add(row['origin'].split(':',1)[0])
                 if table=='learned':
                     learned_ids.append(eid);sources.add(row['source_id'])
                     sources.update(r[0] for r in db.execute('SELECT source_id FROM learned_versions WHERE entity_id=?',(eid,)))
                 else:relationship_ids.append(eid)
             db.execute('INSERT OR REPLACE INTO learning_meta VALUES(?,?)',(owner,self._epoch(db,owner)+1))
             db.execute('UPDATE context_privacy_clock SET epoch=epoch+1 WHERE id=1')
-            for platform in platforms:db.execute('INSERT OR REPLACE INTO privacy_barriers VALUES(?,?)',(platform,self.clock()))
             from .relationships import purge
             purge(db,owner,ids=relationship_ids,source_ids=sources)
+            db.executemany('DELETE FROM dialogue_tools WHERE source_id=?',[(key,) for key in sources])
             for eid in learned_ids:
                 db.execute('DELETE FROM learned_versions WHERE entity_id=?',(eid,))
                 db.execute('DELETE FROM learned WHERE id=?',(eid,))

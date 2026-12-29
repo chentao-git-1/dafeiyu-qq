@@ -3,8 +3,7 @@ from pathlib import Path
 
 
 PRESENTATIONS=('story_photo','artwork')
-_reference_path = Path(__file__).with_name('tinglan-reference.jpg')
-STORY_REFERENCE = _reference_path if _reference_path.is_file() else None
+STORY_REFERENCE = Path(__file__).with_name('tinglan-reference.jpg')
 PHOTO_POLICY=('听澜的日常照片取景于当时的鱼世界记录或本次指定的场景，回忆旧故事时沿用故事地点。'
     'story_photo可以自然视作听澜自己拍下的照片，以摄影者口吻聊取景和感受，不必每次解释成插画或强调生成。'
     '这不是固定台词，明确要求绘画、图表或设计稿时用artwork。'
@@ -24,11 +23,9 @@ def image_prompt(description, presentation):
     if presentation == 'artwork':
         return description
     if STORY_REFERENCE is None:
-        return (
-            '画一幅全新的二维动画插画，呈现陈听澜在本次场景里想记录的一刻。'
-            '用手绘线条、平面色块和柔和的明暗。听澜出镜时，保留蓝色长发和蓝白鲸尾。'
-            '按本次场景确定人物衣着、动作与构图。\n本次画面要求：' + description
-        )
+        return ('画一幅全新的二维动画插画，按本次场景确定人物动作、衣着和地点。'
+                '听澜出镜时保留蓝紫色长发和蓝白鲸尾。用手绘线条和有层次的光影。'
+                '\n本次画面要求：' + description)
     return (
         '画一幅全新的二维动画插画，呈现陈听澜在本次场景里想记录的一刻。'
         '参考图用来识别听澜，并参考它的手绘线条、平面色块、柔和透光的层次。'

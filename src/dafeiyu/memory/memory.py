@@ -7,9 +7,9 @@ class MemoryCoordinator:
         self.episodes = episodes
         self.exchanges = exchanges  # Lazy: an episode lookup need not open the exchange DB.
 
-    def relevant(self, text, style, assistant_tail):
+    def relevant(self, text, style, assistant_tail, *, origin):
         result = []
-        for row in self.episodes.search(limit=100):
+        for row in self.episodes.search(limit=100,origin=origin):
             if row['kind'] == 'joke' and (style == 'gentle' or row['topic'] in assistant_tail):
                 continue
             if row['topic'] in text and not forbidden(text):
@@ -18,8 +18,8 @@ class MemoryCoordinator:
                 break
         return result
 
-    def search(self, query, owner):
-        return [self.episodes.view(row) for row in self.episodes.search(str(query)[:80], owner, 5)]
+    def search(self, query, owner, *, origin):
+        return [self.episodes.view(row) for row in self.episodes.search(str(query)[:80],owner,5,origin=origin)]
 
     def forget_turn(self, actor, origin, text):
         return self.exchanges().observe_forgetting(actor, origin, text)
@@ -29,11 +29,13 @@ class MemoryCoordinator:
         kwargs = {'diagnostics': diagnostics} if diagnostics is not None else {}
         return self.exchanges().recall(actor, origin, text, exclude=exclude, **kwargs)
 
-    def forget_episode(self, actor, episode_id):
+    def forget_episode(self, actor, episode_id, *, origin):
         row = self.episodes.get(episode_id)
+        if not row or row['origin']!=origin:
+            raise ValueError('当前会话没有这条往事。')
         # Episodes retains its existing ownership checks before any other deletion.
         self.episodes.forget(actor, episode_id)
         if row:
-            self.exchanges().forget(actor, None, row['topic'])
+            self.exchanges().forget(actor, origin, row['topic'])
         with self.episodes.connect() as db:
             db.execute('DELETE FROM offers WHERE id=?', (episode_id,))

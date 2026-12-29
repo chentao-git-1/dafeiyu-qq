@@ -1,5 +1,6 @@
 """Resolve an owner's locker request against a complete, native inventory at home."""
 import re
+from dafeiyu.dialogue.free_expression import fact
 from dataclasses import dataclass
 
 from dafeiyu.dialogue.prompt_cache import previous_reply
@@ -34,7 +35,9 @@ def request(words, contexts, recent_offer, age):
         if age > 15:
             return None
         if nearby:
-            return ("confirmed", recent_offer[0]) if offer.endswith("都放进储物柜吗？") else ("names", "")
+            # The scope of the previous offer is data, independent of the phrasing.
+            whole=len(recent_offer)>2 and recent_offer[2]
+            return ("confirmed",recent_offer[0]) if whole else ("names","")
         if len(offer) <= 160 and OFFER.search(offer) and not re.search(r"如果|明天|别人|[“”「」]", offer):
             return ("offer", offer)
         return None
@@ -104,11 +107,11 @@ def selection(intent, carried):
         for old in words:
             current = carried.get(old.code)
             if current is None or current.count < old.count:
-                return [], f"刚对过清单，{old.name}的随身数量变了，这次先没放。"
+                return [],fact("储物柜",old.name+" 随身数量变了，未存放",old.name,mode="未完成")
             selected.append(old)
         return selected, ""
     if not carried:
-        return [], "现在清单里没看到还带着、能放进柜子的东西。"
+        return [],fact("储物柜","清单里没看到可放入的随身物品",mode="未完成")
     names = sorted(carried.values(), key=lambda i: -len(i.name))
     if mode == "direct":
         subject = PUT.sub("", words)
@@ -118,7 +121,7 @@ def selection(intent, carried):
             return None, ""
         if GEAR.search(subject) and GENERAL.fullmatch(GEAR.sub("", subject)):
             gear = [item for item in names if item.code.startswith(("rod-", "bait-")) or item.code == "fish-stool"]
-            return (gear, "") if gear else ([], "身上的清单里没找到钓具。")
+            return (gear, "") if gear else ([],fact("钓具","随身清单中没有钓具",mode="未完成"))
     else:
         subject = words
     selected = []
@@ -134,7 +137,8 @@ def selection(intent, carried):
             continue
         count = item.count if not m[1] else int(m[1]) if m[1].isdecimal() else numerals[m[1]]
         if not 1 <= count <= item.count:
-            return [], f"我查到身上有{item.count}{item.unit}{item.name}，这次数量对不上，先没放。"
+            amount=f"{item.count}{item.unit}{item.name}"
+            return [],fact("储物柜","随身有"+amount+"，数量不符未存放",amount,mode="未完成")
         selected.append((subject.find(m[0]), Item(item.name,item.code,count,item.unit)))
         rest = rest[:m.start()] + " " + rest[m.end():]
     selected = [item for _, item in sorted(selected, key=lambda pair:pair[0])]

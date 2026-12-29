@@ -1,5 +1,6 @@
 """Compare a private status report with FishWorld's current transit leg and running tasks."""
 from datetime import datetime
+from dafeiyu.dialogue.free_expression import fact, SPAN
 import re
 
 from dafeiyu.world.observation import SHANGHAI
@@ -117,33 +118,39 @@ def casual_route(text):
 
 def state_summary(view, focus=""):
     if not view or not view.get("text"):
-        return "我现在的状态还没核实清楚。"
+        return fact("当前状态","没有可核实的观察",mode="未核实")
     if view.get("waiting_for") and focus in ("", "place", "activity"):
-        return transit_scene.waiting_text(view)
+        vehicle=view["waiting_for"]
+        departure=(datetime.fromtimestamp(view["departure"],SHANGHAI).strftime("%H:%M")
+                   if view.get("departure") else "")
+        return fact("候车","等"+vehicle+("，"+departure+" 出发" if departure else ""),vehicle,departure)
     if view.get("leg") and focus in ("", "place", "activity"):
-        return "我这段还在" + view["leg"] + "。"
+        return fact("当前路段",view["leg"],view["leg"])
     place = view["text"].removeprefix("你现在").removeprefix("你")
     if focus in ("activity", "place") and view.get("kind") == "trip":
         place = casual_route(place)
-    here = "我" + (place if place.startswith(("在", "正", "去")) else "在" + place)
+    place=place.rstrip("。")
     active = [a for a in view.get("activities", []) if a.get("name")]
     if focus in ("trip_time","home_time"):
         end = arrival_time(view,focus)
-        return here + ("，预计" + datetime.fromtimestamp(end, SHANGHAI).strftime("%H:%M") + "到。" if end else "。")
+        eta=datetime.fromtimestamp(end, SHANGHAI).strftime("%H:%M") if end else ""
+        return fact("行程时间",place+("，预计"+eta+"到" if eta else "，到达时间未知"),
+                    place,eta,mode="事实" if eta else "部分")
     if focus in ("meal", "dishes"):
         active = [a for a in active if kitchen_task(a["name"],focus)]
         if not active:
-            return "碗洗没洗好，我还说不准。" if focus == "dishes" else "饭菜好没好，我还说不准。"
+            return fact("洗碗" if focus=="dishes" else "做饭","是否完成未知",mode="未核实")
     if active and focus != "place":
         task = active[0]
         name = task["name"]
-        doing = name if name.startswith(("在", "正")) else "正在" + name
+        doing = (place+"，" if not focus else "")+name
         if focus == "task_time":
             end = timestamp(task.get("until"))
-            doing += ("，预计" + datetime.fromtimestamp(end, SHANGHAI).strftime("%H:%M") + "结束"
-                      if end is not None else "，几点结束还说不准")
-        here = ("我" if focus else here + "，") + doing
-    return here.rstrip("。") + "。"
+            eta=datetime.fromtimestamp(end, SHANGHAI).strftime("%H:%M") if end is not None else ""
+            return fact("进行中",doing+("，预计"+eta+"结束" if eta else "，结束时间未知"),
+                        name,eta,mode="事实" if eta else "部分")
+        return fact("进行中",doing,name,place if not focus else "")
+    return fact("当前位置",place,place)
 
 
 def _same_task(name, part):
@@ -325,8 +332,18 @@ def casual_reply(text, view, focus, reviewed):
     """Keep the speaker's clauses and line breaks; repair only unsupported status claims."""
     activities = [task["name"] for task in view.get("activities", ()) if task.get("name")]
     place = view["text"].removeprefix("你现在").removeprefix("你").removeprefix("在")
-    clauses = spoken_activity.CLAUSE.findall(text)
-    kinds = [status_clause(clause, view, focus, activities, place) for clause in clauses]
+    # A previous correction may contain commas or immediately precede the
+    # speaker's own aside. Never split or re-interpret a verified observation.
+    clauses = []
+    cursor = 0
+    for match in SPAN.finditer(text):
+        clauses.extend(spoken_activity.CLAUSE.findall(text[cursor:match.start()]))
+        clauses.append(match.group())
+        cursor = match.end()
+    clauses.extend(spoken_activity.CLAUSE.findall(text[cursor:]))
+    replacement = state_summary(view, focus)
+    kinds = ["grounded" if clause==replacement else "aside" if SPAN.fullmatch(clause) else
+             status_clause(clause, view, focus, activities, place) for clause in clauses]
     if reviewed and "wrong" not in kinds:
         return text
     anchored = "grounded" in kinds
@@ -337,7 +354,6 @@ def casual_reply(text, view, focus, reviewed):
             return text
     # Keep the author's asides, their order and bubble breaks. Add the checked
     # fact only when the remaining clauses would otherwise lose the answer.
-    replacement = state_summary(view, focus)
     output = []
     inserted = anchored
     for clause, kind in zip(clauses, kinds):
@@ -357,8 +373,10 @@ def focused_reply(text, view, focus, *, reviewed=False, previous=""):
             reply = casual_reply(text, view, focus, reviewed)
             if previous:
                 summary = state_summary(view, focus)
-                if previous.lstrip().startswith(summary) and reply.lstrip().startswith(summary):
-                    tail = reply.lstrip()[len(summary):].lstrip()
+                lead = parts(reply)[0].strip() if reply and not reply.lstrip().startswith(summary) else summary
+                if (lead and (lead==summary or mentions_state(lead,view,focus))
+                        and previous.lstrip().startswith(lead) and reply.lstrip().startswith(lead)):
+                    tail = reply.lstrip()[len(lead):].lstrip()
                     # Only use her own continuation, and only when it can stand
                     # as a checked reply on its own. Never replay old wording.
                     if tail and casual_reply(tail, view, focus, False) == tail:

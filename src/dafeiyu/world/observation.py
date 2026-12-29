@@ -1,5 +1,6 @@
 """Keep a small, dated excerpt of a genuine FishWorld observation for the same chat."""
 from datetime import datetime, timedelta, timezone
+from dafeiyu.dialogue.free_expression import fact
 import hashlib
 import re
 
@@ -52,12 +53,12 @@ def body_wording(question, draft, overview):
     """Only the fish's own current body field can answer a disputed symptom."""
     body = personal_fields(overview).get("身体")
     if not body:
-        return "我这会儿还没查到自己的身体状态。"
+        return fact("身体状态","无当前观察",mode="未核实")
     if BELLY.search(question) and not OTHER_BODY.search(question):
         symptoms = [part.strip() for part in body.split("·") if BELLY.search(part)]
         if symptoms:
-            return "现在的感觉是" + "、".join(symptoms) + "。"
-        return "现在只看到" + body.replace(" · ", "、") + "。肚子还舒不舒服，我这会儿说不准。"
+            return fact("身体状态","、".join(symptoms),*symptoms,mode="已确认")
+        return fact("身体状态",body.replace(" · ","、")+"，肚子是否舒服未核实",mode="未核实")
     return draft
 
 

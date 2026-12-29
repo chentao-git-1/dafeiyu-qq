@@ -58,6 +58,7 @@ class Episodes:
                 event_day TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
                 history TEXT NOT NULL, digest TEXT UNIQUE NOT NULL)''')
             c.execute('CREATE INDEX IF NOT EXISTS episode_owner_updated ON episodes(owner,updated)')
+            c.execute('CREATE INDEX IF NOT EXISTS episode_origin_updated ON episodes(origin,updated)')
         path.chmod(0o600)
 
     def connect(self):
@@ -77,10 +78,18 @@ class Episodes:
             row = c.execute('SELECT * FROM episodes WHERE id=?', (number,)).fetchone()
         return dict(row) if row else None
 
-    def search(self, query='', owner='', limit=5):
+    def search(self, query='', owner='', limit=5, *, origin=None):
         # Literal substring match; LIKE wildcards never turn a query into a dump.
+        if origin is not None and ':FriendMessage:' in origin:
+            actor=origin.split(':FriendMessage:',1)[1]
+            if owner and str(owner)!=actor:return []
+            owner=actor
+        clauses=[];params=[]
+        if owner:clauses.append('owner=?');params.append(str(owner))
+        if origin is not None:clauses.append('origin=?');params.append(origin)
+        where=' WHERE '+' AND '.join(clauses) if clauses else ''
         with closing(self.connect()) as c, c:
-            rows = c.execute('SELECT * FROM episodes WHERE (?="" OR owner=?) ORDER BY updated DESC LIMIT 500', (owner, owner)).fetchall()
+            rows = c.execute('SELECT * FROM episodes'+where+' ORDER BY updated DESC LIMIT 500',params).fetchall()
         tokens = [key(t) for t in re.split(r'\s+', query) if t]
         results = []
         for raw in rows:
@@ -135,7 +144,7 @@ class Episodes:
                 raise ValueError('共同梗需要真实双方上下文或本人明确确认，不能凭空发明过去。')
             phase = 'ongoing'
             if not number:
-                same=[r for r in self.search(topic,actor,20) if r['kind']=='joke' and key(r['topic'])==key(topic)]
+                same=[r for r in self.search(topic,actor,20,origin=origin) if r['kind']=='joke' and key(r['topic'])==key(topic)]
                 if same:number=same[0]['id']
         today = dt.datetime.now(TZ).date()
         if day:
@@ -158,7 +167,7 @@ class Episodes:
                 return self.get(prior['id'])
             if number:
                 row = self.get(number)
-                if not row or row['owner'] != actor or row['kind'] != kind or key(row['topic']) != key(topic):
+                if not row or row['owner'] != actor or row['origin']!=origin or row['kind'] != kind or key(row['topic']) != key(topic):
                     raise ValueError('只能更新本人同一件事；不能改变归属或主题。')
                 history = json.loads(row['history'])[-11:]
                 history.append({'phase': row['phase'], 'detail': row['detail'], 'evidence': row['evidence'], 'origin': row['origin'], 'message_id': row['message_id'], 'updated': row['updated']})
@@ -192,7 +201,7 @@ class Episodes:
             planned = bool(re.search(r'今天|明天|后天|下周|周[一二三四五六日天]|\d+[月日号]', text))
             if not done and not planned:
                 continue
-            rows = self.search(topic, actor, 10)
+            rows = self.search(topic, actor, 10, origin=origin)
             if done:
                 candidates = [r for r in rows if r['kind']=='event' and r['phase'] in ('ongoing','planned')]
                 # Ambiguous multiple pending events are left for explicit tool selection.

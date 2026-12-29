@@ -66,4 +66,4 @@ def quote_wording(text, quote, final):
     reported = re.search(r"跟你说|和你说|对你说|给你报|报给你|告诉过?你|说过|报过|我当时说|我之前说|那条消息",text)
     if not contradiction and not attributed_to_shop and not claimed_inquiry and (has_amount and reported or not final):
         return text
-    return "我之前跟你说过“" + quote["quote"] + "”。"
+    return "〔历史报价原文〕\n「"+quote["quote"]+"」"

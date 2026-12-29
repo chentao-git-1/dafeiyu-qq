@@ -13,6 +13,7 @@ from dafeiyu.world.current_activity import FOOTER, clock_at
 OPTION = re.compile(r"task-[1-9]\d*")
 OFFER_HEADING = re.compile(r"^班上有活(?:[：:（(，,]|$)")
 EMPTY_OFFER = re.compile(r"^班上有活[：:]\s*(?:无|暂无|没有)[。.]?$")
+OFFER_DUE = re.compile(r"^班上有活[（(](\d\d:\d\d)\s*前处理")
 PROGRESS = re.compile(r"^(?:在做|同时)：(.+?)（(\d\d:\d\d) 下班[；;，,]\s*处理了\s*(\d+)\s*件活[，,]\s*没顾上\s*(\d+)\s*件")
 
 
@@ -56,6 +57,8 @@ class WorkView:
     shift: str
     step: int
     offer: str
+    due: float = 0
+    choices: frozenset = frozenset()
 
     @classmethod
     def from_now(cls, raw, now):
@@ -71,9 +74,19 @@ class WorkView:
                 if not detail.strip() or (not detail.startswith((" ","· ")) and "task-" not in detail):
                     break
                 block.append(detail)
-            if shift or any(re.search(r"\btask-[1-9]\d*\b",part) for part in block):
-                return cls(shift,step,signature(shift,step) if shift else signature(*block))
+            choices=frozenset(re.findall(r"\btask-[1-9]\d*\b","\n".join(block)))
+            if shift or choices:
+                due=OFFER_DUE.match(line)
+                end=clock_at(due[1],now) if due else None
+                return cls(shift,step,signature(shift,step) if shift else signature(*block),
+                           end.timestamp() if end else 0,choices)
         return cls(shift,step,"")
+
+    def still_open(self, current, action, now):
+        """Only a second reading of this exact, unexpired menu can allow redelivery."""
+        return bool(self.shift and self.offer and self.offer==current.offer and
+                    self.due==current.due and now<self.due and action in self.choices
+                    and self.choices==current.choices)
 
 
 def notification(event):

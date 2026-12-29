@@ -6,6 +6,20 @@ import math
 ACTIVE_KEY = 'dafeiyu_dialogue_v2'
 
 
+def long_term_filter(actor, origin, platform, group):
+    """Use the same source limits before ranking, embedding, or applying row limits."""
+    if group:
+        local = "(session_id=? AND (user_id=? OR visibility IN ('group','shared','')))"
+        args = (origin, actor)
+    else:
+        # Earlier imports used the private scope key as the session identifier.
+        local = "(user_id=? AND session_id IN (?,?) AND visibility<>'group')"
+        args = (actor, origin, platform+':private:'+actor)
+    public = ("(visibility='public' AND scope_id=? AND "
+              "(session_id=?||user_id OR instr(session_id,?)=1))")
+    return '('+local+' OR '+public+')', (*args,platform+':public',platform+':FriendMessage:',platform+':GroupMessage:')
+
+
 @dataclass(frozen=True)
 class TurnContext:
     actor: str
@@ -41,16 +55,17 @@ class MemoryItem:
 
     def visible_to(self, turn):
         if self.visibility=='public':
-            return self.source=='confirmed_own_publication' and self.scope_id==turn.platform+':public'
+            if self.scope_id!=turn.platform+':public':return False
+            if self.source=='confirmed_own_publication':return True
+            return self.source=='long_term_record' and (
+                self.origin==turn.platform+':FriendMessage:'+self.owner
+                or self.origin.startswith(turn.platform+':GroupMessage:'))
         if turn.is_group:
-            return (self.origin==turn.origin and (self.visibility=='group'
-                or self.visibility=='shared' and self.scope_id in (turn.platform+':shared','legacy:shared')
-                or self.visibility=='session' and self.owner==turn.actor))
-        if self.visibility=='group':return False
-        if self.visibility == 'shared':
-            return self.scope_id in (turn.platform + ':shared', 'legacy:shared')
-        return (self.visibility == 'session' and self.owner == turn.actor
-                and self.origin == turn.origin)
+            return (self.origin==turn.origin and (self.visibility in ('group','shared','')
+                    or self.visibility in ('session','private') and self.owner==turn.actor))
+        if self.owner!=turn.actor or self.visibility not in ('session','private','shared',''):return False
+        return self.origin==turn.origin or (self.source=='long_term_record'
+            and self.origin==turn.platform+':private:'+turn.actor)
 
     def data(self):
         return asdict(self)

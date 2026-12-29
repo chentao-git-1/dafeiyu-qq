@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Awaitable, Callable
 
 from dafeiyu.runtime.experience import read_db
 
@@ -12,6 +13,7 @@ class ShareSend:
     peer: str
     key: str
     message_id: str = ''
+    verify_after_reconnect: Callable[[], Awaitable[bool]] | None = None
 
 
 CURRENT = ContextVar('dafeiyu_share_send', default=None)

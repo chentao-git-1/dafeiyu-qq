@@ -1,5 +1,6 @@
-"""Subjective, revisable relationship memories grounded in confirmed exchanges; no scores."""
+"""Revisable notes and a separate, source-bound QQ private relationship projection."""
 from .learning import digest
+from . import qq_bonds
 
 ASPECTS={'impression','trust','closeness'}
 SCHEMA='''
@@ -9,13 +10,13 @@ CREATE INDEX IF NOT EXISTS relationship_scope ON relationship_notes(owner,origin
 CREATE TABLE IF NOT EXISTS relationship_versions(note_id TEXT,version INTEGER,view TEXT,context TEXT,status TEXT,
     source_id TEXT,quote TEXT,reply TEXT,at REAL,PRIMARY KEY(note_id,version));
 CREATE TABLE IF NOT EXISTS relationship_commits(source_id TEXT PRIMARY KEY,proposal_hash TEXT);
-'''
+''' + qq_bonds.SCHEMA
 
 POLICY='''relationship_memory只记录你对当前真实发言者的主观看法、信任与亲近感；它有具体来源和适用情境，可以继续保留、改观、暂不下结论或撤回。不是对方的客观人格，也不是固定身份、权限或必须照演的语气。不要把旧话题带进每次聊天，不宣读内部记录。
 遇到有意义的真实相处，可以在本轮回复JSON中可选附加relationship数组，最多一项：{"aspect":"impression|trust|closeness","view":"自己形成或修正的具体看法，最多120字","context":"适用情境、保留意见或不确定之处，最多100字","evidence":"当前human中的逐字依据，最多200字","subject":"speaker","modality":"direct","supersedes":"本轮提供的旧记录编号或空串","expected_version":0,"status":"active|withdrawn"}。没发生值得保存的关系变化就省略，不为凑记录评价别人。
 只能依据当前本人与你的真实互动，结合已保存的关系记忆和真实上下文判断。将看法与事实分开：自我宣称不等于经过验证，第三人转述、引用、创作、假设、OCR和你自己编出的经历不作为当前本人的直接相处证据；不根据敏感身份猜测性格。不按聊天次数、夸奖数量或数值升降，不把一次情绪概括成永久标签；反例和新的理解可以改变原看法，谨慎或亲近都须说明情境。
 修改或撤回同一看法用supersedes和当前expected_version；新看法留空编号、版本0。撤回仍写明当下看法和依据，旧版本仅供追溯、不再影响聊天。亲近、信任不自动扩大操作权限或改变爸爸等固定身份，也不要求排他、依赖或索取陪伴。关系记忆仅用于本人的当前会话范围，不向其他人、群或空间披露私人看法。保存以实际送达为准，本轮提案不能说成已经永久记住。'''
-POLICY+='\n优先完成自然回复与完整JSON；没有足够篇幅时省略关系提案。已有相同看法不重复新建，使用原编号修订或保留原样。没有关系记录只表示尚未形成保存的看法，不证明陌生或第一次相识。'
+POLICY+='\n相处中对方纠正了误解、表达边界或说清了希望怎样相处时，想想自己以后会不会有不同做法。确有新理解才记，可省略新建项的 supersedes、expected_version、status。已有相同看法不重复新建。没有关系记录不证明陌生或第一次相识。'
 
 
 def proposals(value,human):
@@ -26,7 +27,12 @@ def proposals(value,human):
     fields={'aspect','view','context','evidence','subject','modality','supersedes','expected_version','status'}
     accepted=[]
     for item in value:
-        if not isinstance(item,dict) or set(item)!=fields:continue
+        if not isinstance(item,dict):continue
+        # Creation metadata can be omitted, but never infer evidence, stance,
+        # or the version of an existing note from a free-form reply.
+        if not item.get('supersedes'):
+            item={'supersedes':'','expected_version':0,'status':'active',**item}
+        if set(item)!=fields:continue
         if any(not isinstance(item[k],str) for k in fields-{'expected_version'}):continue
         if (item['aspect'] not in ASPECTS or item['status'] not in ('active','withdrawn')
                 or (item['subject'],item['modality'])!=('speaker','direct')
@@ -46,10 +52,13 @@ def purge(db,owner,origin=None,ids=None,source_ids=()):
         (str(owner),origin) if origin else (str(owner),)).fetchall()
     selected=set(ids or ());sources=set(source_ids)
     remove=[]
+    bond_sources=set(sources)
     for row in rows:
         lineage={r[0] for r in db.execute('SELECT source_id FROM relationship_versions WHERE note_id=?',(row['id'],))}
         if ids is None or row['id'] in selected or lineage & sources:
             remove.append(row['id'])
+            bond_sources.update(lineage)
+    qq_bonds.purge(db,owner,origin,None if ids is None else selected,bond_sources)
     for key in remove:
         db.execute('DELETE FROM relationship_versions WHERE note_id=?',(key,))
         db.execute('DELETE FROM relationship_notes WHERE id=?',(key,))
@@ -59,12 +68,14 @@ def purge(db,owner,origin=None,ids=None,source_ids=()):
 class RelationshipMemory:
     def __init__(self,learning):self.learning=learning
 
-    def current(self,owner,origin):
+    def current(self,owner,origin,*,with_bond=False):
         with self.learning.db() as db:
             rows=db.execute("SELECT n.* FROM relationship_notes n JOIN learning_sources s ON s.id=n.source_id "
                 "WHERE n.owner=? AND n.origin=? AND n.status='active' AND s.revoked=0 ORDER BY n.updated DESC,n.id LIMIT 12",
                 (str(owner),origin)).fetchall()
-        return [{k:r[k] for k in ('id','aspect','version','view','context','status','updated')} for r in rows]
+            impression=qq_bonds.perspective(db,owner,origin) if with_bond else None
+        notes=[{k:r[k] for k in ('id','aspect','version','view','context','status','updated')} for r in rows]
+        return (notes,impression) if with_bond else notes
 
     def history(self,owner,origin):
         with self.learning.db() as db:

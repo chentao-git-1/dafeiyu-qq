@@ -18,19 +18,20 @@ def drawing_error_text(error, human_text=''):
     code=http_status(error)
     if TECHNICAL.search(str(human_text)):
         return text if code is None or re.search(r'HTTP\s+\d{3}',text) else text+'（HTTP '+str(code)+'）'
-    if '图片已经生成' in text:return text
-    if getattr(error,'stage',None)=='download':return '图片已经生成，但这次下载没完成，暂时还没拿到可发送的图片。'
-    if code in (408,504) or '等待超时' in text:
-        return '这次画图请求超时了，还没拿到图片结果。'
-    if code in (401,403):return '画图这边暂时用不了，得先检查一下设置。'
-    if code==429:return '这会儿画图有点忙，稍后可以再试。'
-    if code:return '这次画图没完成，暂时还没拿到图片。'
-    if '暂时连接不上画图服务' in text:return '这次没连上画图，暂时还没拿到图片。'
-    if '接口没有返回有效的图片' in text:return '这次拿到的图片不完整，没能发出来。'
-    if '画图接口没有返回图片数据' in text:return '这次没拿到图片结果。'
-    if '画图接口返回的图片编码无效' in text:return '这次拿到的图片文件不完整，没能发出来。'
-    if '图片接口返回内容过大' in text:return '这次图片文件太大，已经停止接收。'
-    return text
+    # A tool observation for the dialogue model, not a prewritten QQ reply.
+    if getattr(error,'stage',None)=='download' or '图片已经生成' in text:
+        reason='已生成，图片下载未完成'
+    elif code in (408,504) or '等待超时' in text:reason='请求超时'
+    elif code in (401,403):reason='服务授权不可用'
+    elif code==429:reason='服务繁忙'
+    elif code:reason='服务请求未完成'
+    elif '暂时连接不上画图服务' in text:reason='网络连接失败'
+    elif '接口没有返回有效的图片' in text:reason='图片不完整'
+    elif '画图接口没有返回图片数据' in text:reason='缺少图片数据'
+    elif '画图接口返回的图片编码无效' in text:reason='图像编码无效'
+    elif '图片接口返回内容过大' in text:reason='图片超出接收大小'
+    else:reason='生成结果未确认'
+    return "画图状态="+reason+"；可发送图片=无"
 
 
 class ErrorContext:
