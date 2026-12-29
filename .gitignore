@@ -1,4 +1,10 @@
 # Private deployment material
+.tinglan-draw/
+credentials.json
+*.local
+*.pfx
+*.jks
+*.keystore
 .env
 .env.*
 !.env.example
@@ -32,3 +38,9 @@ Thumbs.db
 # Private human review exports
 dafeiyu-private-reviews/
 听澜评测-*.csv
+
+# Workstation handover notes, deployment addresses and private artwork
+/AGENTS.md
+/docs/协作/
+/services/tinglan-room/cover.png
+/src/dafeiyu/media/drawing/tinglan-reference.jpg
