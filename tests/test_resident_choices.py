@@ -87,9 +87,16 @@ class ResidentChoices(IsolatedAsyncioTestCase):
         self.assertEqual(self.reads,["world_now"])
 
     async def test_plot_number_and_fertilizer_count_unchanged(self):
-        e,q=self.turn(body=self.garden())
+        e,q=self.turn(body=self.garden(suffix="农家肥：2 袋"))
         await self.call(e,q,"world_do",id="fert-2",count=1)
         self.assertEqual(self.writes,[("world_do",{"id":"fert-2","count":1})])
+
+    async def test_no_fertilizer_prevents_the_write(self):
+        e,q=self.turn(body=self.garden())
+        result=await self.call(e,q,"world_do",id="fert-2",count=1)
+        self.assertTrue(action.is_local(result))
+        self.assertEqual(self.reads,["world_profile"])
+        self.assertFalse(self.writes)
 
     async def test_new_destination_keeps_current_ride_and_reports_effective_arguments(self):
         e,q=self.turn(body=self.snapshot(place="海边"))
@@ -98,7 +105,12 @@ class ResidentChoices(IsolatedAsyncioTestCase):
         self.clock+=18
         e,q=self.turn(human="先去渔具店看看",auto=False)
         params={"place":"gear-shop","by":"walk"}
+        pending=await self.call(e,q,"world_go",**params)
+        self.assertTrue(action.is_local(pending))
+        self.assertEqual(len(self.writes),1)
+        params["redirect_for"]="先去渔具店看看"
         r=await self.call(e,q,"world_go",**params)
+        self.assertEqual(len(self.writes),2)
         self.assertEqual(self.writes[-1][1],dict(place="gear-shop",by="ebike"))
         self.assertEqual(action.effective_arguments(e,q.func_tool.get_tool("world_go"),params,r)["by"],"ebike")
         self.assertEqual(params["by"],"walk")

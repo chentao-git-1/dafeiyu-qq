@@ -111,18 +111,23 @@ class Event:
     async def send(self,chain):self.sent.append(chain)
 
 class Fish(Followthrough):
+    # Use the production checks and delivery hook without starting the poller.
+    watch_key_matches = FishWorldPlugin.watch_key_matches
+    _parallel_wakes = FishWorldPlugin._parallel_wakes
+    _remember_spoken = FishWorldPlugin._remember_spoken
+
     def __init__(self,directory):
         self.path=directory/'state.json';self.store=StateStore(self.path,time.time());self.config={'enabled':True,'watch_key':'fwr_fixture'}
         self.storage_error=False;self.lock=asyncio.Lock()
         if not self.store.data['binding']:
-            self.store.data.update(key_hash='fixture',binding=dict(umo=Event.unified_msg_origin,group_id='',sender_id='11',
+            self.store.data.update(binding=dict(umo=Event.unified_msg_origin,group_id='',sender_id='11',
                 platform_id='dafeiyu-qq',message_type='FriendMessage',self_id='22',session_id='11'))
-            self._save()
+            self.store.use_key(self.config['watch_key'],time.time())
     def _save(self):self.store.save()
 
 def app(directory):
     w=World();fish=Fish(directory);fish.session=w
-    s=NS(config={},active_portraits={},review_stats=Counter(),feature=lambda _:False,model_verification_enabled=lambda:False,
+    s=NS(root=directory,config={},active_portraits={},review_stats=Counter(),feature=lambda _:False,model_verification_enabled=lambda:False,
          world_observation=WorldObservation(),identity=lambda e:NS(origin=e.unified_msg_origin,actor='11',is_group=False,observed_at=time.time()),
          catalog=lambda **kw:NS(read=lambda *a:NS(items=[])),own_activity=AsyncMock(return_value=(None,None)),
          conversation_works=AsyncMock(return_value=[]),own_thoughts=AsyncMock(return_value={}),prepare_public_sharing=AsyncMock(),
@@ -222,9 +227,10 @@ async def regression(folder):
     tick,rr=await prepare(s,w,'自动',True);assert not rr._dafeiyu_outfit_choice and not tick.get_extra(FLOW)['resume']
     e,r=await prepare(s,w,'看看你在家的样子')
     worn,why=await guard_draw(s,e);assert worn and not why
+    original_key=fish.store.data['key_hash']
     fish.store.data['key_hash']='different-fish'
     assert (await guard_draw(s,e,sending=True))[1]
-    fish.store.data['key_hash']='fixture'
+    fish.store.data['key_hash']=original_key
     await finish_draw(s,e,False)
     # Quiet is the default only for autonomous background work. Fresh progress or a personal subject can still be shared.
     f1,_=await prepare(s,w,'自动',True)

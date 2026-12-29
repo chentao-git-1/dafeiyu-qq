@@ -84,14 +84,15 @@ class Reconnect(unittest.IsolatedAsyncioTestCase):
 
             await self.poll()
             self.assertEqual(handshake.await_count, 2)
-            self.clock += 29
+            # This fixture is a transient 502, not a quota or credential failure.
+            self.clock += 3
             await self.poll()
             self.assertEqual(handshake.await_count, 2)
             self.clock += 1
             await self.poll()
             self.assertEqual(handshake.await_count, 3)
             upstream_restored = True
-            self.clock += 59
+            self.clock += 7
             await self.poll()
             self.assertEqual(handshake.await_count, 3)
             self.clock += 1

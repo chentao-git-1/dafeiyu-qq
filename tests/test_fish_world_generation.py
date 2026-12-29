@@ -13,10 +13,13 @@ from dafeiyu_dialogue import generation_workflow as module
 
 class Event:
     def __init__(self, rows):
-        self.rows = rows
+        self.extras = {'dafeiyu_dialogue_tool_evidence': rows}
 
     def get_extra(self, name, default=None):
-        return self.rows if name == 'dafeiyu_dialogue_tool_evidence' else default
+        return self.extras.get(name, default)
+
+    def set_extra(self, name, value):
+        self.extras[name] = value
 
 
 async def main():

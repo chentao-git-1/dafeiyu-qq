@@ -58,10 +58,13 @@ class SleepChoice(unittest.IsolatedAsyncioTestCase):
         await case.fish.heartbeat_receipt(e, self.tool, {"id": "sleep"}, "好的，你开始睡觉了。")
         turn = heartbeat_tasks.HeartbeatTurn(Mock(), tuple(record["scope"]), "night", [], [])
         e.set_extra(heartbeat_tasks.TURN, turn)
-        e.set_extra("fishworld_heartbeat_snapshot", {"at": case.now, "result": None})
+        case.state["busy"] = dict(id="night", started=case.now)
+        e.set_extra("fishworld_heartbeat_snapshot", {"at": case.now, "result": None,
+                    "wake_id": "night", "scope": tuple(record["scope"])})
         e.set_extra("dafeiyu_generation_valid", True)
         e.set_extra(heartbeat_tasks.CHOICE, {"wake_after_minutes": 390})
         case.fish.heartbeat_finish(e, accepted=True)
+        case.state["busy"] = None
         self.assertEqual(record["sleep_choice"]["wake_at"], case.now+390*60)
         case.now += 350*60
         await case.fish.check()

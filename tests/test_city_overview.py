@@ -127,8 +127,9 @@ class Delta(unittest.IsolatedAsyncioTestCase):
 
     async def test_elapsed_task_and_stale_clock_never_invent_current_activity(self):
         await self.prime(task="洗碗（12:03 结束）")
-        self.assertIsNone(await self.read(change(self.now),TimeoutError()))
-        self.assertEqual(self.calls(),[{'after':'a.123'},{}])
+        # A known transition skips the delta entirely, even when the full read fails.
+        self.assertIsNone(await self.read(TimeoutError()))
+        self.assertEqual(self.calls(),[{}])
         self.assertFalse(self.link.after)
         await self.prime()
         self.assertIsNone(await self.read(change(self.now-timedelta(minutes=4)),city.output("读不到")))
