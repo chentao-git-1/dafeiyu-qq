@@ -281,7 +281,9 @@ class Native(unittest.IsolatedAsyncioTestCase):
         obj=self.drawing();e=event('画一只蓝鲸')
         error=d.DrawingError('画图接口暂时失败（HTTP 504），没有自动重试。',http_status=504)
         with patch.object(d,'generate',new=AsyncMock(side_effect=error)) as generate:
-            result=await obj._draw(e,'一只蓝鲸');self.assertNotIn('HTTP',result);self.assertIn('没拿到图片结果',result)
+            result=await obj._draw(e,'一只蓝鲸');self.assertNotIn('HTTP',result)
+            self.assertIn('请求超时',result);self.assertIn('可发送图片=无',result)
+            self.assertNotIn('没有生成',result)
             later=event('刚才HTTP状态码是多少？');req=ProviderRequest(system_prompt='base',func_tool=ToolSet())
             await obj.prepare_drawing(later,req)
             self.assertIn('504',req.system_prompt);self.assertIn('此前错误',req.system_prompt)
@@ -301,13 +303,13 @@ class Native(unittest.IsolatedAsyncioTestCase):
         e.send=send
         with patch.object(d,'generate',new=AsyncMock(return_value=(PNG,'.png',(1,1)))) as generate:
             result=await obj._draw(e,'一只蓝鲸')
-        self.assertIn('图片已生成',result);self.assertIn('发送未确认',result);self.assertEqual(len(attempts),1);self.assertEqual(generate.await_count,1)
+        self.assertIn('已生成',result);self.assertIn('发送未确认',result);self.assertEqual(len(attempts),1);self.assertEqual(generate.await_count,1)
 
     async def test_first_send_is_the_generated_image_and_failure_is_not_progress(self):
         obj=self.drawing();e=event('画一只蓝鲸');e.send=AsyncMock(side_effect=RuntimeError('synthetic-send'))
         with patch.object(d,'generate',new=AsyncMock(return_value=(PNG,'.png',(1,1)))) as generate:
             result=await obj._draw(e,'一只蓝鲸')
-        self.assertIn('图片已生成',result);self.assertIn('发送未确认',result)
+        self.assertIn('已生成',result);self.assertIn('发送未确认',result)
         generate.assert_awaited_once();e.send.assert_awaited_once()
         self.assertTrue(any(isinstance(part,Image) for part in e.send.await_args.args[0].chain))
 
@@ -343,6 +345,7 @@ class Native(unittest.IsolatedAsyncioTestCase):
         with patch.object(drawing.aiohttp,'ClientSession',return_value=Session()),patch.object(drawing.aiohttp,'TCPConnector',return_value=object()),patch.object(drawing,'PublicResolver',return_value=object()),patch.object(drawing,'bounded_body',new=AsyncMock(return_value=b'{"data":[{"url":"https://example.invalid/complete.png"}]}')):
             with self.assertRaises(drawing.DrawingError) as caught:await drawing.generate('synthetic-no-key','a whale')
         self.assertEqual(caught.exception.stage,'download')
-        self.assertIn('图片已经生成',d.drawing_error_text(caught.exception,'画一张'))
+        text=d.drawing_error_text(caught.exception,'画一张')
+        self.assertIn('已生成',text);self.assertIn('下载未完成',text)
 
 if __name__=='__main__':unittest.main(verbosity=2)

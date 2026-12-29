@@ -192,14 +192,16 @@ class ErrorPresentation(unittest.TestCase):
     def test_timeout_wording_does_not_claim_no_generation(self):
         error=self.error('画图接口暂时失败（HTTP 504），没有自动重试。',504)
         text=presentation.drawing_error_text(error,'再画一张')
-        self.assertIn('没拿到图片结果',text);self.assertNotIn('HTTP',text);self.assertNotIn('没有生成',text)
+        self.assertIn('请求超时',text);self.assertIn('可发送图片=无',text)
+        self.assertNotIn('HTTP',text);self.assertNotIn('没有生成',text)
     def test_technical_turn_keeps_actual_status(self):
         error=self.error('画图服务繁忙，稍后再试。',429)
         self.assertIn('HTTP 429',presentation.drawing_error_text(error,'HTTP多少？'))
         self.assertEqual(presentation.http_status(error),429)
     def test_download_failure_preserves_generated_state(self):
         error=self.error('图片已经生成，但暂时无法下载；没有重新生成。',503,'download')
-        self.assertIn('图片已经生成',presentation.drawing_error_text(error,'画一张'))
+        text=presentation.drawing_error_text(error,'画一张')
+        self.assertIn('已生成',text);self.assertIn('下载未完成',text)
     def test_unknown_send_not_converted_to_definite_failure(self):
         text='图片已生成，但这次发送没确认成功，我先不重发。'
         self.assertEqual(conversational_text(text,'画一张'),text)

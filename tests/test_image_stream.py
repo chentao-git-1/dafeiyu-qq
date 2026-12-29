@@ -75,10 +75,19 @@ class ImageStream(IsolatedAsyncioTestCase):
         self.assertNotIn("output_format",self.http.post.call_args.kwargs["json"])
         self.assertNotIn("output_compression",self.http.post.call_args.kwargs["json"])
 
+    async def test_complete_final_json_without_blank_line_is_still_validated(self):
+        final = completed("image_generation.completed", self.raw)
+        for end in (1, 2):
+            self.assertEqual(await self.draw([final[:-end]]), (self.raw, ".jpg", (256,256)))
+            self.http.post.assert_called_once()
+            self.http.get.assert_not_called()
+
     async def test_preview_truncation_error_wrong_kind_invalid_image_no_resubmit(self):
         for stream in (
                 completed("image_generation.partial_image",self.raw)+b"data: [DONE]\n\n",
-                completed("image_generation.completed",self.raw)[:-1],
+                completed("image_generation.completed",self.raw)[:-3],  # missing JSON close
+                completed("image_generation.completed",self.raw)[:-60],
+                completed("image_generation.completed",b"corrupt image")[:-2],
                 completed("image_edit.completed",self.raw),
                 completed("image_generation.completed",b"corrupt image"),
                 b'event: error\ndata: {"error":"private fixture text"}\n\n',
