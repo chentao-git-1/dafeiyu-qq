@@ -1,5 +1,6 @@
 """Tie a private FishWorld route decision to the trip that the world actually reports."""
 import copy
+from dafeiyu.dialogue.free_expression import fact
 from datetime import datetime
 import hashlib
 import json
@@ -8,12 +9,13 @@ import time
 
 import aiohttp
 from astrbot.api import logger
+from dafeiyu.world.photo_light import state_weather
 
 from .world_observation import binding_scope
 
 
 ROUTE = "dafeiyu_private_route"
-VIEW_URL = "https://api.yuyuworld.app/v1/state"
+VIEW_URL = "https://api.yuyuworld.com/v1/state"
 MODES = {"walk", "bus", "subway", "taxi", "bike", "ebike"}
 TRAVEL = re.compile(r"回去|回来|回家|回楼下|回到楼下|返回|返程|往回|回头走|往家走|折回|折返|掉头|调头|改道|改去|推车|把车推|车推着|推着车|去车行")
 BIKE = re.compile(r"自行车|单车|推车|把车推|车推|后胎|瘪胎|取车")
@@ -91,6 +93,11 @@ async def current_route(context, event, scope, *, details=False):
     if not scope or binding_scope(context, event) != scope:
         return None
     fish = context.get_registered_star("astrbot_plugin_fishworld").star_cls
+    return await read_route(fish, lambda: binding_scope(context, event) == scope, details=details)
+
+
+async def read_route(fish, still_bound, *, details=False, wallet=False):
+    """Read the watch-only view for a binding already checked by the caller."""
     key = str(fish.config.get("watch_key") or "")
     session = getattr(fish, "session", None)
     if not key.startswith("fwr_") or session is None:
@@ -101,9 +108,12 @@ async def current_route(context, event, scope, *, details=False):
             if response.status != 200:
                 return None
             data = await response.json(content_type=None)
-        if binding_scope(context, event) == scope:
+        if still_bound():
             state = state_fields(data, time.time())
             if state and details:
+                state["photo_weather"] = state_weather(data)
+                if wallet and type(data.get("money")) is int and data["money"] >= 0:
+                    state["money"] = data["money"]
                 weather = data.get("weather")
                 if isinstance(weather, dict) and isinstance(weather.get("sky"), str):
                     state["sky"] = weather["sky"][:60]
@@ -179,7 +189,7 @@ async def prepare_route(plugin, event, request, source):
               "返程目标": "home（回家取车，人和车的移动分别核对）" if check["home_target"] else "按本人的原话、实际来路及核实的地点判断，目的地不清时可问",
               "已经在目标路线或地点": bool(already)}
     if check["mode"] == "clarify":
-        packet["待澄清"] = "这句没有明确要返回哪里；可先说现有去向，问清目的地。"
+        packet["待澄清"]={"返程目的地":"不明确","当前位置":"参照当前路线"}
     request.system_prompt += ("\n<!-- BEGIN_DAFEIYU_ROUTE_TURN -->\n"
         + json.dumps(packet,ensure_ascii=False).replace("<","\\u003c") + "\n<!-- END_DAFEIYU_ROUTE_TURN -->")
     return True
@@ -261,12 +271,8 @@ def at_goal(view, target):
 def status_phrase(view):
     desc = view.get("text")
     if not desc:
-        return "我还确认不了现在的路线"
-    if desc.startswith("在"):
-        return "我现在" + desc
-    if view.get("kind") == "trip":
-        return "我现在还在" + desc
-    return "我现在的位置是" + desc
+        return fact("当前路线","未取得最新位置",mode="未核实")
+    return fact("当前行程" if view.get("kind")=="trip" else "当前位置",desc,desc)
 
 
 async def refresh_if_due(plugin, event, check):
@@ -300,9 +306,10 @@ def route_wording(text, check, now=None, *, final=True):
     heading, arrived = matched and view.get("kind") == "trip", matched and view.get("kind") != "trip"
     if attempt and not at_goal(view,attempt["place"]) and (final or re.search(r"改|走|路|回|推|到|掉头|出发|返",text)):
         outcome = attempt.get("outcome")
-        report = ("没改成" if outcome == "denied" else "改道已经安排，还在等路线更新" if outcome == "pending"
-                  else "我还没确认改道成功")
-        return report + "，" + status_phrase(view) + "。" if view.get("text") else report + "。"
+        report=(fact("改道","没有改成",mode="未完成") if outcome=="denied" else
+                fact("改道","改道安排已提交，还在等路线更新",mode="部分") if outcome=="pending" else
+                fact("改道","结果未确认",mode="未核实"))
+        return report+status_phrase(view) if view.get("text") else report
     parts = re.findall(r"[^，,。！？!?；;\n]+[，,。！？!?；;\n]*|[，,。！？!?；;\n]+", text)
     bad = set()
     for index, part in enumerate(parts):
@@ -318,10 +325,10 @@ def route_wording(text, check, now=None, *, final=True):
     if not bad:
         if (final and check["mode"] == "decision" and not matched and not attempt
                 and re.fullmatch(r"(?:嗯+|好|行|知道了|收到|可以)(?:的|呀|吧|啊)?[。！!，,\s]*(?:这就走|这就去|马上走)?[。！!\s]*",text.strip())):
-            return status_phrase(view) + "，还没确认改道。"
+            return status_phrase(view)+fact("改道","结果未确认",mode="未核实")
         return text
     status = status_phrase(view)
     if any(PICKED.search(parts[i]) for i in bad) and not check.get("pickup"):
-        status += "，还没确认把车推出来"
+        status += fact("取车","是否推出车辆未确认",mode="未核实")
     first = min(bad)
     return "".join((status+"。" if i==first else "") if i in bad else p for i,p in enumerate(parts)).rstrip("，,")

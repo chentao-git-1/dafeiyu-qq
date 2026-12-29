@@ -4,6 +4,7 @@ import time
 import logging
 from contextvars import ContextVar
 from astrbot.api import logger
+from dafeiyu.runtime.diagnostics import active
 from dafeiyu.runtime.provenance import build
 from dafeiyu.runtime.outbound import BOT, PREFIX, message_id
 from dafeiyu.runtime.share_receipts import capture, rejected
@@ -41,8 +42,14 @@ def owner_delivery_source(event, media=()):
 async def send_world(event, source, send):
     key = 'world:' + str(event.get_extra('fishworld_wake_id'))
     store = event.get_extra('dafeiyu_contact_store')
-    if store:
-        await asyncio.to_thread(store.track_world_send, key, source, event.get_extra('dafeiyu_contact_reservation') == key)
+    # A new wake owns a new choice even if another message used the same words.
+    # Confirmed later bubbles in this same response share its existing receipt tag.
+    if store and not event.get_extra('dafeiyu_owner_delivery_logged'):
+        claimed = await asyncio.to_thread(store.track_world_send, key, source,
+                                          event.get_extra('dafeiyu_contact_reservation') == key)
+        if claimed is False:
+            logger.info('[initiative-delivery] source=%s outcome=duplicate_wake', source)
+            return False, None
     with capture(event.unified_msg_origin.removeprefix(PREFIX), key) as attempt:
         try:
             result = await send()
@@ -80,6 +87,16 @@ def append_receipt(event, text, kind='reply', media_types=(), mid=None):
     if media:row['media_types']=media
     confirmed.append(row)
     event.set_extra(RECEIPTS_KEY, confirmed[-128:])
+    if kind=='reply' and text and mid and (picture:=event.get_extra('dafeiyu_background_picture')):
+        picture.text_receipt()
+    if kind == 'reply' and (turn := active(event)) is not None:
+        turn.phases.setdefault('first_reply', max(0, time.monotonic() - turn.started) * 1000)
+    if source and text:
+        try:
+            from dafeiyu.initiative import continuity
+            continuity.delivered(event,source,confirmed)
+        except Exception as error:
+            logging.getLogger(__name__).warning('Share context unavailable: %s',type(error).__name__)
     reservation = event.get_extra('dafeiyu_contact_reservation')
     if reservation and source not in ('world_share','world_progress') and kind=='reply' and (text or media):
         try:

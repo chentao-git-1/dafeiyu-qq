@@ -16,6 +16,16 @@ from dafeiyu.dialogue.self_state import self_state
 
 
 class EvidenceContext:
+    async def current_life_overview(self):
+        meta=self.context.get_registered_star('dafeiyu_life')
+        life=getattr(meta,'star_cls',None) if meta and meta.activated else None
+        engine=getattr(life,'engine',None)
+        if engine is None or not getattr(engine,'agenda_enabled',False):return {}
+        state=await asyncio.to_thread(engine.agenda_status)
+        today=state.get('today',{})
+        return dict(day=today.get('day'),plan_status=today.get('status'),activities=[
+            {k:r.get(k) for k in ('at','kind','title','status','completed_at')} for r in today.get('items',[])][:8])
+
     async def own_activity(self):
         meta = self.context.get_registered_star('dafeiyu_life')
         life = getattr(meta, 'star_cls', None) if meta and meta.activated else None

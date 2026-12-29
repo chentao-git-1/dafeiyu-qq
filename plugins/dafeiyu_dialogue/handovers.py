@@ -1,5 +1,6 @@
 """Scoped, local continuity for private photos, confirmed plans and quoted history."""
 import asyncio
+from dafeiyu.dialogue.free_expression import fact
 import copy
 import hashlib
 import json
@@ -12,7 +13,9 @@ import time
 
 from astrbot.api import logger
 from dafeiyu.memory.interaction import SENSITIVE, privacy_time
-from . import meeting_memory as meetings, old_quotes, peer_history, peer_turns, photo_threads as photos
+from dafeiyu.life.friends import ACTIVITY
+from dafeiyu.life.personal import SAY_RECEIPT, peer_clock, peer_recipient
+from . import dinner_guests, meeting_memory as meetings, old_quotes, peer_dialogue, peer_history, peer_turns, photo_threads as photos
 from .meeting_terms import Places
 from .world_activity import add_packet
 from .world_observation import SHANGHAI, binding_scope
@@ -38,7 +41,6 @@ CREATE TABLE IF NOT EXISTS reminders(scope TEXT REFERENCES scopes ON DELETE CASC
  PRIMARY KEY(scope,meeting,stage));
 """
 PRIVATE_QUERY=re.compile(r"别(?:再)?记|不要(?:保存|记住)|不用记|忘掉|忘记.{0,5}(?:聊天|记录|这件事)|删除.{0,7}(?:资料|记录)")
-SAY_RECEIPT=re.compile(r"^(?:已说出[，,]|消息已(?:送到|送达|发出|发送)|留言已(?:留|送|发)|已(?:给.{1,20})?留言|已给.{1,25}(?:发去消息|发了消息|发去一条消息)|.{1,45}你的话作为留言留给.{1,18}了[。！!])")
 SAY_CLOCK=re.compile(r"^—— 现在 (\d\d:\d\d) · 在([^·\n]{1,45})",re.M)
 
 
@@ -59,6 +61,8 @@ def connection(root, ctx):
             db.execute("CREATE TABLE IF NOT EXISTS peer_recent(id INTEGER PRIMARY KEY,scope TEXT REFERENCES scopes ON DELETE CASCADE,"
                        "peer TEXT,name TEXT,at REAL,own INTEGER,words TEXT,channel TEXT,place TEXT,native_order INTEGER,"
                        "UNIQUE(scope,peer,at,own,words))")
+            db.execute(peer_dialogue.SCHEMA)
+            db.execute(ACTIVITY)
             db.execute("CREATE TABLE IF NOT EXISTS meeting_map(id INTEGER PRIMARY KEY,places TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS meeting_visits(scope TEXT REFERENCES scopes ON DELETE CASCADE,"
                        "agreement INTEGER REFERENCES meeting_lines(id) ON DELETE CASCADE, opened REAL, until REAL,"
@@ -77,6 +81,16 @@ def valid(plugin,event,ctx):
     return bool(ctx and not event.get_extra("dafeiyu_semantic_forgetting") and
                 binding_scope(plugin.context,event)==ctx["binding"] and
                 event.get_extra("dafeiyu_context_epoch")==ctx["epoch"])
+
+
+def receipt_scope(plugin,event):
+    """Reuse the authenticated binding and cutoff without opening another store."""
+    ctx=event.get_extra(KEY)
+    if not ctx or ctx["epoch"] is None or not valid(plugin,event,ctx):return None
+    actor=str(event.get_sender_id())
+    if (ctx["actor"]!=actor or ctx["origin"]!=event.unified_msg_origin
+            or ctx["scope"]!=photos.digest(*ctx["binding"],actor,ctx["epoch"])):return None
+    return ctx["scope"],ctx["cutoff"]
 
 
 def work(root,ctx,fn,create=True):
@@ -110,6 +124,13 @@ def prior_exchange(plugin,ctx):
     return next((r for r in rows if str(r["message_id"]) != ctx["mid"] and ctx["now"]-r["at"]<=2*3600), None)
 
 
+def recent_meeting_turns(plugin,ctx):
+    now=ctx["now"]
+    start=max(ctx["cutoff"],now-1800,datetime.fromtimestamp(now,SHANGHAI).replace(hour=0,minute=0,second=0,microsecond=0).timestamp())
+    rows=old_quotes.private_rows(plugin.root,ctx["actor"],ctx["origin"],now,start)
+    return [r["human"] for r in rows if str(r["message_id"])!=ctx["mid"]][:2]
+
+
 async def begin(plugin,event,source):
     if (event.get_extra(KEY) or not isinstance(getattr(plugin,"root",None),Path) or
             any(event.get_extra(k) for k in ("cron_job","cron_payload","fishworld_manual_test","dafeiyu_semantic_forgetting"))):return
@@ -129,9 +150,14 @@ async def begin(plugin,event,source):
              cutoff=await asyncio.to_thread(cutoff,plugin.root,binding[0]),peer_names=[],op=mid)
     if not valid(plugin,event,ctx):return
     event.set_extra(KEY,ctx)
+    from . import friend_recovery
+    friend_recovery.observe(plugin,ctx,tool="world_now",
+        text=event.get_extra("dafeiyu_prefetched_world_now")or"")
     if auto:
+        await observe_mail(plugin,event,ctx,wake=True)
         wanted=signals(event)
         if wanted:
+            friend_recovery.observe(plugin,ctx,notices=(n+"#"+peer for peer,(n,_) in wanted.items()))
             def pending(db):
                 photos.background_job(db,ctx,list(wanted))
                 if ctx.get("job"):
@@ -141,8 +167,19 @@ async def begin(plugin,event,source):
                     ctx["op"]=":".join(sorted(s for p in relevant for s in wanted[p][1]))
             await local(plugin,event,ctx,pending,False)
         return
+    if len(human)<=30 and not meetings.CHECK.search(human) and not photos.PHOTO.search(human):
+        labels=tuple((plugin.context.get_registered_star("astrbot_plugin_fishworld").star_cls.store.data.get("talk_at") or {}).keys())
+        if meetings.RECHECK.fullmatch(human) or peer_history.name_matches(human,labels):
+            try:recent=await asyncio.to_thread(recent_meeting_turns,plugin,ctx)
+            except (OSError,sqlite3.Error):recent=[]
+            if not valid(plugin,event,ctx):return
+            follow=meetings.continuation(human,ctx["previous"],labels,recent)
+            if follow:
+                ctx["meeting_query"]=follow
+                return
+    if meetings.SCHEDULE.fullmatch(human):return
     if not (photos.PHOTO.search(human) or photos.FOLLOW.search(human) or photos.PROGRESS.search(human)
-            or photos.GENERIC.fullmatch(human) or photos.ACK.fullmatch(human) or photos.END_JOB.search(human) or old_quotes.LOOK_BACK.search(human)):return
+            or photos.GENERIC.fullmatch(human) or photos.ACK.fullmatch(human) or photos.END_JOB.search(human) or old_quotes.intent(human)=="quotes"):return
     registered=plugin.context.get_registered_star("astrbot_plugin_fishworld").star_cls.store.data
     ctx["known_names"]=[label.partition("#")[0] for label in (registered.get("talk_at") or {}) if "#" in label]
     if (not ctx["previous"] or "鱼的世界后台唤醒" in ctx["previous"]
@@ -189,10 +226,54 @@ async def save_lines(plugin,event,ctx,entries):
         parsed.append((peer,name,at,line.own,line.text,line.channel,line.place))
     if not parsed:return
     def save(db):
+        fresh=[]
         for peer,name,at,own,words,channel,loc in parsed:
-            meetings.put(db,ctx,peer,name,at,own,words,channel,loc)
+            new=meetings.put(db,ctx,peer,name,at,own,words,channel,loc)
+            if new and not own and ctx["now"]-90<=at<=ctx["now"]+1:fresh.append(peer)
             if not own:photos.response(db,ctx,peer,words,at)
-    await local(plugin,event,ctx,save)
+        return fresh
+    return await local(plugin,event,ctx,save)
+
+
+async def observe_mail(plugin,event,ctx,*,wake=False):
+    """Use the native inbox already visible to this wake. Never parse the user's prompt."""
+    if not ctx["auto"] or ctx.get("epoch") is None or not valid(plugin,event,ctx) or event.get_extra("fishworld_manual_wake"):return
+    if wake:
+        snap=event.get_extra("fishworld_heartbeat_snapshot") or {}
+        inputs=event.get_extra("fishworld_heartbeat_input")
+        if (tuple(snap.get("scope") or ())!=ctx["binding"] or snap.get("wake_id")!=event.get_extra("fishworld_wake_id")
+                or not isinstance(inputs,(tuple,list)) or not inputs):return
+        pending=inputs[0]
+    else:
+        visible=event.get_extra("fishworld_visible_tool_mail")
+        if not visible:return
+        fish=plugin.context.get_registered_star("astrbot_plugin_fishworld").star_cls
+        state=fish.store.data
+        record=state.get("heartbeat") or {}
+        if (not isinstance(visible,tuple) or len(visible)!=3 or visible[0] is not state.get("binding")
+                or visible[1]!=state.get("key_hash") or tuple(record.get("scope") or ())!=ctx["binding"]):return
+        pending=[m for m in record.get("inbox",()) if m.get("tool_mail") in visible[2]]
+    if not isinstance(pending,(list,tuple)):return
+    entries=[]
+    seen=ctx.setdefault("observed_mail",set())
+    for item in pending:
+        if not isinstance(item,dict):continue
+        text=item.get("text")
+        at=item.get("at")
+        if (not isinstance(text,str) or not text or type(at) not in (float,int)
+                or not ctx["cutoff"]<=at<=time.time()+1):continue
+        marker=hashlib.sha256(text.encode()).digest()
+        if marker in seen:continue
+        header=peer_history.HEADER.fullmatch(text.partition("\n")[0].strip())
+        if not header or header[1]=="你" or not re.fullmatch(r"\d{4}-\d\d-\d\d",header[3]):continue
+        if any(not line.startswith("> ") for line in text.splitlines()[1:]):continue
+        seen.add(marker)
+        entries.extend(lines_from(text,"","",ctx,history=False))
+    if not entries:return
+    # A long action can cross a city minute while the event is still active.
+    current=dict(ctx,now=time.time())
+    fresh=await save_lines(plugin,event,current,entries)
+    if fresh:ctx["mail_peers"]=list(dict.fromkeys([*ctx.get("mail_peers",()),*fresh]))
 
 
 async def history(plugin,event,peer,name,raw):
@@ -263,16 +344,33 @@ async def observe(plugin,event,tool,args,raw):
     ctx=event.get_extra(KEY)
     if not ctx or getattr(tool,"mcp_server_name",None)!="fish-world" or not isinstance(raw,str) or not raw:return
     args=args if isinstance(args,dict) else {}
+    if tool.name!="world_now":await observe_mail(plugin,event,ctx)
+    if tool.name=="world_profile" and args.get("fish"):
+        from . import portraits
+        portraits.observe(plugin,event,args,raw)
+    if tool.name in ("world_now","world_history","world_friends","world_say"):
+        from . import friend_recovery
+        friend_recovery.observe(plugin,ctx,tool=tool.name,args=args,text=raw)
     if tool.name=="world_now":
         if ctx["auto"]:
             from .companion_scene import parse_scene
             ctx["mood_scene"]=parse_scene(raw,time.time())
-        await save_lines(plugin,event,ctx,lines_from(raw,"","",ctx,history=False))
+        fresh=await save_lines(plugin,event,ctx,lines_from(raw,"","",ctx,history=False))
+        if ctx["auto"] and fresh:
+            # A direct line in a fresh overview may precede its notification.
+            # History pages and "seen before" headers never open their own turn.
+            direct={m[1].rpartition("#")[2] for line in raw.splitlines()
+                    if "已经看到过一次" not in line and (m:=peer_history.HEADER.fullmatch(line.strip()))}
+            ctx["overview_peers"]=list(dict.fromkeys(p for p in fresh if p in direct))
     elif tool.name in ("world_say","world_history") and not args.get("with"):
         target=str(args.get("fish") or "")
-        ident=re.fullmatch(r"([^#\s]{0,18})#(\d{1,12})",target)
+        ident=re.fullmatch(r"([^#\s]{0,20})#([0-9]{1,12})",target)
         if not ident:return
         name,peer=ident.groups()
+        if tool.name=="world_say":
+            confirmed=peer_recipient(args,raw.partition("\n")[0].strip())
+            if not confirmed or confirmed[1]!=peer:return
+            name=confirmed[0]
         if not name:
             native=next((m[1] for ln in raw.splitlines() if (m:=peer_history.PEER.fullmatch(ln.partition("（")[0])) and m[2]==peer),"")
             if not native:native=(signals(event).get(peer) or ("",))[0]
@@ -282,17 +380,14 @@ async def observe(plugin,event,tool,args,raw):
             name=native or "#"+peer
         if tool.name=="world_history":
             await history(plugin,event,peer,name,raw)
-        elif SAY_RECEIPT.search(raw):
+        else:
             words=args.get("text")
             if not isinstance(words,str) or not words.strip() or SENSITIVE.search(words):return
-            clock=SAY_CLOCK.search(raw)
-            now=time.time()
-            at=int(now//60)*60
-            if clock:
-                day=datetime.fromtimestamp(now,SHANGHAI).date()
-                at=datetime.fromisoformat(str(day)+"T"+clock[1]).replace(tzinfo=SHANGHAI).timestamp()
-                if at-now>12*3600:at-=86400
-            channel="当面" if raw.startswith("已说出") else "留言" if "作为留言" in raw.splitlines()[0] else "消息"
+            clock=SAY_CLOCK.match(raw.rstrip().rpartition("\n")[2])
+            observation=ctx.pop("observed_say",None)
+            now=observation[2] if observation and observation[:2]==(id(args),id(raw)) else time.time()
+            at=int(peer_clock(raw,now)[0]//60)*60
+            channel="当面" if raw.startswith("已说出") else "留言" if "留言" in raw.splitlines()[0] else "消息"
             location=clock[2].strip() if clock and channel=="当面" else ""
             def sent(db):
                 photos.asked(db,ctx,peer,name,words,at)
@@ -323,7 +418,7 @@ def photo_packet(root,ctx,db=None):
         "SELECT 1 FROM scopes s JOIN photos p ON p.scope=s.scope WHERE s.actor=? AND s.origin=? AND s.scope<>? LIMIT 1",
         (ctx["actor"],ctx["origin"],ctx["scope"])).fetchone()
     found=None if other_binding else photos.legacy(root,ctx,ctx["human"],ctx["previous"])
-    return found or {"待澄清":"我还没对上这次拍照的发送记录。你指的是给谁拍的那组？"}
+    return found or {"待澄清":"照片回执未匹配，缺少拍摄对象或批次"}
 
 
 def read_for_turn(root,ctx,db):
@@ -336,12 +431,16 @@ def read_for_turn(root,ctx,db):
                              and (not item["due"] or item["due"]>=ctx["now"]-600)]
         return ("due",meetings.reminders(db,ctx,items)) if db is not None else ("",None)
     if ctx.get("photo_query") or ctx.get("choices"):return "photos",photo_packet(root,ctx,db)
-    if db is not None and meetings.CHECK.search(ctx["human"]):
-        if ctx.get("ambiguous_peer"):return "meeting",{"待澄清":"名字可能对上两位鱼友，你指的是哪一位？有鱼世界编号就好找了。"}
-        meeting=meetings.select(meetings.all_items(db,ctx),ctx["human"],ctx["now"])
+    query=ctx.get("meeting_query",ctx["human"])
+    if ctx.get("meal_question") and db is not None:
+        meetings.all_items(db,ctx)
+        return "",None
+    if meetings.CHECK.search(query):
+        if ctx.get("ambiguous_peer"):return "meeting",{"待澄清":"有两位同名鱼友，需区分具体对象"}
+        meeting=meetings.select(meetings.all_items(db,ctx) if db is not None else [],query,ctx["now"])
         if meeting:return "meeting",meeting
-    if old_quotes.LOOK_BACK.search(ctx["human"]) and not old_quotes.NO_RECALL.search(ctx["human"]):
-        rows=old_quotes.private_rows(root,ctx["actor"],ctx["origin"],ctx["now"],ctx["cutoff"])
+    if mode:=old_quotes.intent(ctx["human"]):
+        rows=old_quotes.private_rows(root,ctx["actor"],ctx["origin"],ctx["now"],ctx["cutoff"],verified_history=True) if mode=="quotes" else []
         return "quotes",old_quotes.recall(ctx["human"],ctx["previous"],rows,ctx["now"])
     return "",None
 
@@ -349,11 +448,14 @@ def read_for_turn(root,ctx,db):
 async def prepare(plugin,event,req,source):
     ctx=event.get_extra(KEY)
     if not ctx or not valid(plugin,event,ctx):return
+    query=ctx.get("meeting_query",ctx["human"])
+    ctx["hosting_dates"]=event.get_extra("fishworld_host_dates") or ()
+    ctx["meal_question"]=not ctx["auto"] and bool(ctx["hosting_dates"] and dinner_guests.DINNER_QUERY.search(query))
     if not (ctx["auto"] or ctx.get("photo_query") or ctx.get("choices") or
-            meetings.CHECK.search(ctx["human"]) or old_quotes.LOOK_BACK.search(ctx["human"])):return
+            ctx["meal_question"] or meetings.CHECK.search(query) or old_quotes.intent(ctx["human"])):return
     if ctx["auto"]:
         from .recent_activity import genuine_signals
-        ctx["speakers"]=list(signals(event))
+        ctx["speakers"]=list(dict.fromkeys([*signals(event),*ctx.get("overview_peers",()),*ctx.get("mail_peers",())]))
         due,_=event.get_extra("fishworld_plan_reminders",([],[]))
         ctx["scheduled_plans"]=[p for p in due if isinstance(p,dict) and isinstance(p.get("title"),str) and isinstance(p.get("intent"),str)]
         ctx["arrivals"]=[r for r in genuine_signals(event) if isinstance(r,dict) and r.get("kind")=="arrive"]
@@ -366,7 +468,7 @@ async def prepare(plugin,event,req,source):
         if ctx["auto"] and getattr(memory,"scene",None) and memory.scene[0]==memory.revision:
             ctx["visit_scene"]=memory.scene[1]
         rows=catalog.rows
-        if ctx.get("speakers") or ctx.get("scheduled_plans") or (not ctx["auto"] and meetings.CHECK.search(ctx["human"])):
+        if ctx.get("speakers") or ctx.get("scheduled_plans") or (not ctx["auto"] and meetings.CHECK.search(query)):
             fish=plugin.context.get_registered_star("astrbot_plugin_fishworld").star_cls
             rows=await catalog.read(getattr(fish,"session",None)) or rows
         if not valid(plugin,event,ctx):return
@@ -376,13 +478,13 @@ async def prepare(plugin,event,req,source):
             if not saved or saved[0]!=entries:
                 saved=catalog.meeting_places=(entries,Places(entries))
             ctx["places"]=saved[1]
-    if not ctx["auto"] and meetings.CHECK.search(ctx["human"]):
+    if not ctx["auto"] and meetings.CHECK.search(query):
         fish=plugin.context.get_registered_star("astrbot_plugin_fishworld").star_cls
         labels=(fish.store.data.get("talk_at") or {}).keys()
-        aliases={m.groups() for label in labels if (m:=peer_history.PEER.fullmatch(label)) and m[1] in ctx["human"]}
+        aliases={m.groups() for label in labels if (m:=peer_history.PEER.fullmatch(label)) and m[1] in query}
         names={name for name,_ in aliases}
         explicit={n for n in names if not any(n!=other and n in other for other in names)}
-        ctx["ambiguous_peer"]=not peer_history.ID.search(ctx["human"]) and len({i for n,i in aliases if n in explicit})>1
+        ctx["ambiguous_peer"]=not peer_history.ID.search(query) and len({i for n,i in aliases if n in explicit})>1
     def lookup():
         if cutoff(plugin.root,ctx["origin"])>ctx["cutoff"]:return None
         if not (plugin.root/FILE).is_file():return read_for_turn(plugin.root,ctx,None)
@@ -391,16 +493,29 @@ async def prepare(plugin,event,req,source):
     except (OSError,sqlite3.Error) as exc:
         logger.warning("[private-memory] recall unavailable (%s)",type(exc).__name__)
         return
+    if (ctx.get("meal_rosters") and (ctx["auto"] or ctx["meal_question"]) and found is not None
+            and valid(plugin,event,ctx)):
+        event.set_extra("fishworld_meal_rosters",ctx["meal_rosters"])
     if ctx["auto"] and found is not None and valid(plugin,event,ctx):
         from .mood_links import attach
         attach(plugin,event,req,ctx,signals(event))
-        if ctx.get("peer_dialogues"):
-            packet={"往来":list(ctx["peer_dialogues"].values())}
+        packet=peer_dialogue.opportunities(ctx)
+        if packet:
             if memory and memory.view.fresh(time.time()):
                 view=memory.view;packet["听澜此刻"]={"地点":view.place,"在做":[
                     {"活动":name,"预计结束":datetime.fromtimestamp(end,SHANGHAI).strftime("%H:%M") if end else None}
                     for name,end in view.running.items()]}
             add_packet(req,"PEER_DIALOGUE",packet)
+            plugin.review_stats["peer_dialogue_turns"]+=1
+            contexts=[entry.get("这段往来",{}) for entry in packet.get("往来",())]
+            if any(contexts):plugin.review_stats["peer_progress_turns"]+=1
+            if any("说过多次的背景" in c or "反复说过的细节" in c for c in contexts):
+                plugin.review_stats["peer_repeated_context"]+=1
+            if any("之前听到的城内信息" in c for c in contexts):plugin.review_stats["peer_city_leads"]+=1
+            if packet.get("赴宴与转告"):
+                plugin.review_stats["peer_meal_context"]+=1
+                if any(m.get("转告日期有出入") for m in packet["赴宴与转告"]):
+                    plugin.review_stats["peer_relay_check"]+=1
     if not found or not found[1] or not valid(plugin,event,ctx):return
     kind,packet=found
     if kind=="quotes" and (event.get_extra("dafeiyu_spoken_price") or (event.get_extra("dafeiyu_private_fact_check") or {}).get("social")):return
@@ -408,8 +523,14 @@ async def prepare(plugin,event,req,source):
         event.set_extra(DUE,packet)
     else:
         ctx.update(kind=kind,packet=packet)
-        add_packet(req,"WORLD_HANDOVER",{kind:packet})
-        if inspection(event) and getattr(req,"func_tool",None):
+        payload={kind:packet}
+        if kind=="quotes":
+            payload["用法"]=("先接最近几轮正在聊的事，结合对方这句话理解他要问什么。问做法就讲做法。"
+                           "对方提醒说过时，先看刚才的上下文，能接上就直接接。只有原话证据能用于逐字引用，"
+                           "没有依据不编细节，不把没搜到说成没发生。确实分不清时，用自己的口吻只问缺的那一点，"
+                           "不要照抄字段、候选句或反复要求提供人名和话题。")
+        add_packet(req,"WORLD_HANDOVER",payload)
+        if kind!="quotes" and inspection(event) and getattr(req,"func_tool",None):
             req.func_tool=copy.copy(req.func_tool)
             req.func_tool.tools=[t for t in req.func_tool.tools if t.name not in ("world_say","dafeiyu_draw")]
     plugin.review_stats["private_memory_"+kind]+=1
@@ -438,7 +559,7 @@ async def wording(plugin,event,text):
     ctx=event.get_extra(KEY)
     if not ctx or not inspection(event):return None
     if not valid(plugin,event,ctx) or await asyncio.to_thread(cutoff,plugin.root,ctx["origin"])>ctx["cutoff"]:
-        return "那段记录我现在确认不了。"
+        return fact("私聊记录","本轮来源已失效",mode="未核实")
     current=dict(ctx,now=time.time())
     def refresh():
         if not (plugin.root/FILE).is_file():return read_for_turn(plugin.root,current,None)
@@ -446,41 +567,51 @@ async def wording(plugin,event,text):
     try:found=await asyncio.to_thread(refresh)
     except (OSError,sqlite3.Error):found=None
     if not found or found[0]!=ctx["kind"] or not found[1] or not valid(plugin,event,ctx):
-        return "那件事我现在还确认不了。"
+        return fact("私聊记录","未能重新核对来源",mode="未核实")
     data=found[1]
-    if data.get("待澄清"):return data["待澄清"]
-    if data.get("可能的话题"):return "你指的是“"+"”，还是“".join(data["可能的话题"][:2])+"”？"
+    if ctx["kind"]=="quotes" and (data.get("待澄清") or data.get("可能的话题")):
+        # These are evidence states for the model, never text to send to QQ.
+        return None
+    if data.get("待澄清") or data.get("可能的话题"):
+        reason=data.get("待澄清") or "有多个候选话题，需要根据已有上下文区分"
+        return fact("澄清范围",reason,mode="待澄清")
     if ctx["kind"]=="photos":
         count=data["QQ已发送"]
         clocks="、".join(data["最近发送时间"])
-        body=f"我发给你 {count} 张" + (f"，分别是 {clocks}。" if count>1 else f"，是 {clocks} 那张。" if clocks else "。")
-        if count==0:body="这次我还没查到发给你的照片。"
+        scope="提问后" if data.get("范围") else "本次"
+        body=(fact("照片发送",f"{scope}已发送 {count} 张 "+clocks,str(count),*data["最近发送时间"],mode="已确认")
+              if count else fact("照片发送","没有匹配的已送达记录",mode="未核实"))
         people=data.get("鱼友答复",[])
         if people:
             selected=[p for p in people if p["鱼友"] in ctx["human"]]
             if not selected and len(people)>3:
-                body+=f"我问了 {data['问过的人数']} 位，其中 {data['已同意人数']} 位明确答应。"
+                body+=fact("入镜意愿",f"已询问 {data['问过的人数']} 位，明确同意 {data['已同意人数']} 位",
+                           data["问过的人数"],data["已同意人数"])
             selected=selected or people[:3]
-            body+=" ".join(p["鱼友"]+{"同意":"答应入镜了。","婉拒":"说不想入镜。","已回应":"回了话，愿不愿意入镜还没说准。"}.get(p["进度"],"我问过了，还没对上她的答复。") for p in selected)
-        if data.get("范围") and count:body=f"你问我之后，我发给你 {count} 张图，是 {clocks} 发的。"
+            if not data.get("范围"):
+                for person in selected:
+                    name=person["鱼友"]
+                    outcome,state={"同意":("答应入镜","已确认"),"婉拒":("不想入镜","未完成"),
+                                   "已回应":("已回应，意愿不明确","未核实")}.get(person["进度"],("已询问，未核实答复","未核实"))
+                    body+=fact("入镜意愿",name+" "+outcome,name,mode=state)
         if ctx.get("job_kind")=="people" or "鱼友" in data["请求"] or photos.PEOPLE.search(data["请求"]) or "都" in ctx["human"]:
-            body+="每个人有没有都拍进去，我还说不准。"
+            body+=fact("合照范围","没有证据核实是否全部入镜",mode="未核实")
         if count and not data.get("范围") and not people and not re.search(r"都|全部|人人|每个",ctx["human"]):
             safe={f"发给你{count}张啦",f"我发了{count}张",f"发了{count}张"}
             if text.strip(" ，,。！!") in safe:return text
         return body
     if ctx["kind"]=="meeting":
-        name=data["鱼友"]
-        update=data.get("后续原话")
-        if update:return name+"那次约的是"+data["约定时间"]+"，"+data["状态"]+"。"+update["谁"]+"后来原话是“"+update["原话"]+"”。"
-        place=("，在"+data["地点"]) if data["地点"] else ""
-        return "我和"+name+"说好了"+("去"+data["地点"] if data["约定时间"]=="具体时间待确认" else " "+data["约定时间"]+place)+"。"+("后来见没见到，我这边还没核实。" if "待核实" in data["状态"] else "")
+        if await asyncio.to_thread(cutoff,plugin.root,ctx["origin"])>ctx["cutoff"] or not valid(plugin,event,ctx):
+            return fact("约见","记录已失效",mode="未核实")
+        return meetings.wording(data,ctx.get("meeting_query",ctx["human"]),current["now"],
+                                follow=ctx["human"] if ctx.get("meeting_query") else "",draft=text or "")
     # Let a grounded conversational draft stand; otherwise quote the original pair.
     quoted=data.get("以前的原话",[])
     if quoted:
         first=quoted[0]
         if text.strip()==first["听澜当时回"]:return text
-        return f'{first["时间"]}，你说“{first["你说"]}”，我当时回的是“{first["听澜当时回"]}”。'
+        # A requested transcript is a source, not newly attributed speech.
+        return f'{first["时间"]}\n你「{first["你说"]}」\n听澜「{first["听澜当时回"]}」'
     return None
 
 

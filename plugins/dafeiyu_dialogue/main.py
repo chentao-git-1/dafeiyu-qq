@@ -22,7 +22,11 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 from dafeiyu.dialogue.catalog import MemoryCatalog
 from dafeiyu.dialogue.bubbles import reply_text
 from dafeiyu.dialogue.context_builder import compose,automatic_items
+from dafeiyu.dialogue.companionship import learned_for_turn, wants_topic
+from dafeiyu.runtime.flow import private_message
+from dafeiyu.runtime.diagnostics import phase as measure_stage
 from dafeiyu.dialogue.contracts import ACTIVE_KEY, TurnContext
+from dafeiyu.dialogue.free_expression import OPEN as FACT_START, compose as express, compose_segments
 from dafeiyu.dialogue.retrieval import lexical_rank, recall_candidates, semantic_select
 from dafeiyu.dialogue.persona import replace_persona,attach_tool_contracts,character_for_persona
 from dafeiyu.dialogue.review import review, verify_revision, packet_key, ReviewResult, UNAVAILABLE, SCHEMA_RETRY
@@ -40,24 +44,29 @@ from dafeiyu.dialogue.deferred import DeferredLearning
 from dafeiyu.dialogue.action_facts import KEY as ACTION_FACTS, attach_action_facts
 from .growth_lifecycle import GrowthLifecycle
 from .evidence_context import EvidenceContext
-from .generation_workflow import GenerationWorkflow
+from .generation_workflow import GenerationWorkflow, start_direct_reads, finish_direct_reads
 from .public_sharing import PublicSharing
 from .relationship_memory import RelationshipContext
 from .world_observation import DAY_QUERY, WorldObservation, asks_body_status, asks_current_detail, binding_scope
 from .world_receipts import ledger_for
 from .route_receipts import ROUTE, note_route, prepare_route, set_request_id
-from . import action_continuity, owner_orders, fact_check, handovers, photo_reply, private_diary, world_prefetch
+from . import action_continuity, owner_orders, fact_check, handovers, photo_reply, private_diary, world_prefetch, living
+from . import lived_experience
 from .spoken_price import QUOTE, prior_price
 from .recent_closing import recent_bedtime_closing
 from .prompt_cache import choice_invitation
-from .conversation_clock import private_clock
+from .conversation_clock import apply_private_clock, private_clock, read_private_clock
 from . import followthrough, mood_timeline, self_mood, turn_audit
 from .world_activity import FLOW, proposed_share, quiet_result, raw_text
 from . import speech_receipt
 from .wardrobe import guard_draw, finish_draw, portrait_prompt, reserve_change
 
 
-@register('dafeiyu_dialogue', 'Local', '自主表达、真实相处记忆与送达后学习', '0.10.1')
+from . import owner_context
+from dafeiyu.initiative import continuity
+
+
+@register('dafeiyu_dialogue', 'Local', '自主表达、真实相处记忆与送达后学习', '0.11.75')
 class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicSharing, RelationshipContext, Star):
     optional_world_share=True
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -69,8 +78,10 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         self.review_stats = Counter()
         self._learning = None
         self._index = None
+        self._preview_jobs=set()
         self.provider_contracts=ProviderContracts(
             is_current=lambda: self.current_dialogue() is self,
+            queue_owner=lambda:getattr(self.context.get_registered_star('dafeiyu_runtime'),'star_cls',None),
             thinking_switches=config.get('private_thinking_switches') if isinstance(config, dict) else None,
         )
         self.world_observation = WorldObservation()
@@ -78,6 +89,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         self._growth=None;self.growth_task=None;self.growth_lock=asyncio.Lock()
         self.learning_ticks=Counter();self.learning_seen=deque(maxlen=512);self.learning_state_inflight=set()
         self.deferred_learning=DeferredLearning()
+        self.bond_tasks=set()
         self.learning_commit_lock=asyncio.Lock()
         context.register_web_api('/dafeiyu_dialogue/status', self.status, ['GET'], '统一对话资料数值状态（无正文）')
         context.register_web_api('/dafeiyu_dialogue/mood-history',self.mood_history,['GET'],'绑定私聊的心情曲线与已核实来源')
@@ -93,6 +105,24 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         if data["available"]:
             yield event.plain_result(mood_timeline.summary(data))
         event.stop_event()
+
+    def personal_health(self):
+        living.health(self)
+
+    def personal_interest_recheck(self,event):
+        living.diagnostic(self,event,"interest","reconsider")
+
+    def personal_gift(self,key,value,body):
+        living.initiative_gift(self,key,value,body)
+
+    def choose_old_photo(self,event,ident):
+        from .album import prepare_resend
+        return prepare_resend(event,ident)
+
+    def record_album_receipt(self,event,ident,receipt):
+        album=getattr(self,'memory_album',None)
+        if album and receipt and living.allowed(event):
+            album.launch(album.manual_receipt,ident,receipt.get('message_id'),event.get_extra('dafeiyu_context_epoch'))
 
     def current_dialogue(self):
         meta = self.context.get_registered_star('dafeiyu_dialogue')
@@ -114,14 +144,52 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
     def verified_portrait_prompt(self,prompt,worn):
         return portrait_prompt(prompt,worn)
 
+    def peer_picture(self,event,subject):
+        from . import portraits
+        return portraits.render(self,event,subject)
+
+    async def prepare_peer_picture(self,event,subject,explicit,seconds):
+        from . import peer_outfits
+        return await peer_outfits.prepare(self,event,subject,explicit,seconds)
+
+    async def peer_picture_delivered(self,event,receipt,work):
+        from . import peer_outfits
+        await peer_outfits.delivered(self,event,receipt,work)
+
+    @filter.on_astrbot_loaded()
+    async def bind_model_routes(self):
+        # At cold start AstrBot initializes its providers after loading plugins.
+        self.model_routes_ready=self.provider_contracts.bind_routes(self.context)
+
     async def initialize(self):
         self.provider_contracts.install_runner()
+        if getattr(getattr(self.context,'provider_manager',None),'inst_map',None):
+            await self.bind_model_routes()
+        await self.initialize_bonds()
+        await living.start(self)
+        from . import friend_recovery
+        self._friend_review=friend_recovery.start(self)
+        from . import portraits
+        self.peer_portraits=portraits.start(self)
         if self.growth_enabled():self.growth_task=asyncio.create_task(self.growth_loop())
 
     async def terminate(self):
         # Retire synchronously before pending background work gets another turn.
         self.provider_contracts.close()
+        for job in tuple(self._preview_jobs):job.cancel()
+        if self._preview_jobs:await asyncio.gather(*tuple(self._preview_jobs),return_exceptions=True)
+        portraits=getattr(self,"peer_portraits",None)
+        if portraits and portraits.task:
+            portraits.task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):await portraits.task
+        review=getattr(self,"_friend_review",None)
+        if review:
+            review.cancel()
+            with contextlib.suppress(asyncio.CancelledError):await review
+        if self.bond_tasks:
+            await asyncio.gather(*tuple(self.bond_tasks),return_exceptions=True)
         await self.deferred_learning.close()
+        await living.retire(self)
         if self.growth_task:
             self.growth_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):await self.growth_task
@@ -136,10 +204,12 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         enabled=self.growth_enabled()
         current=await self.sync_growth() if enabled else dict(revision=0,version=0,tendencies=[])
         return json_response(dict(enabled=enabled,global_personality=current,
+            change_log=await asyncio.to_thread(self.growth_store().audit_history,GLOBAL) if enabled else [],
             history=await asyncio.to_thread(self.growth_store().history,GLOBAL) if enabled and not current.get('world_unavailable') else [],
             statistics=await asyncio.to_thread(self.growth_store().status) if enabled else {},
             background_running=bool(self.growth_task and not self.growth_task.done()),
-            max_reviews_per_day=2,max_model_calls_per_review=2,min_distinct_experiences=3,min_span_hours=24,
+            max_reviews_per_day=5,normal_reviews_per_day=2,max_catchup_reviews_per_day=3,
+            max_model_calls_per_review=2,min_distinct_experiences=3,min_span_hours=24,
             private_feedback_scope='same_person_same_private_session',identity_mutable=False,contains_chat_content=False))
 
     async def rollback_personality(self):
@@ -184,6 +254,9 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         if self._index is None:
             self._index = SourceIndex(self.root / 'plugin_data/dafeiyu_dialogue/source_index.db')
         return self._index
+
+    def warm_private_followup(self,event,ticket):
+        owner_context.prewarm(self,event,ticket)
 
     def identity(self, event):
         natural = self.natural()
@@ -242,7 +315,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
     def hide_automatic_legacy_writes(req,group=False):
         if getattr(req,'func_tool',None) is not None:
             tools=copy.copy(req.func_tool)
-            names=('memorize_long_term_memory','jingjing_episodes')
+            names=('memorize_long_term_memory','jingjing_episodes','recall_long_term_memory')
             if group:names+=('recall_long_term_memory','forget_long_term_memory','dafeiyu_memory_review')
             for name in names:tools.remove_tool(name)
             req.func_tool=tools
@@ -252,6 +325,15 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         # Fail closed and avoid changing tools shared with the framework registry.
         req._dafeiyu_generation_binding=None
         req._dafeiyu_recent_private_reply=None
+        req._dafeiyu_recent_dialogue=None
+        req._dafeiyu_companion_turn=False
+        req._dafeiyu_private_media=()
+        req._owner_private_memory=False
+        event.set_extra(owner_context.KEY, ())
+        event.set_extra('dafeiyu_memory_affinity',{})
+        event.set_extra('dafeiyu_recall_claims',())
+        req.system_prompt = re.sub(r'\n?<!-- BEGIN_DAFEIYU_OWNER_RECALL -->.*?<!-- END_DAFEIYU_OWNER_RECALL -->',
+                                   '', getattr(req, 'system_prompt', '') or '', flags=re.S)
         req._dafeiyu_diary_pages=()
         req._dafeiyu_route_decision=False
         req._dafeiyu_outfit_choice=None
@@ -299,10 +381,15 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
             self.hide_automatic_legacy_writes(req,event.get_extra('dafeiyu_group_contract',False))
         if self.config.get('mode', 'shadow') == 'off':
             return
+        direct_reads=None
         try:
             turn = self.identity(event)
             natural = self.natural()
             source = natural.input_snapshot(event)
+            req._dafeiyu_companion_turn = (
+                turn.platform == 'dafeiyu-qq' and not turn.is_group and private_message(event)
+                and not event.get_extra('dafeiyu_semantic_forgetting')
+                and not re.match(r'^\s*[/!！]', source['text']))
             if event.get_extra('dafeiyu_generation_contract',False):event.set_extra('dafeiyu_native_request',req)
             if event.get_extra('dafeiyu_generation_contract',False) and self.feature('learning_v2'):
                 req.contexts,epoch=await asyncio.to_thread(self.learning_store().filter_context,turn.origin,req.contexts)
@@ -310,38 +397,77 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                 event.set_extra('dafeiyu_native_request',req)
             if event.get_extra(ACTIVE_KEY,False) and event.get_extra('dafeiyu_generation_contract',False):
                 photo_reply.prepare(event,req)
-            snapshot = await asyncio.to_thread(self.catalog(automatic=True).read, turn, time.time())
+                if req._dafeiyu_companion_turn and owner_context.archive.is_owner(turn):
+                    catalog=event.get_extra('dafeiyu_image_catalog')
+                    if event.get_extra('dafeiyu_draw_request') is req and isinstance(catalog,dict):
+                        value=json.dumps(catalog,ensure_ascii=False).replace('<','\\u003c')
+                        req._dafeiyu_private_media=('\n【本会话可用图片】'+value,)
+                if photo_reply.private_owner(event):
+                    drawing=self.context.get_registered_star('astrbot_plugin_dafeiyu_draw')
+                    status=getattr(getattr(drawing,"star_cls",None),"current_picture",None)
+                    if getattr(drawing,"activated",False) and callable(status):
+                        if receipt:=await status(event,source["text"]):
+                            event.set_extra("dafeiyu_private_picture_status",receipt)
+                            line="\n【上次私聊生图进展，仅供核对，勿重复提交或当作新请求】"+json.dumps(receipt,ensure_ascii=False).replace('<','\\u003c')
+                            req.system_prompt+=line
+                            if req._dafeiyu_companion_turn and owner_context.archive.is_owner(turn):
+                                req._dafeiyu_private_media=(*getattr(req,'_dafeiyu_private_media',()),line)
+            with measure_stage('catalog',event):
+                snapshot = await asyncio.to_thread(self.catalog(automatic=True).read, turn, time.time())
+            if event.get_extra('dafeiyu_generation_contract',False) and not turn.is_group:
+                from dafeiyu.dialogue.continuity import recent_context
+                req.contexts=recent_context(snapshot.items,req.contexts or [])
             if turn.is_group and event.get_extra('dafeiyu_generation_contract',False):
                 from .group_context import history
                 req.prompt=json.dumps({'speaker_qq':turn.actor,'text':source['text']},ensure_ascii=False)
                 if not event.get_extra('dafeiyu_group_context_prepared',False):
                     req.contexts=history(snapshot.items, origin=turn.origin)
                     event.set_extra('dafeiyu_group_context_prepared',True)
-            ranked = None
             on_demand=bool(event.get_extra('dafeiyu_generation_contract',False))
-            if event.get_extra(ACTIVE_KEY, False) and self.feature('retrieval_index_v2'):
-                index = self.source_index()
-                candidates=automatic_items(snapshot.items) if on_demand else snapshot.items
-                await asyncio.to_thread(index.sync, turn, candidates)
-                ranked = await asyncio.to_thread(index.rank, turn, source['text'], candidates)
-            # Only a verified artifact may supply the bot's own recent activity.
-            record, progress = await self.own_activity()
-            if event.get_extra('dafeiyu_generation_contract',False):attach_tool_contracts(req,event.get_extra('dafeiyu_dialogue_persona',''))
-            persona = event.get_extra('dafeiyu_dialogue_persona', '')
-            prompt, compacted = replace_persona(req.system_prompt, persona,
-                contract=event.get_extra('dafeiyu_generation_contract',False))
-            character=natural.dialogue_character() if hasattr(natural, 'dialogue_character') else None
-            character=character_for_persona(character, persona)
-            # The bound FishWorld heartbeat attaches its global tendencies at admission.
-            if self.growth_enabled() and event.get_extra('fishworld_heartbeat_snapshot') is None:
-                character=dict(character or {},growth=await self.growth_profile(turn))
+            ranked=clock_read=ordering=None
+            # Ranking and growth use distinct stores. Publish neither until the current
+            # turn has passed the ordinary source and scope checks.
+            async with asyncio.TaskGroup() as reads:
+                if on_demand and req._dafeiyu_companion_turn and event.get_extra(ACTIVE_KEY,False):
+                    binding=binding_scope(self.context,event)
+                    privacy=event.get_extra('dafeiyu_context_epoch')
+                    clock_read=reads.create_task(read_private_clock(
+                        natural,event,turn,source['text'],req.contexts,snapshot.privacy_cutoff))
+                if event.get_extra(ACTIVE_KEY, False) and self.feature('retrieval_index_v2'):
+                    index = self.source_index()
+                    candidates=automatic_items(snapshot.items) if on_demand else snapshot.items
+                    if (on_demand and req._dafeiyu_companion_turn and hasattr(index,'preview')
+                            and owner_context.archive.is_owner(turn)):
+                        ordering=reads.create_task(owner_context.rank_private(
+                            self,event,index,turn,source['text'],candidates))
+                    elif event.get_extra('fishworld_heartbeat_snapshot') and hasattr(index,"sync_and_rank"):
+                        with measure_stage('index',event):
+                            ranked = await asyncio.to_thread(index.sync_and_rank,turn,source['text'],candidates)
+                    else:
+                        with measure_stage('index',event):
+                            await asyncio.to_thread(index.sync, turn, candidates)
+                            ranked = await asyncio.to_thread(index.rank, turn, source['text'], candidates)
+                # The contract obtains verified works only on request and at review.
+                record, progress = (None,None) if on_demand else await self.own_activity()
+                if on_demand:attach_tool_contracts(req,event.get_extra('dafeiyu_dialogue_persona',''))
+                persona = event.get_extra('dafeiyu_dialogue_persona', '')
+                prompt, compacted = replace_persona(req.system_prompt, persona,contract=on_demand)
+                character=natural.dialogue_character() if hasattr(natural, 'dialogue_character') else None
+                character=character_for_persona(character, persona)
+                # The bound FishWorld heartbeat attaches its global tendencies at admission.
+                if self.growth_enabled() and event.get_extra('fishworld_heartbeat_snapshot') is None:
+                    character=dict(character or {},growth=await self.growth_profile(turn))
+            if ordering:ranked=ordering.result()
             if on_demand:
                 profile=(character or {}).get('stable_profile') or {}
-                character=default_character(character)
+                character=default_character(character,channel='group' if turn.is_group else 'chat',topic=source['text'])
+                if req._dafeiyu_companion_turn and self.growth_enabled():
+                    ranked,character=owner_context.personalized(self,event,turn,source['text'],ranked,character)
                 choice=(turn.platform=='dafeiyu-qq' and photo_reply.private_owner(event)
                         and choice_invitation(source['text']))
                 event.set_extra('dafeiyu_private_choice',choice)
-                if choice and isinstance(profile,dict):
+                opening = req._dafeiyu_companion_turn and photo_reply.private_owner(event) and wants_topic(source['text'])
+                if (choice or opening) and isinstance(profile,dict):
                     likes=profile.get('likes')
                     if isinstance(likes,list):
                         character['stable_profile']['likes']=[s for s in likes if isinstance(s,str) and 0<len(s)<=60][:4]
@@ -352,8 +478,24 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                 facts['recent_bedtime_closing'] = True
             if not turn.is_group and not event.get_extra('fishworld_wake_id'):
                 if event.get_extra(ACTIVE_KEY, False):
-                    clock, req._dafeiyu_recent_private_reply = await private_clock(
-                        natural, event, turn, source['text'], req.contexts, snapshot.privacy_cutoff)
+                    if clock_read is not None:
+                        current_epoch=(await asyncio.to_thread(self.learning_store().context_epoch)
+                                       if self.feature('learning_v2') else privacy)
+                        try:current=self.identity(event)
+                        except ValueError:current=None
+                        if (not current or (current.actor,current.origin)!=(turn.actor,turn.origin)
+                                or current_epoch!=privacy or event.get_extra('dafeiyu_context_epoch')!=privacy):
+                            # Discard only the speculative evidence. The existing source and
+                            # privacy gates remain responsible for the conversation itself.
+                            clock, req._dafeiyu_recent_private_reply = apply_private_clock(event,req,None)
+                        elif (current.message_id!=turn.message_id or self.natural() is not natural
+                                or binding_scope(self.context,event)!=binding):
+                            clock_read=None
+                        else:
+                            clock, req._dafeiyu_recent_private_reply = apply_private_clock(event,req,clock_read.result())
+                    if clock_read is None:
+                        clock, req._dafeiyu_recent_private_reply = await private_clock(
+                            natural, event, turn, source['text'], req.contexts, snapshot.privacy_cutoff, request=req)
                     if clock:
                         facts['conversation_time'] = clock
                 receipts = ledger_for(self).facts(self.context,event,time.time())
@@ -363,12 +505,14 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                 facts=facts,
                 character=character,
                 preferences={} if turn.is_group else natural.interaction_store().preferences(turn.actor),
-                life=None if on_demand else record,progress=None if on_demand else progress,
+                life=record,progress=progress,
                 works=() if on_demand else await self.conversation_works(event),
                 budget=self.config.get('memory_characters', 3600), ranked=ranked,
                 contract=event.get_extra('dafeiyu_generation_contract',False))
             if event.get_extra('dafeiyu_generation_contract',False):
                 from dafeiyu.dialogue.history_evidence import historical_tools
+                if req._dafeiyu_companion_turn:
+                    built = await owner_context.attach(self, event, turn, req, source['text'], built)
                 history_tools=historical_tools(req.contexts or [])
                 if (not event.get_extra('fishworld_wake_id')
                         and asks_current_detail(source['text']) and binding_scope(self.context, event)):
@@ -385,6 +529,11 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                     observation = self.world_observation.for_history(scope, now, history_tools)
                     if observation and not self.world_observation.mentioned_place(scope, source['text'], now):
                         history_tools.append(observation)
+                if self.feature('learning_v2'):
+                    from dafeiyu.dialogue.continuity import ToolHistory
+                    durable=await asyncio.to_thread(ToolHistory(self.learning_store()).read,turn.actor,turn.origin,source['text'],3)
+                    history_tools.extend(dict(id=r['id'],tool=r['tool'],result=r['content'],complete=r['complete'],
+                        at=r['at'],current_turn=False) for r in durable)
                 built.evidence['historical_tool_results']=history_tools
                 if not turn.is_group and not event.get_extra('fishworld_wake_id') and binding_scope(self.context,event):
                     recalled = prior_price(source['text'],snapshot.items,turn)
@@ -398,6 +547,15 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                                       +json.dumps(spoken,ensure_ascii=False).replace('<','\\u003c')+'\n<!-- END_DAFEIYU_SPOKEN_QUOTE -->')
                 if history_tools:
                     built=replace(built,prompt=built.prompt+'\n<!-- BEGIN_DAFEIYU_HISTORICAL_TOOLS -->\n本会话过去的工具回执，含按时间摘录的本人世界状态，只支持当时已查到的事实：'+json.dumps(history_tools,ensure_ascii=False).replace('<','\\u003c')+'\n<!-- END_DAFEIYU_HISTORICAL_TOOLS -->')
+                outgoing=event.get_extra('dafeiyu_confirmed_outgoing',[]) or []
+                if outgoing:
+                    receipts=[dict(id='outgoing:'+r['id'],at=r['at'],text=r['text'],status='confirmed_sent',source=r['source']) for r in outgoing[-3:]]
+                    built.evidence['confirmed_outgoing']=receipts
+                    built=replace(built,prompt=built.prompt+'\n<!-- BEGIN_DAFEIYU_SENT_RECEIPTS -->\n本会话后台实际发送过的消息回执；这些属于自己发出的内容，不证明对方已经读过，也不要求重复说：'+json.dumps(receipts,ensure_ascii=False).replace('<','\\u003c')+'\n<!-- END_DAFEIYU_SENT_RECEIPTS -->')
+                overview=await self.current_life_overview()
+                built.evidence['current_life_overview']=overview
+                if overview:
+                    built=replace(built,prompt=built.prompt+'\n<!-- BEGIN_DAFEIYU_LIFE_OVERVIEW -->\n今天实际日程的简短目录，仅用于相关近况；不是每轮话题或台词，计划不等于完成，详情按需查dafeiyu_self：'+json.dumps(overview,ensure_ascii=False).replace('<','\\u003c')+'\n<!-- END_DAFEIYU_LIFE_OVERVIEW -->')
                 if turn.is_group:
                     from .group_context import quoted
                     group_data=dict(current_speaker=turn.actor,origin=turn.origin,quoted=quoted(event),
@@ -419,6 +577,8 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                 if event.get_extra('dafeiyu_generation_contract', False):
                     provider=await self.context.get_using_provider_async(event.unified_msg_origin)
                     event.set_extra('dafeiyu_provider_json_mode',self.provider_contracts.install(provider))
+                    if req._dafeiyu_companion_turn and event.get_extra('dafeiyu_provider_json_mode'):
+                        direct_reads=start_direct_reads(self,event,req,source['text'])
                     sources = claim_sources(built.evidence)
                     event.set_extra('dafeiyu_claim_sources', sources)
                     learning_enabled = self.feature('learning_v2')
@@ -431,8 +591,10 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                             store = self.learning_store()
                             pending = await asyncio.to_thread(store.begin, turn, source['text'])
                             rows = await asyncio.to_thread(store.current, turn.actor, turn.origin)
-                            # Preferences and recent unresolved events need not share a literal noun with a follow-up.
-                            ordered=[r for r in rows if r['kind']=='preference'][:8]+[r for r in rows if r['kind']!='preference'][:8]
+                            ordered = learned_for_turn(rows, source['text'] if req._dafeiyu_companion_turn else '',
+                                                       turn.actor, turn.origin)
+                            if req._dafeiyu_companion_turn:
+                                ordered = owner_context.learning_order(rows, ordered, turn, source['text'])
                             learned=[];used=0
                             for row in ordered:
                                 projection={k:row[k] for k in ('id','owner','origin','kind','version','summary','condition','evidence','status','event_day','updated')}
@@ -445,12 +607,16 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                             await self.prepare_relationship_context(event,req,turn)
                     sources=claim_sources(built.evidence)
                     event.set_extra('dafeiyu_claim_sources',sources)
+                    audience = private_diary.audience(self, event)
                     req.system_prompt = request_contract(req.system_prompt, sources, learning_enabled,
                         nonce=event.get_extra('dafeiyu_generation_capability',''),
-                        owner_bubbles=private_diary.audience(self,event)=='owner')
+                        owner_bubbles=audience=='owner')
                     self.provider_contracts.bind_request(req,event.get_extra('dafeiyu_generation_capability'),
                         outgoing=event.get_extra('dafeiyu_confirmed_outgoing',()),
                         private_chat=turn.platform=='dafeiyu-qq' and not turn.is_group and not event.get_extra('fishworld_wake_id'),
+                        owner_cache_window=(self.config.get('owner_cache_window') is True
+                                            and audience in ('owner', 'world')
+                                            and not event.get_extra('fishworld_manual_wake')),
                         action_acks=lambda:ledger_for(self).current_acks(self.context,event,time.time()),
                         human=source['text'])
                     if event.get_extra('dafeiyu_provider_json_mode', False):
@@ -474,7 +640,11 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                 await handovers.prepare(self,event,req,source)
                 photo_reply.restrict_redraw(event,req,source['text'])
                 action_continuity.attach(self,event,req)
-                await action_continuity.prepare_owner_order(self,event,req)
+                if turn.origin == continuity.ORIGIN and not turn.is_group:
+                    await lived_experience.attach(self, event, req, getattr(snapshot, "privacy_cutoff", 0))
+                if not event.get_extra('dafeiyu_resuming_private_chat'):
+                    await action_continuity.prepare_owner_order(self,event,req)
+                living.prepare(self,event,req,source)
                 turn_progress.prepare(event, req, self.config.get('interim_min_expected_seconds', 5))
                 # Final fact/receipt guards and confirmed-delivery recording remain active.
         except asyncio.CancelledError:
@@ -491,6 +661,9 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                 await self.natural().natural_delivery_context(event, req)
                 await self.natural().prepare_spoken_style(event, req)
             self.hide_recall(req)
+        finally:
+            if direct_reads is not None:
+                await finish_direct_reads(event,direct_reads)
 
 
 
@@ -505,6 +678,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
 
     @filter.on_llm_request(priority=-sys.maxsize - 102)
     async def resume_promised_shift(self,event,req):
+        if event.get_extra('dafeiyu_resuming_private_chat'):return
         await action_continuity.resume_shift(self,event,req)
 
     @filter.on_llm_response(priority=-sys.maxsize + 1)
@@ -520,6 +694,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         if event.get_extra('dafeiyu_generation_contract', False):
             try:
                 await self.finalize_generation(event, response)
+                await action_continuity.home_tidy.after_home_event(self,event)
             finally:
                 f=event.get_extra(FLOW)
                 if f and f["auto"] and not event.get_extra("dafeiyu_world_share_final",False):
@@ -528,7 +703,8 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         if not response.completion_text.strip():return
         try:
             result = await self.reviewed(event, [response.completion_text], event.unified_msg_origin)
-            response.completion_text = await fact_check.wording(self,event,result.segments[0])
+            checked = await fact_check.wording(self,event,result.segments[0])
+            response.completion_text = await express(self,event,checked)
         except asyncio.CancelledError:
             response.completion_text = UNAVAILABLE
             raise
@@ -543,14 +719,33 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
 
     @filter.on_agent_done(priority=-sys.maxsize + 1)
     async def save_native_context(self,event,run_context,response):
+        delivered = event.get_extra('dafeiyu_confirmed_tool_reply')
+        if delivered:
+            # The runner has already appended the assistant turn. Detach both
+            # render paths, including an existing message chain's plain parts.
+            chain = getattr(response, 'result_chain', None)
+            if isinstance(getattr(chain, 'chain', None), list):
+                chain.chain.clear()
+            response.result_chain = None
+            response.completion_text = ''
+            event.set_extra('dafeiyu_generation_delivery_only', True)
+            logger.info('[owner-delivery] outcome=tool_already_sent')
         turn_audit.finish(event,getattr(self,"review_stats",None))
         if not event.get_extra('dafeiyu_generation_contract',False):return
         event.set_extra('dafeiyu_native_context',run_context)
-        event.set_extra('dafeiyu_native_expected_text',str(getattr(response,'completion_text','') or ''))
+        event.set_extra('dafeiyu_native_expected_text',str(delivered or getattr(response,'completion_text','') or ''))
         if event.get_extra('dafeiyu_generation_delivery_only',False) and run_context.messages:
             last=run_context.messages[-1]
-            if getattr(last,'role',None)=='assistant' and not getattr(last,'tool_calls',None):last._no_save=True
-            photo_reply.save_image(event,run_context)
+            if getattr(last,'role',None)=='assistant' and not getattr(last,'tool_calls',None):
+                if (delivered and event.get_extra('dafeiyu_generation_valid')
+                        and not event.get_extra('dafeiyu_semantic_forgetting')
+                        and not event.get_extra('dafeiyu_world_quiet')):
+                    from astrbot.core.agent.message import TextPart
+                    last.content = [TextPart(text=delivered)]
+                else:
+                    last._no_save=True
+            if not delivered:
+                photo_reply.save_image(event,run_context)
         turn_progress.save(event, run_context)
         if not self.feature('learning_v2'):return
         epoch=await asyncio.to_thread(self.learning_store().context_epoch)
@@ -567,7 +762,12 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
     @filter.after_message_sent(priority=-sys.maxsize)
     async def sync_confirmed_history(self,event):
         await followthrough.delivered(self,event)
+        await lived_experience.remember(self,event)
         await self_mood.delivered(self,event)
+        living.save(self,event)
+        # FishWorld already persists its receipts separately. A background
+        # runner must never rewrite a concurrently advancing QQ conversation.
+        if event.get_extra('fishworld_wake_id'):return
         if not event.get_extra('dafeiyu_generation_valid',False) or event.get_extra('dafeiyu_semantic_forgetting',False):return
         from dafeiyu.memory.content import content_text
         receipts=event.get_extra('dafeiyu_confirmed_delivery',[])
@@ -601,12 +801,15 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
     async def enqueue_learning(self, event):
         if (not self.feature('learning_v2') or not event.get_extra(ACTIVE_KEY,False)
                 or event.get_extra('dafeiyu_generation_final_text',None) is None
-                or event.get_extra('dafeiyu_semantic_forgetting',False)
-                or event.get_extra('dafeiyu_learning_enqueued',False)):
+                or event.get_extra('dafeiyu_semantic_forgetting',False)):
             return
         source=event.get_extra('dafeiyu_learning_source',None)
         receipts=event.get_extra('dafeiyu_confirmed_delivery',[])
         if not source or not any(r.get('kind')=='reply' and r.get('text') for r in receipts):return
+        try:self.queue_bond_receipt(event,source)
+        except Exception as error:
+            logger.warning('[qq-bonds] enqueue=%s',type(error).__name__)
+        if event.get_extra('dafeiyu_learning_enqueued',False):return
         if self.deferred_learning.submit(source['id'],lambda:self.commit_learning(event)):
             event.set_extra('dafeiyu_learning_enqueued',True)
             self.review_stats['learning_jobs_queued']+=1
@@ -630,6 +833,15 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
             if event.get_extra('dafeiyu_semantic_forgetting',False):return
             if event.get_extra('dafeiyu_context_epoch',None)!=await asyncio.to_thread(self.learning_store().context_epoch):return
             if not await asyncio.to_thread(self.learning_store().source_current,source):return
+            if (self.growth_enabled() and source['owner']==owner_context.owner_days.OWNER
+                    and source['origin']==owner_context.owner_days.ORIGIN and event.get_extra('dafeiyu_generation_valid',False)):
+                try:
+                    await asyncio.to_thread(owner_context.growth_archive.trace,self.growth_store(),source,
+                        event.get_extra('dafeiyu_context_epoch'),event.get_extra('dafeiyu_dialogue_evidence',{}),
+                        event.get_extra('dafeiyu_recall_claims',()),reply_text(receipts,event))
+                except Exception as error:
+                    self.review_stats['recall_trace_failed']+=1
+                    logger.warning('Private recall trace unavailable: %s',type(error).__name__)
             if self.model_verification_enabled() and event.get_extra('dafeiyu_learning_needs_check',False):
                 # A failed check is consumed once; delivery and later turns never retry it.
                 event.set_extra('dafeiyu_learning_needs_check',False)
@@ -689,12 +901,20 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                 self.natural().input_snapshot(event)['text'], items,
                 versions, confirmed=True)
             self.review_stats['learned_entities'] += len(saved)
+            if saved and source['owner']==owner_context.owner_days.OWNER and source['origin']==owner_context.owner_days.ORIGIN:
+                try:
+                    await asyncio.to_thread(self.natural().exchange_store().refresh_owner_links)
+                except Exception as error:
+                    self.review_stats['private_index_refresh_failed']+=1
+                    logger.warning('Private memory index refresh failed: %s',type(error).__name__)
         except Exception as error:
             self.review_stats['learning_failed'] += 1
             logger.warning('Dialogue learning unavailable: %s', type(error).__name__)
 
     @filter.on_using_llm_tool(priority=-sys.maxsize + 1)
     async def review_tool_message(self, event, tool, arguments):
+        from .peer_language import prepare as prepare_peer_speech
+        prepare_peer_speech(tool,arguments)
         experience.tool_started(event)
         await turn_progress.before(self, event, tool, arguments)
         action_continuity.before_read(event,tool,arguments)
@@ -721,6 +941,14 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         messages = arguments.get('messages', [])
         if not isinstance(messages, list):
             return
+        if audience == event.unified_msg_origin:
+            confirmed = {r["text"].strip() for r in event.get_extra("dafeiyu_confirmed_delivery", ()) or ()
+                         if r.get("kind") == "reply" and r.get("text")}
+            if confirmed:
+                # A repeated tool call may contain a new attachment or follow-up.
+                messages[:] = [part for part in messages if not (
+                    isinstance(part, dict) and part.get("type") == "plain"
+                    and isinstance(part.get("text"), str) and part["text"].strip() in confirmed)]
         positions = [i for i, part in enumerate(messages) if isinstance(part, dict)
             and part.get('type') == 'plain' and isinstance(part.get('text'), str) and part['text'].strip()]
         if not positions:
@@ -741,18 +969,43 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                 verified = await fact_check.wording(self,event,drafted)
                 if verified != drafted:
                     lines = verified.splitlines()
-                    focus = (event.get_extra(fact_check.KEY) or {}).get("focus")
-                    if focus in ("activity", "place") and len(lines) == len(positions) and all(lines):
+                    if len(lines) == len(positions) and all(lines):
                         for i, line in zip(positions, lines):
                             messages[i]["text"] = line
                     else:
                         messages[positions[0]]['text'] = verified
                         messages[:] = [m for i,m in enumerate(messages) if i not in positions[1:]]
                         positions = positions[:1]
+            if audience==event.unified_msg_origin and any(FACT_START in messages[i]["text"] for i in positions):
+                rendered=await compose_segments(self,event,[messages[i]["text"] for i in positions])
+                if len(rendered)!=len(positions):
+                    arguments["messages"]=[]
+                    return
+                for i,text in zip(positions,rendered):
+                    messages[i]["text"]=text
+                messages[:]=[part for i,part in enumerate(messages) if i not in positions or part['text'].strip()]
+                positions=[i for i,part in enumerate(messages) if isinstance(part,dict)
+                           and part.get('type')=='plain' and isinstance(part.get('text'),str) and part['text'].strip()]
+                if not positions:return
             f=event.get_extra(FLOW)
+            if audience==continuity.ORIGIN and audience==event.unified_msg_origin:
+                for i in positions:
+                    messages[i]['text']=continuity.public_text(messages[i]['text'])
+                messages[:]=[part for i,part in enumerate(messages) if i not in positions or part['text'].strip()]
+                positions=[i for i,part in enumerate(messages) if isinstance(part,dict)
+                           and part.get('type')=='plain' and isinstance(part.get('text'),str) and part['text'].strip()]
+                if not positions:
+                    return
             if f and f["auto"] and audience==event.unified_msg_origin:
                 text="\n".join(messages[i]['text'] for i in positions)
-                # Explicit tool delivery uses the same repeat check as a final update.
+                if audience==continuity.ORIGIN:
+                    fresh=await continuity.prepare(self.root,event,text,live=action_continuity.owner_progress(self,event))
+                    if fresh and fresh!=text:
+                        messages[positions[0]]['text']=fresh
+                        messages[:]=[part for i,part in enumerate(messages) if i not in positions[1:]]
+                        positions=positions[:1]
+                    text=fresh
+                # Tool and final replies use the same per-wake delivery reservation.
                 share=proposed_share(event,text,{"share":"chat","topic":text[:50]})
                 if not share:
                     arguments['messages']=[part for idx,part in enumerate(messages) if idx not in positions]
@@ -765,7 +1018,8 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         except Exception as error:
             self.review_stats['failed'] += 1
             logger.warning('Dialogue tool review unavailable: %s', type(error).__name__)
-            if self.config.get('response_review', 'enforce') != 'audit':
+            if self.config.get('response_review', 'enforce') != 'audit' or any(
+                    FACT_START in str(m.get('text','')) for m in messages if isinstance(m,dict)):
                 arguments['messages'] = []
 
     @filter.on_llm_tool_respond(priority=-sys.maxsize + 1)
@@ -781,6 +1035,9 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                   and not action_continuity.failed(result) and re.match(r"^好的[。，].{0,30}出发", raw_text(result))):
                 turn["speech_check_movement"] = True
         if action_continuity.is_local(result):
+            if (getattr(tool,'mcp_server_name',None)=='fish-world' and re.search(
+                    r"没(?:有)?重复|未重复|本次没再|已全带|未执行反向|没有再切换|这次没有重复|已经全带",raw_text(result)[:120])):
+                living.diagnostic(self,event,"duplicate","prevented")
             if getattr(tool,'name',None)=='world_do' and getattr(tool,'mcp_server_name',None)=='fish-world':
                 ledger_for(self).clear_pending(event,arguments.get('id'))
             return
@@ -833,6 +1090,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                 replies = page.get("replies")
                 if not isinstance(replies, list) or not any(isinstance(r, dict) and r.get("text") for r in replies):
                     return
+        living.observe(event,tool,arguments,text,failed)
         ledger_for(self).observe(self.context,event,tool,arguments,text,failed,time.time())
         if failed:
             return
@@ -845,11 +1103,16 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         else:
             row={'tool':getattr(tool,'name',''),'result':text if text and len(text)<=5000 else None,
                  'complete':bool(text and len(text)<=5000)}
+        source=event.get_extra('dafeiyu_learning_source',None)
+        if source and self.feature('learning_v2') and text:
+            from dafeiyu.dialogue.continuity import ToolHistory
+            await asyncio.to_thread(ToolHistory(self.learning_store()).record,source,getattr(tool,'name',''),arguments,text)
         rows = event.get_extra('dafeiyu_dialogue_tool_evidence', [])
         if len(rows) < 8:
             rows.append(row)
             event.set_extra('dafeiyu_dialogue_tool_evidence', rows)
         if getattr(tool, 'name', '') == 'send_message_to_user':
+            await lived_experience.remember(self,event)
             if event.get_extra("dafeiyu_share_offer"):
                 await followthrough.delivered(self,event)
                 if event.get_extra("dafeiyu_share_saved"):event.set_extra("dafeiyu_share_tool_sent",True)
@@ -857,7 +1120,7 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
 
     @filter.llm_tool(name='dafeiyu_recall')
     async def recall(self, event, query: str) -> str:
-        """按语义查有归属和来源的往事。只读，不发消息、不保存或创建任务。
+        """查当前会话真实聊天原文、约定、后台消息和过去工具回执；先查再回答记不记得。只读，无额外模型调用。
 
         Args:
             query(string): 想核对的人物、事情、时间或旧话的自然描述；查不到时不编原话
@@ -869,28 +1132,28 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
             snapshot = await asyncio.to_thread(self.catalog().read, turn, time.time())
             if self.feature('retrieval_index_v2'):
                 await asyncio.to_thread(self.source_index().sync, turn, snapshot.items)
-            # Do not cache source bodies; a forgotten record must not reappear in another turn.
-            lexical = lexical_rank(snapshot.items, query, limit=5)
-            candidates = recall_candidates(snapshot.items, query, turn.actor)
-            async def call(prompt, policy):
-                return await self.provider_call(event, prompt, policy, 'recall')
-
-            try:
-                rows = await semantic_select(query, candidates, call, actor=turn.actor)
-                method = 'semantic_selection'
-            except (ValueError, TypeError, TimeoutError):
-                rows = lexical[:5]
-                method = 'literal_fallback'
+            from dafeiyu.dialogue.continuity import local_recall,ToolHistory
+            rows=local_recall(snapshot,query);method='local_sources_and_recent_exchanges'
+            tool_history=await asyncio.to_thread(ToolHistory(self.learning_store()).read,turn.actor,turn.origin,query,4) if self.feature('learning_v2') else []
             # Re-read ACL and current records after an awaited call, including concurrent forgetting.
             current = await asyncio.to_thread(self.catalog().read, turn, time.time())
             offered = {item.id: item for item in current.items}
             rows = [item for item in rows if offered.get(item.id) == item]
+            calendar = {}
+            if owner_context.enabled(self, event, turn):
+                extra = await owner_context.collect(self, event, turn, event.get_extra('dafeiyu_native_request'),
+                                                    query, explicit=True)
+                if extra:
+                    rows = list({r.id:r for r in [*(m.item for m in extra), *rows]}.values())[:10]
+                    method += '_with_private_history'
+                calendar = owner_context.calendar_notes(rows, time.time())
             materials=event.get_extra('dafeiyu_dialogue_evidence',None)
             if isinstance(materials,dict):
                 materials['memory']=list({r['id']:r for r in [*materials.get('memory',[]),*[r.data() for r in rows]]}.values())
                 event.set_extra('dafeiyu_claim_sources',claim_sources(materials,event.get_extra('dafeiyu_dialogue_tool_evidence',[])))
-            return json.dumps({'records': [item.data() for item in rows], 'method': method,
-                'unavailable_sources': current.unavailable, 'complete_history': False}, ensure_ascii=False)
+            return json.dumps({'records': [item.data() for item in rows], 'method': method,'tool_history':tool_history,
+                'confirmed_outgoing':event.get_extra('dafeiyu_dialogue_evidence',{}).get('confirmed_outgoing',[]),
+                'unavailable_sources': current.unavailable, 'complete_history': False, **calendar}, ensure_ascii=False)
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -905,11 +1168,13 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         自行选择相关部分；可表达当下看法，不为凑话题读取旧进度。打算不证明正在做或做完。
 
         Args:
-            section(string): tools按需查操作细则，query填提醒与回访、长期记忆、共同经历、好友准入、数字生活、世界工具、发布空间或读取空间；expenses已确认的鱼世界支出；diary自己的私人日记，和主人聊天可读原文，鱼世界自主活动可回想与当前场景相关的感受；publications已发空间动态；agenda行程；thoughts打算与反思；works作品；interests偏好；fiction角色故事
+            section(string): tools按需查操作细则，query填提醒与回访、长期记忆、共同经历、好友准入、数字生活、世界工具、发布空间或读取空间；expenses已确认的鱼世界支出；diary自己的私人日记，和主人聊天可读原文，鱼世界自主活动可回想与当前场景相关的感受；publications已发空间动态；agenda行程；thoughts打算与反思；works作品；interests偏好；fiction角色故事；living生活手账与愿望；collection品类收藏；friends鱼友往来；album自主翻看私人旧照，按日期、画面关键词、页码或已知 drawing 编号回看；play游戏进度
             query(string): expenses填YYYY-MM-DD，默认今天；diary填日期、昨天、最近一篇或具体话题。thoughts或interests填正在讨论的问题
         """
         try:
             turn=self.identity(event)
+            if event.get_extra(ACTIVE_KEY,False) and section in ("living","collection","album","friends","play"):
+                return await living.query(self,event,section,query)
             if not event.get_extra(ACTIVE_KEY,False) or section not in ('tools','expenses','diary','publications','agenda','thoughts','works','interests','fiction'):
                 raise ValueError('Self lookup not authorized')
             if section=='tools':
@@ -1007,15 +1272,19 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
                 return json.dumps({'owner':owner,'records':[{k:r.get(k) for k in ('id','kind','summary','condition','status','event_day','version')} for r in rows],
                     'relationship_memory':relationships,'relationship_nature':'subjective_revisable_views'},ensure_ascii=False)
             offered=event.get_extra('dafeiyu_cognition_offered',{})
+            from dafeiyu.memory.exchanges import unresolved_forget
+            if unresolved_forget(self.natural().input_snapshot(event)['text']):
+                return json.dumps({'confirmed':False,'deleted':0,'reason':'unclear_reference'})
             if (action!='forget' or offered.get('owner')!=owner or not isinstance(record_ids,list)
                     or any(not isinstance(i,str) or i not in offered.get('versions',{}) for i in record_ids)):
                 raise ValueError('Review current records before deleting')
             removed=await asyncio.to_thread(self.learning_store().forget_entities,owner,
                 {i:offered['versions'][i] for i in record_ids})
-            if not turn.is_group:await asyncio.to_thread(self.revoke_contact_intents,owner)
-            await asyncio.to_thread(self.revoke_public_inspiration,owner,origin if turn.is_group else None)
-            if self._growth is not None and not turn.is_group:await asyncio.to_thread(self._growth.forget,owner)
-            await asyncio.to_thread(self.natural().forget_semantic,owner,origin,[])
+            # A reviewed note selection does not authorize deleting this
+            # person's conversations, projects or independent growth history.
+            if self._growth is not None and not turn.is_group and self.growth_enabled():
+                from dafeiyu.dialogue.growth import relation
+                await self.sync_growth(relation(owner,origin),owner,origin)
             event.set_extra('dafeiyu_memory_mutated_in_turn',True)
             event.set_extra('dafeiyu_semantic_forgetting',True)
             event.set_extra('dafeiyu_privacy_action','forget_selected')
@@ -1056,7 +1325,27 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
 
     async def status(self):
         relationship_state=await asyncio.to_thread(self.relationship_store().status) if self.relationship_enabled() else {}
-        return json_response({'version': '0.10.1', 'mode': self.config.get('mode', 'shadow'),
+        album=getattr(self,'memory_album',None)
+        return json_response({'version': '0.11.75', 'mode': self.config.get('mode', 'shadow'),
+            'model_routes_ready':getattr(self,'model_routes_ready',False),
+            'peer_portraits':self.peer_portraits.status() if getattr(self,'peer_portraits',None) else {},
+            'home_dinner_roster':True,
+            'memory_album':dict(ready=not album.closed,available=len(album.store.cache),
+                                queued=len(album.pending),sending=album.sending,last_delivery=album.last_delivery,
+                                **album.stats) if album else {'ready':False},
+            'async_history_validation':bool(getattr(self.provider_contracts,'history_adapter',None)),
+            'personal_ready':bool(living.available(self)),
+            'owner_recall_context':{'phase':'before_draft','shared_scene':True,'present_first':True,'links':True,
+                                    'recent_wording':True,'calendar':'Asia/Shanghai'},
+            'owner_spoken_memory':{'phase':'before_draft', 'voice':True, 'event_links':True, 'topics':True},
+            'owner_experience_context':{'dialogue':True, 'initiative':True, 'follow_up':True, 'phase':'before_draft'},
+            'owner_activity_progress':{'live':True,'clauses':True,'topic_rotation':True},
+            'owner_spoken_progress':{'shared_updates':True,'status_tails':True,'alternate':True},
+            'cache_layout':{'private_window':'schema_recheck', 'draw_receipt':'same_request',
+                            'world_history':'guarded_blocks', 'live_data':'background_first',
+                            'action_receipts':'after_live', 'format_retry':'after_tools',
+                            'tool_order':'stable_auto', 'closing_history':'full_window'},
+            'owner_progress_dedup':True,'filter_internal_headers':True,
             'relationship_memory':dict(enabled=self.relationship_enabled(),**relationship_state,
                 numeric_scores=False,count_based_levels=False,extra_model_calls=0,confirmed_delivery_only=True,
                 mutable_views=True,scope='same_person_same_conversation'),
@@ -1066,6 +1355,8 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
             'public_inspiration_extra_model_calls':0,
             'story_photo_narration':True,
             'active_portraits':len(self.active_portraits),
+            'background_photos':len(getattr(getattr(self.context.get_registered_star('astrbot_plugin_dafeiyu_draw'),
+                                                   'star_cls',None),'background_tasks',())),
             'world_action_continuity':{k:self.review_stats[k] for k in ('world_action_auto_turns','world_running_reused','world_invite_choices','world_invite_duplicates')},
             'world_idle_first_choice':{k:self.review_stats['world_idle_choice_'+k] for k in
                 ('observed','after_completion','repeat','new_reason','different','rest','read_only','other_tool')},
@@ -1079,15 +1370,28 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
             'private_choice_format_repairs':self.review_stats['private_choice_format_repairs'],
             'private_diary':{kind:self.review_stats['diary_'+kind] for kind in ('entry','excerpt','cue','missing')},
             'private_social_format_repairs':self.review_stats['private_social_format_repairs'],
+            'expression':{k:self.review_stats['expression_'+k] for k in ('needed','calls','composed','evidence_only','unavailable','no_provider','expired')},
             'private_memory_handover':{k:self.review_stats['private_memory_'+k] for k in ('photos','meeting','due','quotes')},
+            'peer_dialogue':{k:self.review_stats['peer_'+k] for k in ('dialogue_turns','progress_turns','repeated_context','eta_withheld')},
+            'home_storage':{k:self.review_stats['storage_'+k] for k in ('fridge','leave','throw','checked','unconfirmed','stock_unconfirmed','timeout','unavailable','observed','budget','resumed','before_activity','pickup','transferred','returned')},
             'private_world_fact_checks':{k:self.review_stats[k] for k in ('peer_history_reads','live_state_reads')},
             'self_details_on_demand':True,
             'project_reflections_require_query':True,
             'initial_interests_optional':True,
             'automatic_exchange_recall':False,
+            'owner_memory':dict(scope='owner_private_only',enabled=self.feature('learning_v2') and self.config.get('generation_contract',True),
+                max_turns=120,days=180,daily_index=True,confirmed_only=True,versioned_sources=True,
+                confirmed_archive_retention='until_explicit_forgetting',archive_limit=None,
+                adaptive_window=True,archive_topics=True,index_errors=self.review_stats['private_index_refresh_failed'],
+                recall_turns=self.review_stats['private_recall_turns'],recall_rows=self.review_stats['private_recall_rows']),
             'legacy_outgoing_sidecars_projected_at_provider':True,
             'personality_growth_enabled':self.growth_enabled(),
+            'memory_network':self.network_status(),
+            'followup_preview':{k:self.review_stats['followup_preview_'+k] for k in ('started','hit','unavailable')},
             'personality_growth_loop_running':bool(self.growth_task and not self.growth_task.done()),
+            'growth_context':dict(chat=True,initiative=True,world=True,receipt_feelings=True,trait_limit=None,
+                                  situations=True,personal_paths=True,foreground_model_calls=0,
+                                  independent_of_chat_budget=True,changes=['add','revise','retire']),
             'native_context_adapter_installed':self.provider_contracts.runner_adapter is not None,
             'legacy_adapter_ready': getattr(self.natural(), 'dialogue_context_protocol', 0) == 4,
             'active_private_user_count': len(self.config.get('active_private_users', [])),
@@ -1098,8 +1402,9 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
             'response_review': self.config.get('response_review', 'enforce') if self.model_verification_enabled() else 'off',
             'chat_model_verification':self.model_verification_enabled(), 'review_statistics': dict(self.review_stats),
             'contains_chat_content': False,
-            'background_model_calls':sum(self.review_stats.get(k+'_calls',0) for k in ('agenda','activity','initiative','direction','learning_check_background','learning_state','personality_growth','social_followthrough')),
+            'background_model_calls':sum(self.review_stats.get(k+'_calls',0) for k in ('agenda','activity','initiative','direction','learning_check_background','learning_state','personality_growth','social_followthrough','peer_portrait','peer_outfit')),
             'post_delivery_learning':self.deferred_learning.status(),
+            'relationship_receipts_pending':len(self.bond_tasks),
             'extra_qq_sends': 0,
             'source_databases_read_only': self.config.get('mode', 'shadow') != 'active',
             'learning_created': self._learning is not None,

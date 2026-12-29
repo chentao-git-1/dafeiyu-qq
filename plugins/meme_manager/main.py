@@ -34,6 +34,9 @@ from .mixins.commands import CommandMixin
 from .mixins.event_handlers import EventHandlerMixin, normalize_trigger_scope
 from .mixins.web_api import WebAPIMixin
 from .utils import dict_to_string, load_json
+from dafeiyu.initiative import stickers
+from dafeiyu.runtime.outbound import PREFIX as QQ_FRIEND
+from .meme_picker import TinglanStickers
 
 MEME_PROMPT_MARKER_START = "<!-- meme_manager_prompt:start -->"
 MEME_PROMPT_MARKER_END = "<!-- meme_manager_prompt:end -->"
@@ -295,7 +298,17 @@ class MemeSender(Star, WebAPIMixin, CommandMixin, EventHandlerMixin):
 
     async def initialize(self) -> None:
         """Start collection on plugin reload as well as initial startup."""
+        self.tinglan_stickers = None
+        if (PLUGIN_DATA_DIR/'packs'/stickers.PACK).is_dir():
+            self.tinglan_stickers = await asyncio.to_thread(TinglanStickers, self.context, PLUGIN_DATA_DIR)
+            logger.info('[chibi] loaded=%d categories=%d',len(self.tinglan_stickers.by_title),
+                        len(self.tinglan_stickers.groups))
         await self.auto_collect_manager.start()
+
+    @filter.on_platform_loaded()
+    async def load_qq_favorites(self):
+        if getattr(self, 'tinglan_stickers', None):
+            self.tinglan_stickers.warm()
 
     @filter.on_astrbot_loaded()
     async def _schedule_semantic_initial_rebuild(self):
@@ -347,14 +360,44 @@ class MemeSender(Star, WebAPIMixin, CommandMixin, EventHandlerMixin):
 
     @filter.on_llm_request(priority=99999)
     async def inject_meme_prompt(self, event: AstrMessageEvent, req: ProviderRequest):
+        if (getattr(self, 'tinglan_stickers', None)
+                and event.get_extra('dafeiyu_generation_contract')
+                and ((event.is_private_chat() and event.unified_msg_origin == QQ_FRIEND+str(event.get_sender_id()))
+                     or (event.get_extra('dafeiyu_group_contract') and event.get_extra('dafeiyu_group_addressed')
+                         and event.unified_msg_origin == stickers.GROUP+str(event.get_group_id())))
+                and not any(event.get_extra(k) for k in ('fishworld_manual_test','fishworld_manual_wake',
+                            'cron_job','cron_payload','dafeiyu_semantic_forgetting'))
+                and self._scope_allows_llm_origin(event)):
+            # Use one compact, stable menu in place of the raw-text markup
+            # prompt. Never start the optional emotion or search models.
+            self._remove_semantic_tool(req)
+            event.set_extra(stickers.READY, True)
+            event.set_extra(stickers.RENDERER, self.tinglan_stickers)
+            previous = self.tinglan_stickers.latest(event.unified_msg_origin)
+            event.set_extra(stickers.PREVIOUS, previous)
+            hint = stickers.HINT
+            if event.is_private_chat() and not event.get_extra('fishworld_wake_id'):
+                hint += stickers.PRIVATE_HINT
+            if previous:
+                # The existing receipt section moves to the live end of the
+                # provider payload, away from cached history and system rules.
+                hint += ('\n<!-- BEGIN_DAFEIYU_SENT_RECEIPTS -->\n本会话上一张Q版表情回执：'
+                         + previous.note() + '\n<!-- END_DAFEIYU_SENT_RECEIPTS -->')
+            req.system_prompt = self._strip_meme_prompt(req.system_prompt) + self._wrap_meme_prompt(hint)
+            return
         return await self._inject_meme_prompt_impl(event, req)
 
     @filter.on_llm_response(priority=99999)
     async def resp(self, event: AstrMessageEvent, response: LLMResponse):
+        if event.get_extra(stickers.READY):
+            # The dialogue handler parses the visible field after JSON decoding.
+            return
         return await self._resp_impl(event, response)
 
     @filter.on_decorating_result(priority=99999)
     async def on_decorating_result(self, event: AstrMessageEvent):
+        if event.get_extra(stickers.READY):
+            return
         original = event.get_result()
         existing = {id(part) for part in original.chain if isinstance(part, Image)} if original else set()
         value = await self._on_decorating_result_impl(event)
@@ -365,7 +408,32 @@ class MemeSender(Star, WebAPIMixin, CommandMixin, EventHandlerMixin):
 
     @filter.after_message_sent()
     async def after_message_sent(self, event: AstrMessageEvent):
+        if event.get_extra(stickers.READY):
+            self._confirmed_chibi(event)
+            return
         return await self._after_message_sent_impl(event)
+
+    def _confirmed_chibi(self, event):
+        if (event.get_extra(stickers.QUEUED) or not event.get_extra('dafeiyu_generation_valid')
+                or event.get_extra('dafeiyu_generation_failure_kind')
+                or event.get_extra('dafeiyu_semantic_forgetting') or event.get_extra('dafeiyu_world_quiet')
+                or event.unified_msg_origin != QQ_FRIEND+str(event.get_sender_id())):
+            return
+        rows = event.get_extra('dafeiyu_confirmed_delivery') or ()
+        body = '\n'.join(r['text'] for r in rows if r.get('kind')=='reply' and r.get('text'))
+        if not body:
+            return
+        event.set_extra(stickers.QUEUED, True)
+        world = bool(event.get_extra('fishworld_wake_id'))
+        lane = 'world' if world else 'private'
+        choice = event.get_extra(stickers.CHOICE)
+        if not choice:
+            logger.info('[chibi] lane=%s outcome=text_only decision=%s', lane,
+                        event.get_extra(stickers.DECISION) or 'unavailable')
+            return
+        stickers.enqueue(self.context, event.unified_msg_origin, choice, body, lane,
+                         query='' if world else event.message_str,
+                         previous=event.get_extra(stickers.PREVIOUS))
 
     def _get_image_host_type(self) -> str:
         image_host = self._read_config_value(
@@ -1023,6 +1091,8 @@ class MemeSender(Star, WebAPIMixin, CommandMixin, EventHandlerMixin):
             return dumps_result({"ok": False, "reason": "语义查询失败"})
 
     async def terminate(self):
+        if getattr(self,'tinglan_stickers',None):
+            await self.tinglan_stickers.close()
         if getattr(self, "auto_collect_manager", None):
             await self.auto_collect_manager.close()
         install_tasks = list(getattr(self, "_community_install_tasks", set()))

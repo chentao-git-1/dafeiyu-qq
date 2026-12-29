@@ -1,8 +1,10 @@
 """Ground private outfit and sleep decisions in the bound fish's native receipts."""
 import copy
+from dafeiyu.dialogue.free_expression import fact
 from datetime import datetime, timedelta
 import re
 
+from . import world_prefetch
 from .prompt_cache import previous_reply
 from .route_receipts import fish_tool, latest_role
 from .world_activity import now_facts
@@ -142,8 +144,12 @@ async def prepare(plugin, event, check, action, view, read):
         already_wearing = target not in ("衣服", "衣裳") and matches_outfit(target, worn)
         choices = {}
         if mode == "act" and not changing and not already_wearing:
-            raw = await lookup("world_profile", {})
-            choices = wardrobe_choices(raw) or wardrobe_choices(await lookup("world_now", {}))
+            page = world_prefetch.fresh_menu(plugin, event)
+            if page and page.get("wardrobe_complete"):
+                choices = wardrobe_choices(page["result"])
+            if not choices:
+                raw = await lookup("world_profile", {})
+                choices = wardrobe_choices(raw) or wardrobe_choices(await lookup("world_now", {}))
         action.update(worn=worn, changing=changing, already_wearing=already_wearing,
                       choices={ident:name for ident,name in choices.items() if name != worn and matches_outfit(target,name)})
         return dict(请求="核对穿着" if mode == "check" else "自行决定是否现在换装，愿意就用 world_update 的 outfit 和衣柜里的真实编号；也可以直说想晚点换。",
@@ -267,13 +273,18 @@ def observe(action, name, args, report):
 def sleep_summary(action):
     start, wake = action.get("start"), action.get("wake")
     if wake:
-        return (f"我那一觉是 {minute(start)} 开始睡的，{minute(wake)} 醒的。" if start else
-                f"我那一觉是 {minute(wake)} 醒的，几点睡着的还说不准。")
+        end=minute(wake)
+        if start:
+            begin=minute(start)
+            return fact("睡眠",f"{begin} 入睡，{end} 醒来",begin,end,mode="已确认")
+        return fact("睡眠",end+" 醒来，入睡时间不明",end,mode="未核实")
     if action.get("sleeping"):
-        return f"我从 {minute(start)} 开始睡，这一觉还没醒。" if start else "我这会儿还在睡，这一觉还没醒。"
+        begin=minute(start) if start else ""
+        return fact("睡眠",begin+" 仍在睡，还没醒",begin,mode="未完成")
     if start:
-        return f"我在 {minute(start)} 开始睡了，几点醒的还说不准。"
-    return "我还说不准那一觉是什么时候睡、什么时候醒的。"
+        begin=minute(start)
+        return fact("睡眠",begin+" 入睡，醒来时间未确认",begin,mode="未核实")
+    return fact("睡眠","入睡和醒来时间均无可靠记录",mode="未核实")
 
 
 def correction(action, sentence):
@@ -290,12 +301,12 @@ def correction(action, sentence):
             if NEGATIVE.search(clause):
                 continue
             if AWAKE.search(clause) or re.search(CLOCK, clause) or not action.get("sleeping"):
-                return sleep_summary(action) if action.get("sleeping") else "我还没确认睡下，先跟你说声晚安。"
+                return sleep_summary(action) if action.get("sleeping") else fact("睡眠","入睡未确认",mode="未核实")
         elif WORN.search(clause) or CHANGING.search(clause):
             worn = action.get("changed") or action.get("worn", "")
             if NEGATIVE.search(clause):
                 if action["mode"] == "check" and matches_outfit(action["target"], worn):
-                    return f"我这会儿穿着{worn}呢。"
+                    return fact("当前穿着",worn,worn,mode="已确认")
                 continue
             clothes = [g[0] for g in GARMENT.finditer(clause)]
             if CHANGING.search(clause) and not WORN.search(CHANGING.sub("", clause)) and action.get("changing"):
@@ -303,13 +314,13 @@ def correction(action, sentence):
                     continue
             if action.get("changed") and all(matches_outfit(g, worn) for g in clothes):
                 if re.search(CLOCK, clause) or CHANGING.search(clause):
-                    return f"我已经换上{worn}啦。"
+                    return fact("已换装",worn,worn,mode="已确认")
                 continue
             if action.get("changing"):
-                return "我刚开始换，还没换好呢。"
+                return fact("换装","正在换，还没换好",mode="未完成")
             if worn:
-                return f"我身上穿着{worn}呢。"
-            return "我还没确认换好呢。"
+                return fact("当前穿着",worn,worn,mode="已确认")
+            return fact("换装","状态未核实",mode="未核实")
     return None
 
 

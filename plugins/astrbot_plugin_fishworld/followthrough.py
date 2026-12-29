@@ -8,7 +8,7 @@ import time
 
 from .core import StateStore
 from .self_mood import apply_feelings, audience, mood_view, number
-from . import mood_history
+from . import growth_actions, mood_history
 from .intentions import Intentions
 
 
@@ -106,16 +106,29 @@ class Followthrough(Intentions):
             if not scope or self.mood_scope(event)!=scope:
                 event.set_extra("dafeiyu_mood_write_result","scope_changed")
                 return False
-            status, count = await self._store_feelings_async(scope, event.unified_msg_origin, turn, changes, time.time())
+            links={}
+            if self.follow_scope(event)==scope and self.watch_key_matches():
+                links=growth_actions.feeling_links(event)
+            status, count = await self._store_feelings_async(scope, event.unified_msg_origin, turn, changes, time.time(),links=links)
             if not count:
                 event.set_extra("dafeiyu_mood_write_result", status)
                 return False
             event.set_extra("dafeiyu_mood_accepted", count)
             return True
 
-    async def _store_feelings_async(self, scope, origin, turn, changes, now):
+    def _attach_feelings(self,accepted,links,now,changes):
+        old=self.store.data.get("growth_actions")
+        if links:
+            try:
+                self.store.data["growth_actions"]=growth_actions.with_feelings(self.store.data,accepted,links,now,changes)
+            except (KeyError,TypeError,ValueError,AttributeError,OverflowError):
+                # An unavailable activity must not prevent saving a normal mood.
+                pass
+        return old
+
+    async def _store_feelings_async(self, scope, origin, turn, changes, now,*,links=None):
         if type(self.store).save is not StateStore.save or "save" in vars(self.store):
-            return self._store_feelings(scope, origin, turn, changes, now)
+            return self._store_feelings(scope, origin, turn, changes, now,links=links)
         old = self.store.data.get("self_mood")
         accepted = []
         new = apply_feelings(old, turn, changes, now, audience(origin), accepted=accepted)
@@ -127,15 +140,16 @@ class Followthrough(Intentions):
         previous = self.store.data.get("mood_journal")
         journal = mood_history.append(previous, scope, old, new, accepted, now)
         self.store.data.update(self_mood=new, mood_journal=journal)
+        ledger=self._attach_feelings(accepted,links,now,changes)
         try:
             payload = self.store.serialize()
             await asyncio.to_thread(self.store.write_serialized, payload)
         except Exception:
-            self.store.data.update(self_mood=old, mood_journal=previous)
+            self.store.data.update(self_mood=old, mood_journal=previous,growth_actions=ledger)
             raise
         return "updated", len(accepted)
 
-    def _store_feelings(self, scope, origin, turn, changes, now):
+    def _store_feelings(self, scope, origin, turn, changes, now,*,links=None):
         """Commit the mood and its journal together under the caller's binding lock."""
         old = self.store.data.get("self_mood")
         accepted = []
@@ -148,16 +162,17 @@ class Followthrough(Intentions):
         previous = self.store.data.get("mood_journal")
         journal = mood_history.append(previous, scope, old, new, accepted, now)
         self.store.data.update(self_mood=new, mood_journal=journal)
+        ledger=self._attach_feelings(accepted,links,now,changes)
         try:
             self.store.save()
         except Exception:
-            self.store.data.update(self_mood=old, mood_journal=previous)
+            self.store.data.update(self_mood=old, mood_journal=previous,growth_actions=ledger)
             raise
         return "updated", len(accepted)
 
     def reply_wait_mood_binding(self, origin):
         """Capture the owner's current private binding before the companion sends."""
-        owner = "7000000001"
+        owner = '7000000001'
         if (origin != "dafeiyu-qq:FriendMessage:" + owner or self.storage_error
                 or not self.store or not self.config.get("enabled", True)):
             return None
@@ -166,7 +181,7 @@ class Followthrough(Intentions):
         if (not state.get("key_hash") or bound.get("umo") != origin or bound.get("group_id")
                 or bound.get("message_type") != "FriendMessage" or bound.get("platform_id") != "dafeiyu-qq"
                 or bound.get("session_id") != owner or bound.get("sender_id") != owner
-                or bound.get("self_id") != "7000000002"):
+                or bound.get("self_id") != '7000000002'):
             return None
         return _ReplyWaitBinding(state, bound, state["key_hash"])
 

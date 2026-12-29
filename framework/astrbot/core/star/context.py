@@ -463,7 +463,7 @@ class Context:
         """
         prov = self.provider_manager.inst_map.get(provider_id)
         if provider_id and not prov:
-            logger.warning(
+            logger.debug(
                 f"Provider {provider_id} was not found. Its provider or model ID "
                 "may have been changed."
             )

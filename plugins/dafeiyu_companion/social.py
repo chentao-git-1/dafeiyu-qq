@@ -8,14 +8,15 @@ import sqlite3
 import time
 
 from astrbot.api import logger
-from astrbot.api.event import MessageChain
-from astrbot.core.message.components import Plain
 from dafeiyu.dialogue.catalog import MemoryCatalog
 from dafeiyu.dialogue.contracts import TurnContext
 from dafeiyu.dialogue.self_context import default_character
-from dafeiyu.initiative.social_intents import SocialIntentStore,SocialReply
+from dafeiyu.initiative.social_intents import SocialIntentStore
+from dafeiyu.initiative import continuity, stickers
 from dafeiyu.initiative.social_policy import choose,TZ
 from dafeiyu.social.store import DEFAULT,OWNER,can_notify_profile
+from dafeiyu.memory.owner_days import safe
+from .conversation_evidence import interaction_view, recent_interactions
 from .reply_expectation import expects_reply
 
 BOT='7000000002'
@@ -79,20 +80,31 @@ class SocialEngine:
         if path is None:return False
         return bool(MemoryCatalog._read(path,"SELECT 1 FROM posts WHERE tid=? AND uin=? AND status='approved'",(row['source']['post_tid'],BOT)))
 
-    async def packet(self,row,allow_public):
+    async def packet(self,row):
         peer=row['peer'];now=self.clock();state=await asyncio.to_thread(self.store.peer,peer)
         controller=self.active('dafeiyu_dialogue');natural=self.active('dafeiyu_natural_chat')
         if controller is None or natural is None:raise RuntimeError('Dialogue context unavailable')
         turn=TurnContext(peer,self.origin(peer),PLATFORM,'social:'+row['id'],now)
         snapshot=await asyncio.to_thread(controller.catalog().read,turn,now)
+        cutoff=getattr(snapshot,'privacy_cutoff',0)
         # Only this person's own private evidence is offered, never other contacts' records.
         private=[dict(r.data(),time_beijing=dt.datetime.fromtimestamp(r.recorded_at,TZ).isoformat()) for r in sorted(snapshot.items,key=lambda r:r.recorded_at,reverse=True)
-            if r.owner==peer and r.origin==turn.origin and r.kind in ('exchange','preference','event','fact')][:8]
-        outgoing=MemoryCatalog._read(self.root/'plugin_data/dafeiyu_runtime/outgoing.db',
-            'SELECT message_id,sent_at,body FROM outgoing WHERE qq=? ORDER BY sent_at DESC LIMIT 4',(peer,))
-        outgoing=[dict(r,time_beijing=dt.datetime.fromtimestamp(r['sent_at'],TZ).isoformat()) for r in outgoing]
+            if r.owner==peer and r.origin==turn.origin and cutoff<r.recorded_at<=now
+            and r.kind in ('exchange','preference','event','fact')][:8]
+        outgoing=await asyncio.to_thread(MemoryCatalog._read,self.root/'plugin_data/dafeiyu_runtime/outgoing.db',
+            'SELECT o.message_id,o.sent_at,o.body FROM outgoing o WHERE o.qq=? AND o.sent_at>? AND o.sent_at<=? '
+            'AND NOT EXISTS (SELECT 1 FROM forgotten_outgoing f WHERE f.qq=o.qq AND f.message_id=o.message_id) '
+            'ORDER BY o.sent_at DESC,o.rowid DESC LIMIT 4',(peer,cutoff,now))
+        outgoing=[dict(r,time_beijing=dt.datetime.fromtimestamp(r['sent_at'],TZ).isoformat()) for r in outgoing if safe(r['body'])]
+        shown={r['id'] for r in private}
+        recent=recent_interactions((r for r in snapshot.items if r.id in shown),peer,turn.origin,cutoff=cutoff,now=now)
+        interaction=interaction_view(recent,((r['sent_at'],r['body']) for r in outgoing),now,cutoff)
         label=next((name for name,uid in self.plugin.family.items() if str(uid)==peer),'朋友')
-        character=default_character(natural.dialogue_character())
+        character=dict(natural.dialogue_character() or {})
+        if callable(getattr(controller,'growth_profile',None)):
+            character['growth']=await controller.growth_profile(turn)
+        subject=' '.join(str(row['source'].get(k) or '') for k in ('post_text','comment'))
+        character=default_character(character,channel='initiative',topic=subject)
         relationships=await controller.relationship_profile(turn) if callable(getattr(controller,'relationship_profile',None)) else []
         timing=dict(beijing_now=dt.datetime.fromtimestamp(now,TZ).isoformat(),peer_state=state,
             contact_settings=self.permission(peer))
@@ -102,22 +114,48 @@ class SocialEngine:
             post_time_beijing=dt.datetime.fromtimestamp(row['source']['post_at'],TZ).isoformat())
         previous={k:row['decision'].get(k) for k in ('intention','reason','when')} if row['decision'].get('_context_key')==fingerprint else {}
         return dict(target=dict(relationship=label,verified_author=True),public_material=public,
-            private_context=dict(records=private,confirmed_outgoing=outgoing,relationship_memory=relationships),character=character,timing=timing,
+            private_context=dict(records=private,confirmed_outgoing=outgoing,relationship_memory=relationships,
+                                 对话脉络=interaction),character=character,timing=timing,
             owner_requested=bool(row['requested']),owner_requested_at=dt.datetime.fromtimestamp(row['created'],TZ).isoformat() if row['requested'] else None,
-            allow_public_reply=bool(allow_public and not row['requested']),previous_intention=previous),state['epoch'],fingerprint
+            previous_intention=previous),state['epoch'],fingerprint
 
-    async def evaluate(self,row,allow_public=False,provider=None):
-        packet,epoch,fingerprint=await self.packet(row,allow_public)
+    async def owner_draft(self,peer):
+        if peer!=OWNER:return None
+        getter=getattr(self.active('dafeiyu_dialogue'),'learning_store',None)
+        if not callable(getter):return None
+        epoch=await asyncio.to_thread(lambda:getter().context_epoch())
+        return continuity.open_draft(self.root,epoch,'空间留言后的私聊',(),self.clock())
+
+    async def evaluate(self,row):
+        packet,epoch,fingerprint=await self.packet(row)
         if not await asyncio.to_thread(self.store.claim,row['id'],epoch):return None
+        view=None
         try:
-            if provider is None:provider=await self.context.get_using_provider_async(self.origin(row['peer']))
+            view=await self.owner_draft(row['peer'])
+            private=packet['private_context']
+            sent=private['confirmed_outgoing']
+            if sent:
+                last=sent[0]
+                last_in=packet['timing']['peer_state'].get('last_in') or 0
+                private['上条发送后的往来']=dict(有后续来信=last_in>last['sent_at'],
+                    上条是问句=expects_reply(last['body']),
+                    提示='来信未必答了这个问题。结合这条留言和私聊，自选接着问、说新感受、换题或不发。')
+            if view:
+                delivered=tuple(continuity.Said(r['sent_at'],r['body'],'private_api') for r in sent)
+                if cues:=continuity.sharing_cues(delivered,self.clock(),view):
+                    private['分享前的近况']=cues
+            provider=await self.context.get_using_provider_async(self.origin(row['peer']))
             if provider is None:raise RuntimeError('Social provider unavailable')
             controller=self.active('dafeiyu_dialogue')
             provider=controller.metered_provider(provider,'social_followthrough',structured=False)
-            decision=await asyncio.wait_for(choose(provider,packet,self.clock()),timeout=40)
+            if note := stickers.last_note(self.context,self.origin(row['peer'])):
+                packet['private_context']['本会话上一张Q版表情回执']=note
+            decision=await asyncio.wait_for(choose(provider,packet,self.clock(),
+                                            reactions=bool(stickers.service(self.context))),timeout=40)
+            continuity.drafting(view,decision.get('private_message'))
             if self.permission(row['peer']) is None or not self.source_valid(row):
                 await asyncio.to_thread(self.store.cancel,row['id'],'source_or_permission_withdrawn');return None
-            _,current_epoch,current_fingerprint=await self.packet(row,False)
+            _,current_epoch,current_fingerprint=await self.packet(row)
             if current_fingerprint!=fingerprint or current_epoch!=epoch:
                 await asyncio.to_thread(self.store.changed,row['id']);return None
             decision['_context_key']=fingerprint
@@ -127,24 +165,23 @@ class SocialEngine:
             await asyncio.to_thread(self.store.failed,row['id'],'interrupted');raise
         except Exception as error:
             await asyncio.to_thread(self.store.failed,row['id'],type(error).__name__);raise
+        finally:
+            continuity.finish_draft(view)
 
-    async def handle_comment(self,post,comment,provider):
-        if not self.dm_enabled():return None  # Qzone continues its ordinary public reply.
-        peer=str(comment.uin)
-        if self.closed or int(post.uin)!=int(BOT) or not post.tid or self.permission(peer) is None:return None
-        source=dict(peer=peer,post_tid=str(post.tid),comment_id=int(comment.tid),parent_id=comment.parent_tid or 0,
-            post_at=post.create_time,comment_at=comment.create_time,post_text=post.text[:1500],comment=comment.content[:1500])
-        async with self.lock:
-            key=await asyncio.to_thread(self.store.observe,source)
-            if key is None:return None
-            row=await asyncio.to_thread(self.store.get,key)
-            if row['status']!='pending':return SocialReply('')
-            if not self.resources():
-                await asyncio.to_thread(self.store.postpone,key,self.clock()+300,'resources_unavailable')
-                return SocialReply('')
-            decision=await self.evaluate(row,True,provider)
-            if decision is None:raise RuntimeError('Social context changed')
-            return SocialReply(decision['public_reply'])
+    async def queue_followup(self, post, comment):
+        """Record only the verified source. Private reasoning runs on the normal tick."""
+        if not self.dm_enabled() or self.closed:
+            return
+        peer = str(comment.uin)
+        if int(post.uin) != int(BOT) or not post.tid or self.permission(peer) is None:
+            return
+        source = dict(peer=peer, post_tid=str(post.tid), comment_id=int(comment.tid),
+                      parent_id=comment.parent_tid or 0, post_at=post.create_time,
+                      comment_at=comment.create_time, post_text=post.text[:1500],
+                      comment=comment.content[:1500])
+        # observe() owns a transaction and deduplicates by post, comment and author.
+        # A concurrent private generation must never hold up a public reply.
+        await asyncio.to_thread(self.store.observe, source)
 
     def receipt(self,peer,body,since):
         rows=MemoryCatalog._read(self.root/'plugin_data/dafeiyu_runtime/outgoing.db',
@@ -164,37 +201,58 @@ class SocialEngine:
             await asyncio.to_thread(self.store.postpone,row['id'],self.clock()+60,'waiting_for_current_conversation');return
         if not self.source_valid(row):
             await asyncio.to_thread(self.store.cancel,row['id'],'source_unavailable');return
-        _,current_epoch,current_key=await self.packet(row,False)
+        _,current_epoch,current_key=await self.packet(row)
         if current_epoch!=epoch or current_key!=row['decision'].get('_context_key'):
             await asyncio.to_thread(self.store.postpone,row['id'],self.clock()+60,'conversation_changed');return
         since=self.clock();body=row['decision']['private_message']
+        root=continuity.root_for(getattr(self.plugin,'initiative',None)) if peer==OWNER else None
+        if peer==OWNER:
+            body=continuity.public_text(body)
+        async with continuity.dispatch(root,body,now=since) as novel:
+            if not body or not novel:
+                await asyncio.to_thread(self.store.cancel,row['id'],'already_said')
+                return
+            await self._send_once(row,epoch,peer,since,body)
+
+    async def _send_once(self,row,epoch,peer,since,body):
         owner_epoch = None
-        previous_receipt = None
+        previous_receipt = await asyncio.to_thread(self.receipt,peer,body,since)
         owner_question = peer == OWNER and expects_reply(body)
         if owner_question:
             try:
                 owner_epoch = await asyncio.to_thread(self.plugin.initiative.epoch)
-                previous_receipt = await asyncio.to_thread(self.receipt, peer, body, since)
             except (OSError, sqlite3.Error) as error:
                 logger.warning('Could not prepare owner reply wait (%s)', type(error).__name__)
-        if not self.dm_enabled() or not body or not await asyncio.to_thread(self.store.begin_send,row['id'],epoch):return
+        if not self.dm_enabled() or not body:return
+        view=await self.owner_draft(peer)
+        claimed=False
         try:
+            continuity.drafting(view,body)
+            claimed=await asyncio.to_thread(self.store.begin_send,row['id'],epoch)
+            if not claimed:return
             if not self.dm_enabled():
                 await asyncio.to_thread(self.store.finish_send,row['id'],'','disabled')
                 return
-            routed=await asyncio.wait_for(self.context.send_message(self.origin(peer),MessageChain(chain=[Plain(body)])),timeout=40)
+            routed=await asyncio.wait_for(stickers.send_body(self.context,self.origin(peer),body,'social'),timeout=40)
             sent_at = self.clock()
             mid=await asyncio.to_thread(self.receipt,peer,body,since)
-            if owner_question and (not routed or previous_receipt is None or mid == previous_receipt):
+            if not routed or mid == previous_receipt:
                 mid = ''
             await asyncio.to_thread(self.store.finish_send,row['id'],mid,'' if mid else 'unconfirmed_delivery')
         except asyncio.CancelledError:
-            await asyncio.to_thread(self.store.finish_send,row['id'],'','interrupted');raise
+            if claimed:await asyncio.to_thread(self.store.finish_send,row['id'],'','interrupted')
+            raise
         except Exception as error:
+            if not claimed:raise
             await asyncio.to_thread(self.store.finish_send,row['id'],'',type(error).__name__)
         else:
+            if mid and routed:
+                continuity.initiative_confirmed(view,body,sent_at)
+                stickers.enqueue(self.context,self.origin(peer),row['decision'].get('meme'),body,'social')
             if mid and owner_epoch is not None and OWNER not in self.plugin.state.get('care_disabled', []):
                 await asyncio.to_thread(self.plugin.initiative.arm_reply_wait, 'qq:' + mid, sent_at, owner_epoch)
+        finally:
+            continuity.finish_draft(view)
 
     async def tick(self):
         if not self.dm_enabled():return
@@ -210,9 +268,12 @@ class SocialEngine:
                 if peer['pending_since'] or peer['last_in']>peer['last_out'] and self.clock()-peer['last_in']<180:
                     await asyncio.to_thread(self.store.postpone,row['id'],self.clock()+60,'waiting_for_current_conversation');continue
                 try:
-                    # Immediate replies reuse the same generation. Delayed or changed contexts are generated once when due.
-                    _,_,context_key=await self.packet(row,False)
-                    if row['status']!='ready' or row['epoch']!=peer['epoch'] or self.clock()-row['updated']>120 or context_key!=row['decision'].get('_context_key'):
+                    fresh = (row['status']=='ready' and row['epoch']==peer['epoch']
+                             and self.clock()-row['updated']<=120)
+                    if fresh:
+                        _,_,context_key=await self.packet(row)
+                        fresh = context_key==row['decision'].get('_context_key')
+                    if not fresh:
                         if await self.evaluate(row) is None:return
                         row=await asyncio.to_thread(self.store.get,row['id'])
                     if row['status']=='ready':await self.send(row,row['epoch'])
@@ -223,4 +284,5 @@ class SocialEngine:
     async def status(self):
         return dict(enabled=True,source='verified_own_space_comments',target='verified_allowed_comment_author',
             timing='model_decides',wording='model_generated',extra_review_calls=0,
-            initial_decision_reuses_comment_generation=True,loop_poll_seconds=60,**await asyncio.to_thread(self.store.status))
+            initial_decision_reuses_comment_generation=False,private_context_isolated=True,
+            loop_poll_seconds=60,**await asyncio.to_thread(self.store.status))

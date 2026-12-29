@@ -284,6 +284,11 @@ def grounded_change(context, choice, legacy):
         change["remaining"] = choice.get("remaining")
     if "span" in choice:
         change["span"] = choice["span"]
+    if key!="chat":
+        # The city independently matches this source to the exact action
+        # and admits only known non-text labels, after normal mood validation.
+        for k in ("motive","outlook"):
+            if isinstance(choice.get(k),str) and len(choice[k])<=12:change[k]=choice[k]
     return change
 
 

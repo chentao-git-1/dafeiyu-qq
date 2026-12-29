@@ -7,16 +7,31 @@ from .world_observation import SHANGHAI
 
 
 NUM=r"[零〇一二两三四五六七八九十\d]"
-TIME=re.compile(r"(?<!\d)(凌晨|上午|中午|下午|傍晚|晚上|早上|明早|明晚|今晚|今早)?\s*("+NUM+r"{1,3})"
-                r"(?:[点时](半|一刻|三刻|"+NUM+r"{1,3}分?)?|[:：](\d{2})(?!\d))")
-PART=re.compile(r"(今天|明天|后天|今日|明日)?(凌晨|清早|早上|上午|中午|下午|傍晚|晚上)|明早|明晚|今早|今晚")
+TIME=re.compile(r"(?<!\d)(凌晨|上午|中午|午后|下午|傍晚|晚上|早上|明早|明晚|今晚|今早)?\s*("+NUM+r"{1,3})"
+                r"[ \t]*(?:[点时](半|一刻|三刻|(?!一到)"+NUM+r"{1,3}分?)?|[:：](\d{2})(?!\d))")
+PART=re.compile(r"(今天|明天|后天|今日|明日)?(凌晨|清早|早上|上午|中午|午后|下午|傍晚|晚上)|明早|明晚|今早|今晚")
 SEPARATE=re.compile(r"[，,；;。！？?!\n]")
-RENDEZVOUS=re.compile(r"找[你我]|等[你我]|见面|门口见|碰头|会合|集合|一起|汇合|比赛|蹲点")
+VISIT=re.compile(r"(?:到|去|来)(?:你那(?:儿|里|边)|我这(?:儿|里|边)|[你我]家)(?!的|附近|取|送|拿)")
+RENDEZVOUS=re.compile(VISIT.pattern+r"|找[你我]|等[你我]|见面|门口见|碰头|会合|集合|一起|汇合|比赛|蹲点")
 DIRECTION=re.compile(r"(?:约在|改到|换到|到|去|在)([^，。！？；,\s]{1,25}?)(?=找[你我]|等[你我]|碰头|会合|集合|见面|门口见|一起)")
 VENUE=re.compile(r"(?:馆|店|市场|公园|码头|堤|湾|站(?!着|太久|起来|多久|在)|广场|收容所|食堂|学校|灯塔|桥头|书库)(?:的?(?:门口|入口|长桌|前台))?")
 HERE=re.compile(r"(?:这儿|这里|原地|门口|馆门口)(?:等[我你]|见|碰头|集合)|(?:我|你)不走")
 EVENT_CLOCK=re.compile(r"^\s*(?:(?:我|你|才|就|要|会|左右|还|前|后)\s*)*(?:下(?:[班钟]|$)|收工|开门|关门|闭馆|开店|收摊|读完|吃完|做完|收尾|完$|结束|出发)")
 DATED=re.compile(r"(?:今|明)(?:天|日|早|晚)|昨[天晚]|前天|后天|\d{1,2}月\d{1,2}|(?:周|星期|礼拜)[一二三四五六日天]")
+_RANGE_LINK = re.compile(r"\s*(?:钟|左右)?\s*(?:到|至|[-—~～]+)\s*")
+
+
+def without_clock_ranges(text):
+    """Mask both endpoints of a time span without touching the words sent to a peer."""
+    clocks = list(TIME.finditer(text))
+    spans = [(a.start(), b.end()) for a, b in zip(clocks, clocks[1:])
+             if _RANGE_LINK.fullmatch(text[a.end():b.start()])]
+    if not spans:
+        return text
+    pieces = list(text)
+    for start, end in spans:
+        pieces[start:end] = " " * (end - start)
+    return "".join(pieces)
 
 
 def number(s):
@@ -47,11 +62,14 @@ def date_for(text,at,prior=0):
     return peer_history.relative_day(text.replace("明日","明天"),day)
 
 
-def clock_value(match,text,at,prior=0):
+def clock_value(match,text,at,prior=0,carry=""):
     period,hour,part,minute=match.groups()
+    if not period and carry in ("中午","午后","下午") and 6<number(hour)<12:
+        return 0
+    period=period or carry
     h=number(hour)
     m={"半":30,"一刻":15,"三刻":45}.get(part,number((minute or part or "").rstrip("分")))
-    if period in ("下午","傍晚","晚上","明晚","今晚") and 0<h<12:h+=12
+    if period in ("午后","下午","傍晚","晚上","明晚","今晚") and 0<h<12:h+=12
     if period=="中午" and 0<h<6:h+=12
     if period=="凌晨" and h==12:h=0
     day=date_for(text,at,prior)
@@ -62,30 +80,40 @@ def clock_value(match,text,at,prior=0):
     return datetime(day.year,day.month,day.day,h,m,tzinfo=SHANGHAI).timestamp()
 
 
-def appointment_time(text,at,prior=0):
+def appointment_time(text,at,prior=0,*,carry=""):
+    text=without_clock_ranges(text)
     picks=[]
+    invalid_meeting=False
     for clause in SEPARATE.split(text):
+        if DATED.search(clause):carry=""
+        explicit=PART.search(clause)
+        if explicit:carry=explicit[2] or ("早上" if explicit[0].endswith("早") else "晚上")
         for m in TIME.finditer(clause):
             before,after=clause[:m.start()],clause[m.end():]
             if EVENT_CLOCK.match(after) or re.search(r"(?:下班|开门|关门|闭馆|下钟|收工)(?:时间|是|在)?$",before):continue
             if re.match(r"\s*(?:个|本|条|只|块|贝|小时)",after):continue
             if re.match(r"\s*(?:我|你)?(?:就|才|能|会|预计)?到",after) and not RENDEZVOUS.search(clause):continue
-            value=clock_value(m,text,at,prior)
-            if value:picks.append((bool(RENDEZVOUS.search(clause)),value))
-    if not picks:return 0
+            # A bare spoken hour can share the preceding period in a meeting
+            # clause. Never reinterpret a numeric ETA, an opening time or a date.
+            inherited=carry if RENDEZVOUS.search(text) and not m[4] else ""
+            value=clock_value(m,text,at,prior,inherited)
+            direct=bool(RENDEZVOUS.search(clause))
+            if value:picks.append((direct,value))
+            elif direct:invalid_meeting=True
+    if invalid_meeting or not picks:return 0
     priority=max(k for k,v in picks)
     values={v for k,v in picks if k==priority}
     return values.pop() if len(values)==1 else 0
 
 
 def day_period(text,at):
-    for clause in SEPARATE.split(text):
+    for clause in SEPARATE.split(without_clock_ranges(text)):
         m=PART.search(clause)
-        if not m or not RENDEZVOUS.search(clause) and re.search(r"睡|泡完|下班|回家|不成|不去|开到|关门|开门|闭馆",clause):continue
+        if not m or not RENDEZVOUS.search(clause) and re.search(r"睡|泡完|[上下]班|[午晚早]班|营业|回家|不成|不去|开到|关门|开门|闭馆",clause):continue
         day=date_for(clause,at)
         if day:
             part=m[2] or ("早上" if m[0].endswith("早") else "晚上")
-            return day.isoformat(),part
+            return day.isoformat(),"下午" if part=="午后" else part
     return "",""
 
 
@@ -107,9 +135,17 @@ class Places:
         refs={entry for hit in hits for entry in self.aliases[hit[0]]}
         return next(iter(refs)) if len(refs)==1 else None
 
-    def spoken(self,words):
+    def spoken(self,words,*,names=()):
+        # A vocative can be an alias of a venue. Keep real destinations such
+        # as "到听澜广场", including when the address and place are in one line.
+        for name in ("陈听澜","听澜",*names):
+            if name and words.lstrip().startswith(name):
+                words=re.sub(r"^\s*"+re.escape(name)+r"(?:呀|啊|哎)?[，,：:！!\s]+","",words,count=1)
         choices=[]
+        visit=VISIT.search(words)
         for clause in SEPARATE.split(words):
+            if visit and not RENDEZVOUS.search(clause):continue
+            if re.search(r"正(?:在)?往|我(?:现在|这会儿)在",clause) and not RENDEZVOUS.search(clause):continue
             # In "从 A 到 B" only the destination can name this meeting.
             clause=re.sub(r"从.{1,24}?(?=到|去)","",clause)
             if re.search(r"从.+出发|刚离开|刚路过",clause) and not re.search(r"去|到",clause):continue
@@ -123,6 +159,8 @@ class Places:
             if not names:
                 for hit in hits:
                     tail=clause[hit.end():]
+                    if hit[0] in ("听澜","陈听澜",*names) and not (
+                            re.search(r"(?:去|到|约在|在|往)$",clause[:hit.start()]) or tail.startswith("门口")):continue
                     names.append(hit[0]+("门口" if tail.startswith("门口") else ""))
             if not names:
                 # Preserve explicitly spoken venue words even before the map is available.

@@ -126,13 +126,8 @@ class MemoryExtractor:
                 if created:
                     stored.append({**item, "id": mid})
             if stored:
-                logger.info(
-                    "自动记忆 %d 条 (user=%s): %s",
-                    len(stored),
-                    user_id,
-                    [i["content"][:30] for i in stored],
-                )
+                logger.info("自动记忆 %d 条",len(stored))
             return stored
-        except Exception:
-            logger.exception("自动记忆提取失败（不影响聊天）")
+        except Exception as error:
+            logger.warning("自动记忆提取失败（%s）",type(error).__name__)
             return []

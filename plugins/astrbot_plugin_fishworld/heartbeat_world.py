@@ -164,7 +164,11 @@ def leisure_time(result):
 
 def unread_rows(result):
     """Keep attributed speech together with its native timestamp and channel."""
-    lines = overview_text(result).splitlines()
+    return speech_rows(overview_text(result).splitlines())
+
+
+def speech_rows(lines):
+    """The native speaker heading and indented quote also appear on action replies."""
     rows = []
     index = 0
     while index < len(lines):
@@ -217,10 +221,16 @@ async def read_overview(plugin, binding, *, full=False):
         tool = plugin.context.get_llm_tool_manager().get_func("world_now")
         if not isinstance(tool, MCPTool) or tool.mcp_server_name != "fish-world" or not tool.active:
             return None
-        arguments = {"full": True} if full else {}
-        result = await asyncio.wait_for(
-            tool.call(ContextWrapper(context=None, tool_call_timeout=OVERVIEW_TIMEOUT), **arguments),
-            timeout=OVERVIEW_TIMEOUT)
+        async def call(**arguments):
+            return await tool.call(ContextWrapper(context=None, tool_call_timeout=OVERVIEW_TIMEOUT), **arguments)
+
+        # A compact read and a necessary resync share the original time budget.
+        link = getattr(plugin, "resident_link", None)
+        if link:
+            read = link.read(binding,key,tool,call,full,lambda: datetime.now(BEIJING))
+        else:
+            read = call(**({"full": True} if full else {}))
+        result = await asyncio.wait_for(read, timeout=OVERVIEW_TIMEOUT)
     except Exception as exc:
         logger.warning("[鱼世界] 心跳读取 world_now 失败（%s）", type(exc).__name__)
         return None

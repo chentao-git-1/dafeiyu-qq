@@ -288,7 +288,8 @@ class LifeEngine:
                     source=await read_article(self.web_tool,choice['question'],selected['url']) if selected else await self.reading(choice['question'] if semantic else '')
                 if semantic:scene_title,scene=project['title'],choice['question']
                 else:
-                    scene_title,scene=SCENES[index%7];provider=self.context.get_provider_by_id('deepseek-flash')
+                    scene_title,scene=SCENES[index%7]
+                    provider=self.context.get_using_provider()
                 if provider is None:raise RuntimeError('Text provider unavailable')
                 if kind=='drawing':
                     meta=self.context.get_registered_star('astrbot_plugin_dafeiyu_draw')

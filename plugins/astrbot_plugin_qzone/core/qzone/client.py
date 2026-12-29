@@ -14,6 +14,7 @@ from .constants import (
     QZONE_INTERNAL_HTTP_STATUS_KEY,
     QZONE_INTERNAL_META_KEY,
     QZONE_MSG_PERMISSION_DENIED,
+    QZONE_MSG_EMPTY_RESPONSE,
 )
 from .parser import QzoneParser
 from .session import QzoneSession
@@ -42,6 +43,15 @@ class QzoneHttpClient:
         retry: int = 0,
     ) -> dict[str, Any]:
         ctx = await self.session.get_ctx()
+        # API callers may have built these with the context from before a login
+        # refresh. Cookies and their matching tokens must change together.
+        if params is not None and 'g_tk' in params:
+            params = {**params, 'g_tk': ctx.gtk2}
+        if data is not None:
+            data = dict(data)
+            for key, value in (('g_tk', ctx.gtk2), ('skey', ctx.skey), ('p_skey', ctx.p_skey)):
+                if key in data:
+                    data[key] = value
         async with self._session.request(
             method,
             url,
@@ -83,8 +93,18 @@ class QzoneHttpClient:
                 params=params,
                 data=data,
                 headers=headers,
+                timeout=timeout,
                 retry=retry + 1,
             )
+
+        # Empty reads are intermittent. A single read retry cannot duplicate a
+        # comment or post; writes with an uncertain outcome are never replayed.
+        if (method.upper() == 'GET' and retry == 0
+                and parsed.get('code') == QZONE_CODE_UNKNOWN
+                and parsed.get('message') == QZONE_MSG_EMPTY_RESPONSE
+                and resp.status < 400):
+            return await self.request(method, url, params=params, data=data,
+                headers=headers, timeout=timeout, retry=retry + 1)
 
         if resp.status == HTTP_STATUS_FORBIDDEN and parsed.get("code") in (
             QZONE_CODE_UNKNOWN,

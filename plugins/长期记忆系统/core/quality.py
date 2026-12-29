@@ -46,7 +46,8 @@ class QualityDatabaseMixin:
             seen = {}
             for raw in rows:
                 record = self._to_dict(raw)
-                key = (record['user_id'], record['scope_id'], record['type'], fact_key(record['content']))
+                key = (record['user_id'],record['session_id'],record['visibility'],record['scope_id'],
+                       record['type'],fact_key(record['content']))
                 if key not in seen:
                     seen[key] = record
                     continue
@@ -60,8 +61,11 @@ class QualityDatabaseMixin:
         return merged
 
     async def same_owner_candidates(self, user_id, memory_type, session_id):
-        self._write_scope(user_id, session_id)
-        return await self._fetchall('SELECT * FROM memories WHERE user_id=? AND type=? ORDER BY updated_at DESC LIMIT 100', (str(user_id), memory_type))
+        visibility,key=self._write_scope(user_id,session_id)
+        scope=current_scope.get()
+        return await self._fetchall('SELECT * FROM memories WHERE user_id=? AND type=? AND session_id=? '
+            'AND visibility=? AND scope_id=? ORDER BY updated_at DESC LIMIT 100',
+            (str(user_id),memory_type,scope.key if scope else session_id,visibility,key))
 
     async def record_duplicate(self, memory_id, record):
         if not await self._editable(memory_id):
@@ -93,6 +97,10 @@ class QualityDatabaseMixin:
             raise ValueError('只能核对自己的记忆')
         clause = ' AND notified_at<?' if notify else ''
         values = (str(user_id), now_ts()-86400) if notify else (str(user_id),)
+        if scope is not None:
+            if scope.kind=='unknown' or scope.user_id!=str(user_id):return []
+            clause+=" AND session_id=? AND EXISTS(SELECT 1 FROM memories m WHERE m.id=memory_conflicts.old_id AND m.user_id=memory_conflicts.user_id AND m.session_id=memory_conflicts.session_id AND m.merged_into IS NULL)"
+            values+= (scope.key,)
         rows = await (await self._conn.execute("SELECT * FROM memory_conflicts WHERE user_id=? AND status='pending'"+clause+' ORDER BY id LIMIT 3',values)).fetchall()
         result = [dict(row) for row in rows]
         if notify and result:
@@ -107,8 +115,9 @@ class QualityDatabaseMixin:
         if not row or row['status'] != 'pending':
             raise ValueError('这项核对不存在或已经处理')
         scope = current_scope.get()
-        if scope is None or scope.user_id not in (row['user_id'], MEMORY_ADMIN):
-            raise ValueError('只有本人或爸爸可确认这项记忆')
+        if (scope is None or scope.kind=='unknown' or scope.user_id!=row['user_id']
+                or scope.key!=row['session_id'] or not await self._editable(row['old_id'])):
+            raise ValueError('只有原会话的本人可确认这项记忆')
         if choice not in ('new','old'):
             raise ValueError('请确认保留新的说法还是原来的说法')
         if choice == 'new':
@@ -124,6 +133,7 @@ class MemoryQuality:
         self.db, self.llm = db, llm
 
     async def check(self, user_id, content, memory_type, session_id, evidence=''):
+        self.db._write_scope(user_id,session_id,content)
         candidates = await self.db.same_owner_candidates(user_id, memory_type, session_id)
         if not candidates:
             return None

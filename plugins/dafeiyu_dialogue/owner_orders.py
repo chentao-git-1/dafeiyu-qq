@@ -1,5 +1,6 @@
 """Bound private instructions that can supersede an in-flight FishWorld action."""
 import re
+from dafeiyu.dialogue.free_expression import fact
 import time
 from dataclasses import dataclass, field
 
@@ -35,19 +36,44 @@ class Control:
     received: dict = field(default_factory=dict)
     replacement: str = ""
     cancelled_trip_at: float | None = None
+    changed_purchase_at: int = 0
 
 
 def clean(text):
     return text.strip().rstrip("。！!～~ ").strip()
 
 
-def trip_instruction(words, holding):
+FUTURE_PLAN = re.compile(r"明[天早晚日晨]|后天|下(?:周|个?星期|个月|回|次)|届时|到时候|改天")
+NOTICE = re.compile(r"(?:会|等|到时|有人|那边|店里|系统).{0,14}(?:通知|来信|发(?:信息|消息|短信)|提醒|联系你)")
+
+
+def quoted_plan(event):
+    """Read the subject of a reply, never interpret quoted text as a command."""
+    if not callable(getattr(event, "get_messages", None)):
+        return False
+    from astrbot.core.message.components import Plain, Reply
+    for part in event.get_messages() or ():
+        if isinstance(part, Reply):
+            text = "".join(v.text for v in (part.chain or ()) if isinstance(v, Plain))
+            if FUTURE_PLAN.search(text or getattr(part, "message_str", "") or ""):
+                return True
+    return False
+
+
+def trip_instruction(words, holding, event=None):
     clauses = [s.strip() for s in re.split(r"[，,。；;！!\n]+", words) if s.strip()]
     if not clauses:
         return False, ""
     first = clauses[0]
     stop = bool(STOP_TRIP.fullmatch(first) or DROP.fullmatch(first) and
                 (holding or any(STOP_TRIP.fullmatch(s) for s in clauses[1:])))
+    # A bare “不用去” may refer to tomorrow's appointment. Explicit
+    # immediate overrides (先别走 / 现在不用去 / 取消行程) retain precedence.
+    if (stop and re.fullmatch(r"(?:那就|你)?(?:不用|不必|别|不要)去(?:了|吧)?", first)
+            and not any(STOP_TRIP.fullmatch(s) or WAIT.fullmatch(s) for s in clauses[1:])
+            and not any(MODE_ORDER.match(s) for s in clauses[1:])
+            and (quoted_plan(event) or NOTICE.search("，".join(clauses[1:])))):
+        return False, ""
     mode = next((TRAVEL_MODES[m[1]] for s in (clauses[1:] if stop else clauses[:1])
                  if not MODE_DISCUSSION.search(s) and (m := MODE_ORDER.match(s))), "")
     return stop, mode
@@ -82,7 +108,10 @@ def capture(plugin, event, words=None):
             words = "".join(part.text for part in event.get_messages() or () if isinstance(part, Plain))
         words = clean(words if isinstance(words, str) else getattr(event, "message_str", "") or "")
         control.sequence += 1
-        stop_trip, mode = trip_instruction(words, "travel" in control.holding)
+        if (not MODE_DISCUSSION.search(words) and re.match(
+                r"^(?:那就|你|先|还是|现在)*(?:(?:别|不用|不要|不)(?:再)?买|取消(?:购买|这笔)|改买|换成买)", words)):
+            control.changed_purchase_at = control.sequence
+        stop_trip, mode = trip_instruction(words, "travel" in control.holding, event)
         pause_travel = WAIT.fullmatch(words)
         if stop_trip and mode:
             # Supersede earlier calls even if they finish resolving a destination later.
@@ -166,7 +195,7 @@ def cancelled_draft(turn, draft):
     for kind, pattern in (("travel", r"出发|改道|改去|路上停|先走|赶路|这就去|正在去|叫车|打车|掉头"),
                           ("meal", r"开吃|吃上|点餐|放下.{0,8}(?:汉堡|筷子)|不吃了|正吃|在吃")):
         if seq < control.stopped.get(kind, -1) and (kind in turn.get("attempted", ()) or re.search(pattern, draft or "")):
-            return "刚收到你说先等等，先不改道了。" if kind == "travel" else "听到了，我先不再点吃的。"
+            return fact("收到叫停","暂不改道" if kind=="travel" else "不再点餐",mode="未完成")
     return None
 
 
@@ -187,11 +216,13 @@ def active(kind, view):
 
 def stop_answer(kind, view, confirmed=False):
     if confirmed:
-        return "这趟行程已经停了。" if kind == "travel" else "这顿已经停了，我不再点了。"
+        return fact("叫停结果","行程已停止" if kind=="travel" else "已停止进食，不再点餐","停",mode="已确认")
     if kind == "travel":
         if view and active(kind, view):
-            return "嗯，我先不改道。鱼世界还显示我在" + view.place.removeprefix("在").rstrip("。") + "。"
-        return "嗯，我先不出发了。" if view else "我先不改道，路上有没有停下来还没查到。"
+            where=view.place.removeprefix("在").rstrip("。")
+            return fact("行程","暂不改道，仍在"+where,where,mode="未完成")
+        return (fact("出行","暂不出发",mode="未完成") if view else
+                fact("行程","未改道，途中停止情况未知",mode="未核实"))
     if view and active(kind,view):
-        return "好，我不再点了。鱼世界还显示这顿在吃，没收到停下来的回执。"
-    return "好，我不再点吃的了。"
+        return fact("停止点餐","不再点餐，仍在吃，停止进食未确认",mode="部分")
+    return fact("停止点餐","不再点吃的",mode="未完成")

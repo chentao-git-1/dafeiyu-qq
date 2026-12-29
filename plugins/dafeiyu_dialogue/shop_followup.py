@@ -1,5 +1,6 @@
 """Resolve short private shopping questions against the current errand and native receipts."""
 import asyncio
+from dafeiyu.dialogue.free_expression import fact
 from datetime import datetime
 import sqlite3
 from pathlib import Path
@@ -153,26 +154,28 @@ def wording(shop, draft):
     if shop["kind"] == "purchase":
         paid = shop["paid"]
         if not paid:
-            return "你问的这件，我还没对上这趟的小票。"
+            return fact("小票","指定商品未与本次购买记录匹配",mode="未核实")
         if len(paid) == 1:
             item, price = paid[0]
             if price is None:
-                return f"刚在{shop['place']}买了{item}。"
+                return fact("购买",shop["place"]+" 买了"+item,shop["place"],item,mode="已确认")
             name = re.sub(r"^\d+\s*[件套副条顶双个]\s*", "", item)
             # Keep the model's own short, fully grounded rendering when it got it right.
             if re.fullmatch(r"(?:嗯[，,]\s*)?(?:我)?(?:买(?:了|啦|到啦|到咯))[,，~～\s]*(?:[一两二三四五六七八九十0-9]+\s*[件套条副顶双个])?\s*"
                             + re.escape(name) + r"\s*[，,。]\s*(?:花了?\s*)?" + str(price) + r"\s*贝[呀啦呢。！!]*", draft.strip()):
                 return draft
-            return f"买了{item}，{price} 贝。"
-        return "刚买了" + "、".join(f"{item}（{amount} 贝）" if amount is not None else item for item, amount in reversed(paid)) + "。"
+            return fact("购买",f"买了{item}，{price} 贝",item,price,"贝",mode="已确认")
+        entries=[f"{item}（{amount} 贝）" if amount is not None else item for item,amount in reversed(paid)]
+        return fact("购买","、".join(entries),*entries,mode="已确认")
     if shop.get("answer"):
         return shop["answer"]
     if shop["options"]:
-        return "现在能选「" + next(iter(shop["options"].values())) + "」，退换结果还没拿到。"
+        option=next(iter(shop["options"].values()))
+        return fact("商品退换","可选「"+option+"」，结果未确认",option,mode="未核实")
     if shop["desks"]:
-        return "能去" + shop["desks"][0] + "，能不能换还没问到。"
+        return fact("退换咨询",shop["desks"][0]+" 可咨询，尚未确认能否换",shop["desks"][0],mode="未核实")
     if shop["place"]:
         if re.fullmatch(r"(?:这儿|这边|店里|我这边)?(?:暂时|还)?没(?:找到|看到|有看到)(?:能|可以)?(?:换色|退换|问店员)(?:的)?(?:选项|地方|入口)[啊呀呢。！!]*", draft.strip()):
             return draft
-        return "我在" + shop["place"] + "没看到办退换或问店员的地方，能不能换色还说不准。"
-    return "这会儿没看清店里有哪些选项，能不能换我还说不准。"
+        return fact("换色",shop["place"]+" 没看到退换或咨询入口，能否换色不明",shop["place"],mode="未核实")
+    return fact("店内退换","可选项目未知",mode="未核实")

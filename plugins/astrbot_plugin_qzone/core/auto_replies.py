@@ -8,6 +8,7 @@ import aiosqlite
 from astrbot.api import logger
 from .operations import classify, problem, result
 from .qzone import QzoneParser
+from .public_interaction import addressed_to_self, parent_of
 from dafeiyu.initiative.social_intents import SocialReply
 
 
@@ -35,8 +36,8 @@ class AutoReplies:
         self.task = asyncio.create_task(self.loop())
 
     async def loop(self):
-        self.next_check = int(time.time()) + 3
-        await asyncio.sleep(3)
+        self.next_check = int(time.time()) + 45
+        await asyncio.sleep(45)
         while True:
             started = time.monotonic()
             try:
@@ -72,6 +73,8 @@ class AutoReplies:
             queued = []
             read_errors = 0
             checked = 0
+            skipped_threads = 0
+            silent = 0
             async with aiosqlite.connect(self.cfg.db_path, timeout=10) as db:
                 for post in posts[:10]:
                     if not post.tid or int(post.uin) != own:
@@ -86,6 +89,8 @@ class AutoReplies:
                         # The owner and post ID are already pinned by the own-post query.
                         if parsed[0].tid and str(parsed[0].tid) != str(post.tid):
                             raise RuntimeError('Qzone detail post mismatch')
+                        if parsed[0].uin and int(parsed[0].uin) != own:
+                            raise RuntimeError('Qzone detail author mismatch')
                         post.comments = parsed[0].comments
                         checked += 1
                     except Exception:
@@ -103,15 +108,39 @@ class AutoReplies:
                         state = 'already_replied' if prior_reply else 'baseline' if old or unknown_old else 'queued'
                         await db.execute('INSERT OR IGNORE INTO qzone_auto_reply_comments (key,post_tid,cid,parent_id,author,status,observed_at,updated_at) VALUES (?,?,?,?,?,?,?,?)',
                             (key, post.tid, comment.tid, comment.parent_tid or 0, comment.uin, state, int(time.time()), int(time.time())))
-                        current = (await (await db.execute('SELECT status FROM qzone_auto_reply_comments WHERE key=?', (key,))).fetchone())[0]
+                        current,seen_at,reply = await (await db.execute(
+                            'SELECT status,observed_at,reply FROM qzone_auto_reply_comments WHERE key=?', (key,))).fetchone()
+                        if current == 'generation_failed' and not reply and state == 'queued':
+                            # Only consider a still-visible, recent comment with a known
+                            # author, no prior answer and no write attempt. Recheck the
+                            # thread before claiming. Never revive old historical failures.
+                            now=int(time.time())
+                            created=comment.create_time or seen_at
+                            parent=comment.parent_tid or comment.tid
+                            answered=any(c.uin==own and c.parent_tid==parent and
+                                         (not c.create_time or c.create_time>=created) for c in post.comments)
+                            if (now-86400<=created<=now and now-86400<=seen_at<=now and not answered
+                                    and addressed_to_self(post,comment)):
+                                retried=await db.execute("""UPDATE qzone_auto_reply_comments SET status='queued',updated_at=?
+                                    WHERE key=? AND status='generation_failed' AND reply=''""",(now,key))
+                                if retried.rowcount:
+                                    current='queued'
+                                    logger.info('[space-generation] reply=retry_before_write')
                         if prior_reply and current == 'queued':
                             await db.execute("UPDATE qzone_auto_reply_comments SET status='already_replied',updated_at=? WHERE key=? AND status='queued'", (int(time.time()), key))
+                        elif current == 'queued' and not addressed_to_self(post, comment):
+                            cursor = await db.execute(
+                                "UPDATE qzone_auto_reply_comments SET status='not_addressed',updated_at=? WHERE key=? AND status='queued'",
+                                (int(time.time()), key))
+                            skipped_threads += cursor.rowcount
                         elif current == 'queued':
                             queued.append((post, comment, key))
                     await db.execute('INSERT OR IGNORE INTO qzone_auto_reply_seen_posts VALUES (?,?)', (post.tid, int(time.time())))
                     await db.commit()
                 sent = 0
                 failed = 0
+                write_failures = 0
+                generation_failures = 0
                 for post, comment, key in sorted(queued, key=lambda item: item[1].create_time)[:3]:
                     cursor = await db.execute("UPDATE qzone_auto_reply_comments SET status='generating',updated_at=? WHERE key=? AND status='queued'", (int(time.time()), key))
                     await db.commit()
@@ -120,9 +149,12 @@ class AutoReplies:
                     # Persist the claim before generation; never repeat an uncertain write.
                     writing = False
                     try:
-                        generate=getattr(self.service.llm,'generate_social_reply',self.service.llm.generate_reply)
+                        generate = getattr(self.service.llm, 'generate_social_reply', None)
+                        if generate is None:
+                            generate = self.service.llm.generate_reply
                         content = await asyncio.wait_for(generate(post, comment), timeout=45)
                         if isinstance(content,SocialReply) and not content.strip():
+                            silent += 1
                             await db.execute("UPDATE qzone_auto_reply_comments SET status='no_public_reply',updated_at=? WHERE key=?",(int(time.time()),key))
                             await db.commit()
                             continue
@@ -132,7 +164,7 @@ class AutoReplies:
                         target = comment
                         options = {}
                         if comment.parent_tid:
-                            target = next((c for c in post.comments if not c.parent_tid and c.tid == comment.parent_tid), None)
+                            target = parent_of(post, comment)
                             if target is None:
                                 raise ValueError('Missing parent comment')
                             options = {'reply_uin': comment.uin, 'reply_nick': comment.nickname, 'comment_uin': target.uin}
@@ -153,11 +185,19 @@ class AutoReplies:
                         await db.execute('UPDATE qzone_auto_reply_comments SET status=?,updated_at=? WHERE key=?', ('unknown' if writing else 'generation_failed', int(time.time()), key))
                         await db.commit()
                         failed += 1
+                        if writing:
+                            write_failures += 1
+                        else:
+                            generation_failures += 1
                         logger.warning('Qzone auto reply skipped after failure: %s', type(error).__name__)
-                self.last_result = {'status': 'completed' if sent else 'no_new_comments', 'checked_at': int(time.time()),
-                                    'posts_checked': checked, 'replied': sent, 'read_failures': read_errors, 'reply_failures': failed}
+                status = 'completed' if sent or silent or skipped_threads else 'no_new_comments'
+                self.last_result = {'status': 'partial_failure' if failed or read_errors else status, 'checked_at': int(time.time()),
+                                    'posts_checked': checked, 'replied': sent, 'read_failures': read_errors,
+                                    'no_public_reply': silent, 'not_addressed': skipped_threads,
+                                    'reply_failures': write_failures, 'generation_failures': generation_failures}
                 if failed or read_errors:
-                    await problem(self.cfg.client, 'qzone_replies', 'QZONE_WRITE' if failed else 'QZONE_READ')
+                    code = 'QZONE_WRITE' if write_failures else 'QZONE_READ' if read_errors else 'QZONE_GENERATION'
+                    await problem(self.cfg.client, 'qzone_replies', code, **self.last_result)
                 else:
                     result('qzone_replies', **self.last_result, error_code=None)
                 return self.last_result

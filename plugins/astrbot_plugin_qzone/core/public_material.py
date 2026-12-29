@@ -10,6 +10,7 @@ TEXT_ONLY = re.compile(r'纯文字|纯文本|(?:不|别|不用|不要|无需|不
 NO_PHOTO = re.compile(r'(?:不|别|不用|不要|无需|不需要|请勿|禁止).{0,8}(?:照片|这张图|那张图|我发的图)')
 SCENE = re.compile(r'(?:配图|画面|构图|场景)(?:是|为|要|[：:])|画一(?:张|只|幅)|画个')
 QUOTES = re.compile(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"')
+WORLD_NAME = re.compile(r'鱼的?世界|海湾城|福湾城')
 
 
 def effective_request(text):
@@ -175,12 +176,17 @@ def _material_scope(text):
     supplied=bool(IMAGE_REQUEST.search(image_text)) and not (no_images or refused)
     selected=positive_material_text(text)
     prose=IMAGE_ONLY.sub('',decision_text(selected))
-    literal=bool(re.search(r'(?:发|写|用|正文[：:]).{0,3}[“「"『]',selected))
+    literal=bool(re.search(r'(?:发|写|用|正文[：:]).{0,3}[“「"『]', selected))
+    literal_text = literal or bool(re.search(
+        r'(?:正文|文案|内容)(?:是|为|[：:])|(?:用|发|照着|按)(?:这|那)段(?:话|文字|内容|原文)?|原文', prose
+    ))
     if SELF_CHOICE.search(prose):
         specified=bool(re.search(r'(?:正文|文案|内容)(?:是|为|[：:])|(?:用|发|照着)(?:这|那)段|原文|关于|围绕|以.{1,50}为(?:题|主题)',prose))
     else:
         specified=bool(TEXT_SOURCE.search(prose))
-    return {'autonomous_text':not (specified or literal),'use_supplied_images':supplied,'reject_supplied_images':no_images or refused,'text_only':no_images,
+    return {'autonomous_text':not (specified or literal), 'literal_text':literal_text,
+            'world_topic': bool(WORLD_NAME.search(prose)),
+            'use_supplied_images':supplied,'reject_supplied_images':no_images or refused,'text_only':no_images,
             'explicit_scene':bool(SCENE.search(text)) and not no_images,'request_text':text}
 
 
@@ -188,11 +194,19 @@ def autonomous_request(event):
     return material_scope(event)['autonomous_text']
 
 
+def post_inputs(scope, text, topic):
+    if scope['autonomous_text']:
+        return '', ''
+    text = (text or '').strip()
+    if scope['world_topic'] or WORLD_NAME.search(topic or ''):
+        if not (scope['literal_text'] and text and text in scope['request_text']):
+            text = ''  # Let the writer fetch this fish's records for a topic-only request.
+    return text, topic
+
+
 def source_policy(autonomous):
     if autonomous:
-        return ('【自主选题的公开素材范围】可以自由选题、表达观点或创作明确的虚构内容，所给公开资料可用也可不用。'
-                '陈述真实往事或已经完成的活动时依据提供的来源，不把想象写成已发生的事实。'
-                '不引用私聊、共享记忆、联系人活动或人格示例充当公开素材；人物、动作、数量不能靠想象补成实事。'
-                '指定附图不等于可以另摘私聊写文案。故事要自然标明想象，已授权发布不再索要确认。')
+        return ('自主说说从本次鱼世界时间线里挑选公开素材，想说哪件事、怎么说，由听澜自己决定。'
+                '私聊、共享记忆、联系人的原话和身份都不公开。')
     return ('【主人指定素材】按本条明确指定的主题、正文或附图写作；只使用授权范围内的材料，'
             '不补入其他私聊或联系人的活动，不把对方给的图说成自己现实参与，也不猜额外人物或数量。')

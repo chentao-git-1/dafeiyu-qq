@@ -14,14 +14,19 @@
     "default": 0,
     "description": "普通主动私聊之间的最短分钟数，0 不限。"
   },
+  "allow_repeated_shares_without_reply": {
+    "type": "bool",
+    "default": true,
+    "description": "爸爸暂时没回复时也可主动聊新话题。原问题单独跟进，仍尊重本人明确提出的暂停要求。"
+  },
   "active_chat_quiet_minutes": {
     "type": "int",
-    "default": 10,
+    "default": 0,
     "description": "与爸爸刚在QQ聊完后的静默保护分钟数，避免正在聊天时后台主动消息插话，0 不限。"
   },
   "world_share_min_gap_minutes": {
     "type": "int",
-    "default": 20,
+    "default": 0,
     "description": "鱼世界自主事件向QQ播报的最短冷却分钟数，0 不限。"
   }
 }

@@ -239,8 +239,12 @@ class PostService:
             raise ValueError("帖子 tid 为空")
 
         content = await self.llm.generate_comment(post, event=event)
-        if not content:
-            raise ValueError("生成评论内容为空")
+        await self.send_comment(post, content)
+
+    async def send_comment(self, post: Post, content: str):
+        """Send the selected text once, without asking the model a second time."""
+        if not post.tid or not content or not content.strip():
+            raise ValueError("帖子或评论内容为空")
 
         resp = await self.qzone.comment(post, content)
         if not resp.ok:

@@ -17,7 +17,7 @@ from dafeiyu.life.topic_context import relevant as relevant_life
 from dafeiyu.life.store import failure_code
 
 
-@register("dafeiyu_life", "Local", "自主探索兴趣、规划并推进数字活动", "0.7.3")
+@register("dafeiyu_life", "Local", "自主探索兴趣、规划并推进数字活动", "0.7.6")
 class JingjingLife(Star):
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
@@ -59,13 +59,13 @@ class JingjingLife(Star):
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                logger.warning('[听澜自己的打算] 本次未更新：%s',type(error).__name__)
+                logger.warning('[听澜自己的打算] 本次未更新：%s | %r',type(error).__name__,error)
             try:
                 await self.engine.advance()
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                logger.warning("[听澜日常] 本次未完成：%s", failure_code(error))
+                logger.warning("[听澜日常] 本次未完成：%s | %r", failure_code(error), error)
             await asyncio.sleep(60 if self.engine.agenda_enabled else 300)
 
     def actor(self, event):
@@ -105,7 +105,7 @@ class JingjingLife(Star):
         latest = self.public_context()
         return json_response(
             {
-                "version": "0.7.5",
+                "version": "0.7.6",
                 "story_photography": True,
                 "available_activity_kinds": self.engine.agenda_kinds() if self.engine.agenda_enabled else ['reading','writing','drawing'],
                 "discovery_selection_in_activity_call": self.engine.agenda_enabled,
@@ -215,7 +215,7 @@ class JingjingLife(Star):
             records = self.store.verified_records(60)
             if action == "show_work":
                 if not re.search(r"看|发|展示|给我|作品|插画", event.message_str or ""):
-                    return "对方没有要求展示图片，先正常聊。"
+                    return json.dumps({"work_requested":False,"image_sent":False})
                 for row in records:
                     if row["kind"] == "drawing":
                         path = self.store.root / row["artifact"]

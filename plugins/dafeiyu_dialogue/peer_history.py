@@ -1,5 +1,6 @@
 """Resolve a FishWorld correspondent and quote dated, attributed conversation records."""
 from dataclasses import dataclass
+from dafeiyu.dialogue.free_expression import fact
 from datetime import date, datetime, timedelta
 import re
 
@@ -192,16 +193,16 @@ def answer(check):
     name = check["name"]
     if not check["id"]:
         if check.get("ambiguous"):
-            return "有几个名字对得上，你说的是哪个编号呀？"
-        return "你说的是哪位鱼友呀？名字或编号给我一个就行。"
+            return fact("鱼友身份","名字匹配到多人，需区分具体对象",mode="待澄清")
+        return fact("鱼友身份","缺少姓名或可辨认的线索",mode="待澄清")
     if not check["read"]:
-        return f"我这会儿查不到和{name}的聊天，这件事我还确认不了。"
+        return fact("鱼友聊天",name+" 的聊天记录未能读取",name,mode="未核实")
     rows = check["selected"]
     if not rows:
         earlier = check.get("earlier", [])
         if earlier:
-            return "所问这天的安排我还没确认。能对上的是之前这条：" + quote(earlier[-1], name)
-        return f"刚翻到的这段和{name}的记录里，没有能确认这件事的原话。"
+            return fact("约见安排","指定日期缺少依据，下列是旧记录",mode="未核实")+"\n"+quote(earlier[-1],name)
+        return fact("聊天记录",name+" 的这段记录缺少可核实原话",name,mode="未核实")
     if check["topic"] == "plan":
         # A proposal, a reply and a cancellation need their speaker and time.
         # Do not convert one person's invitation into a two-person agreement.
@@ -212,7 +213,7 @@ def answer(check):
     if check["topic"] == "reply":
         latest = ordered([r for r in check["records"] if r.day == check["target"]])[-1]
         if latest.own:
-            result += f"这之后我在{latest.clock}又说了一句，这段记录里还没看到{name}接着回。"
+            result+=" "+fact("鱼友回信",f"听澜在{latest.clock}又发了一句，未看到{name}后续答复",latest.clock,name,mode="未核实")
     return result
 
 
@@ -234,10 +235,20 @@ def verified_wording(check, text):
         if latest == rows[-1]:
             return text
     if check["topic"] == "plan" and agreed(rows):
+        if re.search(r"原话|原文|逐字|聊天记录|怎么说的|怎么回的",check.get("context","")):
+            return answer(check)
         clauses = [p.strip() for p in re.split(r"[，,。！!\n]", brief) if p.strip()]
         own_terms = {p.strip() for row in rows if row.own for p in re.split(r"[，,。！!]", row.text)
                      if TIME_OR_MEETING.search(p)}
         if clauses and clauses[0] in ("约好了","我们约好了","是约好的") and all(p in own_terms for p in clauses[1:]):
             return text
-        return "约好了。" + answer(check)
+        # For an ordinary question, keep one verified clause in her own voice.
+        # Replaying both people's entire messages can also repeat unrelated ETAs.
+        detail=next((p.strip() for r in reversed(rows[-2:]) if r.own
+                     for p in re.split(r"[，,。！？?!；;\n]",r.text)
+                     if len(p)<=32 and re.search(r"[点时]|\d:\d\d",p)
+                     and re.search(r"见|等你(?!的?(?:消息|回复))|碰头|集合|找你",p)
+                     and not re.search(r"如果|要是|不去|还没|不能|未必|改天|想不想|行不行|[吗呢吧]",p)), "")
+        if detail:return "跟"+check["name"]+"约好了，"+detail+"。"
+        return "跟"+check["name"]+"约好了。"
     return answer(check)

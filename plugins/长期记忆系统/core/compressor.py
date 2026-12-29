@@ -111,11 +111,11 @@ class ContextCompressor:
                 *tail,
             ]
             logger.info(
-                "上下文已压缩: %d 条 -> %d 条 (user=%s)", len(contexts), len(new_contexts), user_id
+                "上下文已压缩: %d 条 -> %d 条", len(contexts), len(new_contexts)
             )
             return new_contexts, summary
         except StaleSource:
             return contexts, ""
-        except Exception:
-            logger.exception("上下文压缩失败（保留原历史）")
+        except Exception as error:
+            logger.warning("上下文压缩失败，保留原历史（%s）",type(error).__name__)
             return contexts, ""

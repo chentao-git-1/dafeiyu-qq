@@ -8,9 +8,11 @@ import re
 import time
 
 from astrbot.core.agent.message import TextPart
-from dafeiyu.runtime.share_receipts import matching
+from dafeiyu.runtime.share_receipts import matching, rejected
+from dafeiyu.initiative import continuity
 from .delivery import INTERIM_SEND, WORLD_TURN, owner_delivery_source, append_receipt, send_world
 from dafeiyu.runtime.diagnostics import active
+from dafeiyu.runtime.qq_connection import ACTIVE_REPLY,ConnectionGate
 from dafeiyu.runtime.outbound import BOT, PREFIX, MARKER, OutboundStore, outgoing_text, message_id, bridge, reply_note
 
 LOG = logging.getLogger(__name__)
@@ -21,6 +23,7 @@ class PrivateOutbound:
         self.context = context
         self.store = OutboundStore(root / 'plugin_data/dafeiyu_runtime/outgoing.db')
         self.wrappers = []
+        self.gate=ConnectionGate(root/'plugin_data/dafeiyu_runtime/onebot-maintenance.lock')
         self.stats = {'recorded': 0, 'record_failures': 0, 'history_added': 0}
 
     def allowed(self, qq):
@@ -49,38 +52,123 @@ class PrivateOutbound:
                 or getattr(original, '_dafeiyu_outbound_owner', None) is self):
             return
 
+        async def deliver(action,**params):
+            async def current():
+                if self.context.get_platform('aiocqhttp') is not platform or platform.bot is not bot:return False
+                if getattr(bot.call_action,'_dafeiyu_outbound_owner',None) is not self:return False
+                from dafeiyu.initiative.stickers import TRANSPORT
+                stamp=TRANSPORT.get() or {}
+                if stamp.get('fresh_draw') and not stamp['allowed']():return False
+                target=str(params.get('user_id',''))
+                share=matching(target)
+                verify=stamp.get('verify_after_reconnect') or getattr(share,'verify_after_reconnect',None)
+                if verify and not await verify():return False
+                ticket=ACTIVE_REPLY.get()
+                event=ticket['event'] if ticket else WORLD_TURN.get()
+                if target and not self.allowed(target):return False
+                if event:
+                    if (event.get_extra('dafeiyu_semantic_forgetting')
+                            or (event.get_extra('dafeiyu_reply_delivery') or {}).get('expired')):return False
+                    if target and event.unified_msg_origin!=PREFIX+target:return False
+                    epoch=event.get_extra('dafeiyu_context_epoch')
+                    if type(epoch) is int:
+                        meta=self.context.get_registered_star('dafeiyu_dialogue')
+                        if not getattr(meta,'activated',False):return False
+                        if epoch!=await asyncio.to_thread(meta.star_cls.learning_store().context_epoch):return False
+                return True
+            return await self.gate.deliver(bot,original,action,params,still_current=current)
+
         async def observe_action(action, **params):
             target = str(params.get('user_id', ''))
             private = action == 'send_private_msg' or action == 'send_msg' and params.get('message_type') == 'private'
+            # A confirmed QQ reaction is neither another initiative nor a
+            # photograph. Never let it satisfy an outstanding text receipt.
+            from dafeiyu.initiative.stickers import TRANSPORT, SPEECH, GROUP
+            stamp = TRANSPORT.get()
+            if (stamp is not None and private and stamp['target']==target
+                    and str(params.get('self_id', BOT))==BOT):
+                if stamp.get('fresh_draw') and not stamp['allowed']():
+                    stamp['rejected']=True
+                    return False
+                if stamp.get('album') or stamp.get('fresh_draw'):
+                    parts=params.get('message')
+                    if not (isinstance(parts,list) and len(parts)==1 and parts[0].get('type')=='image'
+                            and parts[0].get('data',{}).get('file')):
+                        stamp['rejected']=True
+                        return False
+                    started=time.monotonic()
+                if stamp.get('qq_sticker'):
+                    # AstrBot converts Image to file-only data. Restore the QQ
+                    # sticker subtype here, exclusively for this one pack send.
+                    parts = params.get('message')
+                    if not (isinstance(parts,list) and len(parts)==1 and parts[0].get('type')=='image'
+                            and parts[0].get('data',{}).get('file')):
+                        stamp['rejected']=True
+                        return False
+                    params['message'] = [dict(type='image', data=dict(parts[0]['data'], sub_type=1,
+                                                                        summary='[动画表情]'))]
+                try:
+                    result = await deliver(action, **params)
+                except Exception as error:
+                    stamp['rejected'] = rejected(error)
+                    raise
+                finally:
+                    if stamp.get('album') or stamp.get('fresh_draw'):
+                        stamp['onebot_ms']=round((time.monotonic()-started)*1000)
+                stamp['rejected'] = rejected(result)
+                stamp['mid'] = message_id(result)
+                return result
+            if private and target==continuity.OWNER and str(params.get('self_id', BOT))==BOT and params.get('message'):
+                params['message']=continuity.clean_wire(params['message'])
+                if not params['message']:
+                    LOG.info('[owner-repeat] source=wire outcome=internal_only')
+                    return False
             interim = INTERIM_SEND.get() == (PREFIX+target, outgoing_text(params.get('message')))
             capture = False
-            observe_share = False
+            share = None
+            world = False
             try:
                 turn = active()
                 same_agent = (turn is not None and turn.calls.get('agent_runs')
                               and turn.session == hashlib.sha256((PREFIX + target).encode()).hexdigest()[:16])
                 permitted = private and self.allowed(target) and str(params.get('self_id', BOT)) == BOT
-                observe_share = permitted and matching(target) is not None
-                capture = permitted and (interim or not same_agent)
+                share = matching(target) if permitted else None
+                # FishWorld deliberately skips the synthetic turn's native history.
+                # Only send_world's peer-scoped QQ call represents a visible reply.
+                world = share is not None and share.key.startswith('world:')
+                capture = permitted and (world or interim or not same_agent)
             except Exception:
                 self.stats['record_failures'] += 1
             conversation = await self.cid(target) if capture else ''
             # An exception or unknown result never becomes a confirmed entry.
-            receipt = await original(action, **params)
-            if observe_share and (mid := message_id(receipt)):
-                matching(target).message_id = mid
-            if observe_share and not capture:
-                try:
-                    await asyncio.to_thread(self.store.record_share, target, receipt)
-                except Exception as error:
-                    LOG.warning('Share receipt storage unavailable: %s', type(error).__name__)
-            if capture:
-                try:
-                    if await asyncio.to_thread(self.store.record, target, outgoing_text(params.get('message')), receipt, conversation, 'interim' if interim else 'private_api'):
+            speech = SPEECH.get()
+            group = action=='send_group_msg' or action=='send_msg' and params.get('message_type')=='group'
+            origin = PREFIX+target if private else GROUP+str(params.get('group_id','')) if group else None
+            if speech and speech[1]==origin and str(params.get('self_id', BOT))==BOT:
+                sender, _, actor, body, lane, query = speech
+                # Store readable speech for memory, delivery matching and
+                # follow-ups. Convert only a copy passed to the QQ adapter.
+                receipt = await sender.dispatch(deliver, action, params, origin, actor, body, lane, query)
+            else:
+                receipt = await deliver(action, **params)
+            if share and (mid := message_id(receipt)):
+                share.message_id = mid
+            try:
+                text = outgoing_text(params.get('message')) if capture else ''
+                # Preserve the order summary in the same private conversation.
+                # Single-use control codes are never part of the model history.
+                if text and share and share.key.startswith('meal:'):
+                    text = text.partition('\n确认外卖 ')[0]
+                if text:
+                    source = 'fishworld' if world else 'interim' if interim else 'private_api'
+                    # record() commits the visible body and the share receipt together.
+                    if await asyncio.to_thread(self.store.record, target, text, receipt, conversation, source):
                         self.stats['recorded'] += 1
-                except Exception as error:
-                    self.stats['record_failures'] += 1
-                    LOG.warning('Confirmed private history not saved: %s', type(error).__name__)
+                elif share:
+                    await asyncio.to_thread(self.store.record_share, target, receipt)
+            except Exception as error:
+                self.stats['record_failures'] += 1
+                LOG.warning('Confirmed private history not saved: %s', type(error).__name__)
             return receipt
 
         async def call_action(action, **params):
@@ -134,6 +222,7 @@ class PrivateOutbound:
                 or not event.is_private_chat() or event.unified_msg_origin != PREFIX + uid
                 or not isinstance(raw, dict) or raw.get('post_type') != 'message'
                 or str(raw.get('self_id')) != BOT or str(raw.get('user_id')) != uid
+                or event.get_extra('fishworld_wake_id')
                 or event.get_extra('cron_job', None) or event.get_extra('cron_payload', None)
                 or not self.allowed(uid)):
             return
@@ -152,35 +241,41 @@ class PrivateOutbound:
             parts = [];req.extra_user_content_parts = parts
         # The old balance hook remains a fallback when this shared entry is unavailable.
         parts[:] = [p for p in parts if not isinstance(p, TextPart) or not p.text.startswith((MARKER, '【本会话已经发出的饭钱消息】'))]
-        from dafeiyu.memory.exchanges import forget_spec
-        forgetting = forget_spec(human)
-        if forgetting and not event.get_extra('jingjing_outbound_forgotten', False):
-            await asyncio.to_thread(
-                self.store.forget, uid, None if forgetting['across'] else conversation,
-                forgetting.get('query', ''), forgetting['mode'] == 'latest'
-            )
-            event.set_extra('jingjing_outbound_forgotten', True)
-        if forgetting:
-            event.set_extra('jingjing_outbound_managed', True)
-            return
+        from dafeiyu.memory.exchanges import unresolved_forget
+        # This hook prepares evidence, never deletes on a text match. Only
+        # the verified privacy decision may commit a scoped deletion.
+        if unresolved_forget(human):
+            req.system_prompt = (getattr(req,'system_prompt','') or '') + (
+                '\n对方这次说的遗忘对象不明确。结合上下文判断是否只想放下话题；若确实想删记录而对象不清，'
+                '自然地问清是哪件事。本轮没有删除旧记录，不要说已经删除。')
         rows = await asyncio.to_thread(self.store.recent, uid, conversation, stamp)
         event.set_extra('dafeiyu_confirmed_outgoing',rows)
         event.set_extra('jingjing_outbound_managed', await asyncio.to_thread(self.store.manages_peer, uid))
         history = event.get_extra('jingjing_actual_chat', []) or []
+        if rows and not getattr(req, 'contexts', None):
+            # With no native turns, keep the whole ordered batch, not just its first bubble.
+            req.contexts = [{'role': 'assistant', 'content': row['anchor']} for row in rows]
+            self.stats['history_added'] += len(rows)
+        else:
+            for row in rows:
+                contexts, added = bridge(req.contexts, row, history)
+                if added:
+                    req.contexts = contexts
+                    self.stats['history_added'] += 1
         for row in rows:
-            contexts, added = bridge(getattr(req, 'contexts', None), row, history)
-            if added:
-                req.contexts = contexts
-                self.stats['history_added'] += 1
-            await asyncio.to_thread(self.store.bind, uid, row['id'], conversation)
+            if not row['cid']:
+                await asyncio.to_thread(self.store.bind, uid, row['id'], conversation)
         if rows and not event.get_extra('dafeiyu_generation_contract',False):
             parts.append(TextPart(text=reply_note(rows, human, history)))
 
     def close(self):
+        self.gate.closed=True
         for bot, original, wrapper in reversed(self.wrappers):
             if getattr(bot, 'call_action', None) is wrapper:
                 bot.call_action = original
         self.wrappers.clear()
 
     def status(self):
-        return dict(self.store.status(), **self.stats, observer_active=any(getattr(bot, 'call_action', None) is wrapper for bot, _, wrapper in self.wrappers))
+        return dict(self.store.status(), **self.stats, observer_active=any(getattr(bot, 'call_action', None) is wrapper for bot, _, wrapper in self.wrappers),
+                    connection_waiting=self.gate.waiting,connection_resumed=self.gate.resumed,
+                    connection_expired=self.gate.expired,maintenance_lock_error=self.gate.lock_warning)

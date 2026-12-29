@@ -4,6 +4,16 @@ import time
 import uuid
 from astrbot.api import logger
 from dafeiyu.runtime.experience import save
+from dafeiyu.runtime.load_control import TurnWindow, write_signal
+
+_traffic = TurnWindow()
+
+
+async def signal(directory, count):
+    try:
+        await asyncio.to_thread(write_signal, directory, time.time(), count)
+    except OSError as error:
+        logger.warning("Traffic signal unavailable: %s", type(error).__name__)
 
 
 def tool_started(event):
@@ -15,6 +25,8 @@ def begin(plugin,event):
     if event.get_extra('fishworld_wake_id') or event.get_extra('dafeiyu_experience_id'):
         return
     event.set_extra('dafeiyu_experience_id',uuid.uuid4().hex)
+    if count := _traffic.add(time.monotonic()):
+        asyncio.create_task(signal(plugin.root/'plugin_data/dafeiyu_dialogue', count))
     received=getattr(event,'created_at',None)
     event.set_extra('dafeiyu_received_at',received if isinstance(received,(float,int)) else time.time())
     async def flush():

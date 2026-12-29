@@ -1,5 +1,6 @@
 """Dated FishWorld purchase receipts for one private question."""
 import asyncio
+from dafeiyu.dialogue.free_expression import fact
 import json
 import re
 import time
@@ -240,13 +241,13 @@ def unsupported(clause, allow_bare, negative_question):
 def supported_answer(check):
     if check["items"]:
         goods = "、".join(check["items"][:5])
-        return "我能确认买了" + goods + "，其他的我说不准"
+        return fact("购买清单","已确认买了"+goods+"，其余未核实",*check["items"][:5],mode="部分")
     if check["failed"]:
         outcome = ROW.match(check["failed"][0])[2]
-        return "能确认的是这笔记录写着“" + outcome + "”，其他购买我说不准"
+        return "「"+outcome+"」"+fact("其他购买","没有更多可核对的结果",mode="未核实")
     if check["read"] and (check["arrival"] or check["daily"]):
-        return "我没查到那次的购买记录，买没买我说不准"
-    return "那次买没买东西，我现在说不准"
+        return fact("购买","没有查到那次的购买记录，购买与否未知",mode="未核实")
+    return fact("购买","无法判断那次是否购买",mode="未核实")
 
 
 def calibrate(text, check):

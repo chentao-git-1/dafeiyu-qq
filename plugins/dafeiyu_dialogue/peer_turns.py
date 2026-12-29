@@ -3,21 +3,26 @@ from collections import defaultdict
 from datetime import datetime
 import re
 
+from . import peer_dialogue
 from .meeting_terms import Places
 from .world_observation import SHANGHAI
 
 
 WAIT=re.compile(r"(?:我.{0,26}(?:等你|等着你|没走远)|我到了.{0,22}(?:桌|门口|等)|(?:翻|坐|站)着等你|你到了.{0,13}(?:这边|找我|看见我))")
-WAIT_FOR_WORDS=re.compile(r"等(?:着)?你(?:的)?(?:消息|回复|答复|说|讲|读完|念完)")
+WAIT_FOR_WORDS=re.compile(r"等(?:着)?你(?:的)?(?:消息|回复|答复|说|讲|读|念|通知|报信|报平安|喊我)")
 TRAVEL=re.compile(r"我.{0,28}(?:过去|过来|去找你|来找你|往.{0,12}去|内到)|吃完.{0,16}(?:来|去)|收完.{0,12}过去")
 RELEASE=re.compile(r"去不成|来不成|不来[了啦]|不去[了啦]|别等我|不用等我|先回家了|不等了")
+DEPARTED=re.compile(r"(?:^|[，,。！!])\s*(?:我(?:也|早就|已经|刚)?|已经)(?:先|刚|都)?"
+                    r"(?:走了|离开(?:这儿|这里|那儿)?了|不在(?:那儿|那边|这里|这儿|了)|上车了|回家了)(?!再|就|吗|么|[？?])")
 FUTURE=re.compile(r"明[天早晚日]|后天|下周|下次|改天")
 
 
 def keep(db,ctx,peer,name,at,own,words,channel,location,order=None):
-    recent_since=max(ctx["cutoff"],ctx["now"]-2*86400)
+    recent_since=max(ctx["cutoff"],ctx["now"]-peer_dialogue.HORIZON)
     db.execute("DELETE FROM peer_recent WHERE scope=? AND at<?",(ctx["scope"],recent_since))
-    if at<recent_since:return
+    if at<recent_since or channel not in ("当面","消息","留言") or not peer_dialogue.usable(words):return False
+    new=peer_dialogue.remember(db,ctx,peer,at,own,words,order)
+    if not new and order is None:return False
     db.execute("INSERT OR IGNORE INTO peer_recent(scope,peer,name,at,own,words,channel,place,native_order) VALUES(?,?,?,?,?,?,?,?,?)",
                (ctx["scope"],peer,name,at,int(own),words,channel,location,order))
     if order is not None:
@@ -26,6 +31,7 @@ def keep(db,ctx,peer,name,at,own,words,channel,location,order=None):
     db.execute("DELETE FROM peer_recent WHERE scope=? AND peer=? AND id NOT IN "
                "(SELECT id FROM peer_recent WHERE scope=? AND peer=? ORDER BY at DESC,native_order IS NULL DESC,native_order DESC,id DESC LIMIT 3)",
                (ctx["scope"],peer,ctx["scope"],peer))
+    return new
 
 
 def attributed(row):
@@ -37,13 +43,15 @@ def waiting(rows,places):
     last=promised=None;site=""
     for row in rows:
         words=row["words"]
-        if RELEASE.search(words) and not re.search(r"如果|假如|要是.{0,14}(?:不来|不去)",words):
+        if not peer_dialogue.usable(words):continue
+        released=RELEASE.search(words) or not row["own"] and DEPARTED.search(words) and not FUTURE.search(words)
+        if released and not re.search(r"如果|假如|要是.{0,14}(?:不来|不去)|[“「]|听说",words):
             last=promised=None;site=""
             continue
         if FUTURE.search(words) or re.search(r"[“「]|听说|以前",words):continue
         if last and row["channel"]=="当面" and last["channel"]!="当面":
             last=promised=None;site=""
-        loc=places.spoken(words)
+        loc=places.spoken(words,names=(row["name"],))
         if loc and (WAIT.search(words) or TRAVEL.search(words) or re.search(r"一起|找你|等你|我先走|到.{1,16}门口",words)):
             if not site or places.resolve(loc) or not places.resolve(site):site=loc
         if not row["own"] and WAIT.search(words) and not WAIT_FOR_WORDS.search(words):
@@ -103,6 +111,7 @@ def visit_context(db,ctx,items,places):
 
 def for_turn(db,ctx,peers,items):
     now=ctx["now"];places=ctx.get("places") or Places();by_peer=defaultdict(list)
+    ctx.pop("local_interests",None)
     for row in db.execute("SELECT * FROM meeting_lines WHERE scope=? AND at BETWEEN ? AND ? "
                           "ORDER BY peer,at,native_order IS NULL,native_order,id",
                           (ctx["scope"],max(ctx["cutoff"],now-3*3600),now+1)):
@@ -110,30 +119,44 @@ def for_turn(db,ctx,peers,items):
     waits={p:w for p,rows in by_peer.items() if (w:=waiting(rows,places))}
     scheduled,onsite=visit_context(db,ctx,items,places)
     ctx["onsite_agreements"]={p:item["second"]["id"] for p,item in onsite.items()}
+    present=peer_dialogue.in_scene(ctx)
     selected=list(dict.fromkeys([*peers,*sorted(onsite),*sorted(scheduled),*sorted(waits,key=lambda p:by_peer[p][-1]["at"],reverse=True)]))
     reunion = None
-    scene = ctx.get("visit_scene") or {}
     today = datetime.fromtimestamp(now, SHANGHAI).date()
-    if len(selected) < 3 and scene and -5 <= now-scene["at"] <= 90 and "的路上" not in scene["place"]:
-        nearby = {label.rpartition("#")[2] for label in scene["nearby"]}
-        if nearby:
-            rows = db.execute("SELECT peer,MAX(at) AS latest FROM peer_recent WHERE scope=? AND at BETWEEN ? AND ? "
-                              "GROUP BY peer ORDER BY latest DESC,peer",
-                              (ctx["scope"], max(ctx["cutoff"], now-2*86400), now))
-            reunion = next((r["peer"] for r in rows if r["peer"] in nearby and r["peer"] not in selected
-                            and datetime.fromtimestamp(r["latest"], SHANGHAI).date() < today), None)
-            if reunion:
-                selected.append(reunion)
+    if len(selected)<3 and present:
+        rows=db.execute("SELECT peer,MAX(at) AS latest FROM peer_recent WHERE scope=? AND at BETWEEN ? AND ? "
+                        "GROUP BY peer ORDER BY latest DESC,peer",
+                        (ctx["scope"],max(ctx["cutoff"],now-peer_dialogue.HORIZON),now))
+        local=[r for r in rows if r["peer"] in present and r["peer"] not in selected]
+        reunion=next((r["peer"] for r in local if datetime.fromtimestamp(r["latest"],SHANGHAI).date()<today),None)
+        if reunion:selected.append(reunion)
+        # Seeing someone again is an opening, not a reason to reopen a handled appointment.
+        interests=[]
+        for row in local[:3]:
+            peer=row["peer"]
+            if peer==reunion:continue
+            cues=peer_dialogue.progress(db,ctx,peer,())
+            topics={k:cues[k] for k in ("对方说过的喜好","双方都提过") if k in cues}
+            if topics:interests.append({"鱼友":present[peer],**topics})
+        ctx["local_interests"]=interests
     out={}
-    for peer in selected[:3]:
+    for peer in selected[:max(3,len(peers))]:
         recent=db.execute("SELECT * FROM peer_recent WHERE scope=? AND peer=? AND at BETWEEN ? AND ? "
                           "ORDER BY at,native_order IS NULL,native_order,id",
-                          (ctx["scope"],peer,max(ctx["cutoff"],now-2*86400),now+1)).fetchall()
+                          (ctx["scope"],peer,max(ctx["cutoff"],now-peer_dialogue.HORIZON),now+1)).fetchall()
+        recent=[r for r in recent if peer_dialogue.usable(r["words"])]
         if not recent:continue
         name=next((r["name"] for r in reversed(recent) if r["name"] and not r["name"].startswith("#")),"")
-        entry={"鱼友":name+"#"+peer}
+        entry={"鱼友":present.get(peer,name+"#"+peer)}
+        progress=peer_dialogue.progress(db,ctx,peer,recent)
+        if progress:entry["这段往来"]=progress
+        if peer in present:entry["本次同场"]=True
+        if any(label.endswith("#"+peer) for label in (ctx.get("visit_scene") or {}).get("away",())):
+            entry["现场变化"]="对方已离场，先前的当面谈话属于过去"
         if peer in peers or peer in scheduled or peer in onsite or peer == reunion:
-            entry["最近原话"]=[attributed(r) for r in recent]
+            entry["最近原话"]=[attributed(r) for r in (recent if len(out)<3 else recent[-1:])]
+        if len(recent)>1 and recent[-1]["channel"]!=recent[-2]["channel"]:
+            entry["交谈方式变化"]=recent[-2]["channel"]+"转为"+recent[-1]["channel"]+"，沿用话题，位置看当前现场"
         if peer == reunion:
             entry["这次在场，上次交谈日期"] = datetime.fromtimestamp(recent[-1]["at"], SHANGHAI).date().isoformat()
         if peer in waits:entry["等待的来由"]=waits[peer]

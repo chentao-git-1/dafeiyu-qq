@@ -7,12 +7,12 @@ import json
 import re
 import time
 
+from astrbot.api import logger
 from astrbot.core.agent.mcp_client import MCPTool
 
-from . import board, heartbeat_pace, wording_trial
+from . import board, fishing, heartbeat_pace, hosting, sleep_choice, wording_trial
 from .core import BEIJING, COMPLETION_KINDS, MAX_SEEN, day_at, has_wake_quota, in_quiet_hours
 from .heartbeat_pace import INTERVAL
-CHAT_QUIET_SECONDS = 600
 from .heartbeat_world import EXCERPT_LIMIT, overview_minute, overview_text, read_overview, sleeping, unread, unread_rows
 from .plans import missed_plans, select_plans
 
@@ -121,7 +121,7 @@ def has_native_access(request):
             and tool.mcp_tool.name == "world_now" and tool.active)
 
 
-async def growth_section(context):
+async def growth_section(context, subject=""):
     """Read the dialogue plugin's global view without a QQ turn or a model call."""
     meta = context.get_registered_star("dafeiyu_dialogue")
     dialogue = getattr(meta, "star_cls", None) if getattr(meta, "activated", False) else None
@@ -132,17 +132,17 @@ async def growth_section(context):
     current = context.get_registered_star("dafeiyu_dialogue")
     if not getattr(current, "activated", False) or getattr(current, "star_cls", None) is not dialogue or not enabled():
         return ""
-    state = profile.get("global") or {}
-    if not state.get("version") or not state.get("tendencies"):
+    from dafeiyu.dialogue.self_context import foreground
+    state=foreground(profile.get("global") or {},subject,channel="world")
+    if not state["version"]:state["tendencies"]=[]
+    if not (state["tendencies"] or state.get("recent_feelings") or state.get("current_feelings") or state.get("旧经历线索")):
         return ""
-    fields = ("tendency", "when", "counterweight")
-    tendencies = [{key: row[key] for key in fields} for row in state["tendencies"]
-                  if all(isinstance(row.get(key), str) and row[key].strip() for key in fields)]
-    if not tendencies:
-        return ""
-    body = json.dumps(tendencies, ensure_ascii=False).replace("<", "\\u003c")
+    body = json.dumps(state, ensure_ascii=False).replace("<", "\\u003c")
     return ("\n<!-- BEGIN_FISHWORLD_GLOBAL_TENDENCIES -->\n"
-            "轮到自己选日常活动时，可以参考已形成的全局倾向，结合适用情境和反向分寸决定。"
+            "选择活动、和鱼友相处或想分享近况时，结合眼前环境、心情和约定，自行考虑哪些倾向适用。"
+            "current_feelings 是仍有余温的感受，recent_feelings 是过去的反应，可以改变。"
+            "旧经历线索可以让你想起以前的选择和当时想法。常做可能只是需要，中断不等于不喜欢。"
+            "可以沿用经验、探索没尝试过的事、改变打算或休息。要不要分享、分享什么由你决定。"
             "世界现状、待办顺序和工具权限照旧；倾向不能证明活动已经发生。\n"
             + body + "\n<!-- END_FISHWORLD_GLOBAL_TENDENCIES -->")
 
@@ -152,6 +152,9 @@ def attach_native_snapshot(request, snapshot, instruction):
     text = bounded_overview(snapshot["result"])
     if not text:
         return False
+    compact = snapshot.get("city_delta")
+    if compact and len(compact)<len(text):
+        text = compact
     body = json.dumps({"tool":"world_now","result":text},ensure_ascii=False).replace("<","\\u003c")
     section = "\n<!-- BEGIN_FISHWORLD_HEARTBEAT -->\n" + instruction + "\n" + body + "\n<!-- END_FISHWORLD_HEARTBEAT -->"
     if section not in (request.system_prompt or ""):
@@ -192,34 +195,95 @@ async def tick(plugin, cfg, now):
     elif wording_trial.KEY in record and not wording_trial.current(state, now):
         record.pop(wording_trial.KEY)
     slot = int(now // INTERVAL)
-    new_slot = slot != record.get("slot")
+    cast = fishing.current(state, scope, now)
+    new_slot = slot != record.get("slot") or fishing.due(cast, now)
+    planned=plugin._uses_plans(cfg)
+    if planned and any(record.get("at",0)<t<=now for t in hosting.deadlines(state,record.get("at",0))):
+        new_slot=True
+    recovery=getattr(plugin,"mcp_recovery",None)
+    from . import city_reconcile
+    repaired=bool(recovery and getattr(recovery,"refresh",False) is True)
+    if repaired:
+        city_reconcile.request(state,now)
+    refresh=repaired or city_reconcile.due(state,now)
+    refresh_only=refresh and not new_slot
+    if refresh:
+        if getattr(plugin,"resident_link",None):
+            plugin.resident_link.reset()
+        # A transport repair is not a reason to invent an idle model turn.
+        new_slot=True
+    # Re-read world_now on the first poll crossing her chosen time, even if
+    # the five-minute slot has already been observed. Never rely on a cached sleep.
+    alarm = (record.get(sleep_choice.PLAN) or {}).get("wake_at")
+    if type(alarm) in (int, float) and record.get("at", 0) < alarm <= now:
+        new_slot = True
+        refresh_only = False
     plan_in_progress = plugin._active_plan_offer and time.monotonic() < plugin._active_plan_offer["deadline"]
+    # A failed routine observation cannot postpone a newly arrived work
+    # incident to the next five-minute slot. Retry the read, never the choice.
+    work = next((r["id"] for r in state["pending"] if r["item"]["kind"]=="work"
+                 and r["id"] not in record.get("offered", ())), None)
+    work_due = work and (work != record.get("work_checked") or
+                         record.get("status")=="failed" and now-record.get("at",now)>=20)
+    # An owner chat or image request can keep its own plan offer alive for
+    # minutes. It does not own the city's expiring job. The poller's lock and
+    # busy reservation still serialize actual world wakes.
+    if work and (record.get("status")!="failed" or work_due):
+        plan_in_progress=False
     if not new_slot:
-        if (plan_in_progress or record.get("status") in ("sleeping", "failed", "unavailable", "quiet")
+        if (plan_in_progress or record.get("status")=="quiet"
+                or record.get("status") in ("sleeping","failed","unavailable") and not work_due
                 or now < plugin.next_delivery
                 or not has_wake_quota(state["wake_count"], cfg["max_wakes_per_day"])):
             return
 
     agent, notify = store.choose(cfg, now)
+    mail = getattr(plugin, "tool_mail", None)
+    ready_mail = mail.available(record, now) if mail else record["inbox"]
+    if mail and mail.visible:
+        agent = [row for row in agent if not mail.receiving(record, row)]
+        notify = [row for row in notify if not mail.receiving(record, row)]
     due, signals = [], []
     waiting = heartbeat_pace.waiting(record.get("pace"), now)
-    if plugin._uses_plans(cfg) and plugin._plan_can_wake(cfg, now):
-        idle_opportunity = (new_slot and not waiting
+    review=False
+    if planned and plugin._plan_can_wake(cfg, now):
+        # A time-sensitive shift gets its own turn. The household reminder stays pending.
+        working=any(r["item"]["kind"]=="work" for r in agent)
+        review=bool(new_slot and not working and not refresh_only and hosting.due_reviews(state,now))
+        candidates=hosting.pending(state)
+        if working:candidates=[p for p in candidates if not hosting.is_meal(p)]
+        idle_opportunity = (new_slot and not refresh_only and not waiting
                             and has_wake_quota(state["idle_count"], cfg["max_idle_wakes_per_day"]))
         due, signals = select_plans(
-            state["world_plans"], state["pending"], now, joining=bool(agent) or idle_opportunity,
+            candidates, state["pending"], now, joining=bool(agent) or idle_opportunity,
             wake_kinds=cfg["wake_kinds"] & cfg["event_kinds"], wake_rows=agent,
         )
     offered = [] if new_slot else record.get("offered", [])
-    if not new_slot and not any(row["id"] not in offered for row in (*agent, *due)):
+    fresh_mail = any(m.get("tool_mail") and m["tool_mail"] not in offered for m in ready_mail)
+    if not new_slot and not fresh_mail and not any(row["id"] not in offered for row in (*agent, *due)):
         return
 
     board_rows = [row for row in agent if row["item"]["kind"] == "board"]
-    result = await read_overview(plugin, binding, full=True) if board_rows else await read_overview(plugin, binding)
+    link = getattr(plugin, "resident_link", None)
+    if link and (fishing.due(cast,now) or due or record.get("unconfirmed_wake")
+                 or any(r["item"]["kind"] in {"work","board","cards","done","arrive","doorbell"}
+                        for r in (*agent,*notify,*signals))):
+        link.reset()
+    result = await read_overview(plugin, binding, full=True) if board_rows or review or refresh else await read_overview(plugin, binding)
     observed = time.time()
     if (state is not store.data or state["binding"] is not binding or state["key_hash"] != scope[1]
             or not active(cfg, state)):
         return
+    if repaired:
+        # Transfer responsibility only after a bound observation. The durable
+        # marker, not the polling loop, handles another failed read.
+        recovery.refresh=False
+    if refresh:
+        logger.info("[city-recovery] observation=%s pending=%d gap=%d",
+                    "ready" if result is not None else "unavailable",len(state["pending"]),
+                    city_reconcile.marker(state).get("gap",0))
+    if refresh or result is not None:
+        city_reconcile.observed(state,observed,result is not None)
     # Charge a slow boundary-crossing observation to the slot and day it
     # actually reached. The same snapshot can satisfy a coincident timer.
     slot = int(observed // INTERVAL)
@@ -239,16 +303,15 @@ async def tick(plugin, cfg, now):
     # An overview can mark native speech as seen. Save the first read, even when
     # sleep, quiet hours or the budget postpones the turn that can receive it.
     inbox, has_count_only, live_message = collect_unread(record, result, observed)
-    missed = missed_plans(state["world_plans"], now) if plugin._uses_plans(cfg) else []
+    missed = missed_plans(hosting.pending(state), now) if planned else []
     signals.extend(row for row in state["pending"] if row["item"]["kind"] in COMPLETION_KINDS
                    and row["item"]["kind"] not in cfg["event_kinds"])
-    idle = not (agent or notify or due or missed or inbox or live_message or (waiting and signals))
+    # The read itself can carry the first copy of a new message.
+    ready_mail = mail.available({"inbox":inbox}, observed) if mail else inbox
+    idle = not (agent or notify or due or review or missed or ready_mail or live_message or (waiting and signals))
     reason = ""
     if result is None or observed < plugin.next_delivery:
         reason = "failed"
-    elif sleeping(result):
-        reason = "sleeping"
-        record.pop("pace", None)
     elif plan_in_progress:
         reason = "busy"
     elif in_quiet_hours(cfg["quiet_start"], cfg["quiet_end"], observed):
@@ -259,13 +322,31 @@ async def tick(plugin, cfg, now):
     record.update(at=observed, slot=slot, status=reason or "observed", inbox=inbox,
                   offered=offered, pending_count=live_message and not inbox, count_only=has_count_only,
                   count_seen=has_count_only and record.get("count_seen", False))
+    if work:
+        record["work_checked"]=work
+    else:
+        record.pop("work_checked",None)
     state["heartbeat"] = record
+    fishing_wait, fishing_note = fishing.observe(state, cast, result, observed)
+    if fishing_note:
+        record.pop("pace", None)
+    asleep = result is not None and sleeping(result)
+    if result is not None and not asleep:
+        record.pop(sleep_choice.PLAN, None)
+    if not reason and asleep:
+        record.pop("pace", None)
+        record["status"] = "sleeping"
+        plugin._save()  # Keep the inbox intact across provider or wake failures.
+        woke = await sleep_choice.check(plugin, binding, result, record, observed, time.time, native_receipt_text)
+        reason = "woke" if woke else "sleeping"
     if not reason:
         # A native read may have consumed new speech even if the notebook fails to open next.
         if len(inbox) != len(previous_inbox) or has_count_only:
             plugin._save()
         heartbeat_pace.observe(record, result, observed)
         task_prompt, tasks = plugin.heartbeat_prompt_for(binding, observed, cfg, overview=result)
+        task_prompt += fishing_note
+        task_prompt += heartbeat_pace.resume_note(record,observed)
         p0 = {task["p0_key"]: task["due"] for task in tasks if "p0_key" in task}
         # Anchor dates at observation, but keep new/due tasks pending until a turn accepts them.
         presented = set(record.get("p0_seen", ())).intersection(p0)
@@ -276,10 +357,10 @@ async def tick(plugin, cfg, now):
         idle = idle and not urgent
         stale_board_only = board_rows and not new_slot
         continuing = record.get("pace") and not record.get("unconfirmed_wake")
-        last_human = state.get("last_human")
-        recent_chat = isinstance(last_human, (int, float)) and 0 <= observed - last_human < CHAT_QUIET_SECONDS
-        if idle and (stale_board_only or continuing or recent_chat):
-            reason = "continuing" if (stale_board_only or continuing) else "chatting"
+        # Contact timing belongs to the QQ delivery policy. A recent chat
+        # must not silence the independent world heartbeat.
+        if idle and (stale_board_only or continuing or fishing_wait or refresh_only and not fishing_note):
+            reason = "continuing"
         elif idle and not has_wake_quota(state["idle_count"], cfg["max_idle_wakes_per_day"]):
             reason = "quota"
     record["status"] = reason or "observed"

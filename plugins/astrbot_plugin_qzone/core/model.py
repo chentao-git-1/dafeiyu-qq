@@ -49,6 +49,7 @@ class Comment(BaseModel):
     create_time_str: str = ""
     tid: int = 0
     parent_tid: int | None = None  # 为 None 表示主评论
+    reply_uin: int | None = None  # 明确的被回复者，与主评论作者可能不同
     source_name: str = ""
     source_url: str = ""
 
@@ -66,8 +67,16 @@ class Comment(BaseModel):
     @staticmethod
     def from_raw(raw: dict, parent_tid: int | None = None) -> "Comment":  # noqa: UP037
         """单条 dict → Comment（内部使用）"""
+        # Some detail responses only put the target in the leading QQ mention.
+        # Preserve conflicting metadata as unknown instead of guessing a recipient.
+        targets = {str(raw[k]) for k in ("replyUin", "reply_uin", "replyuin")
+                   if raw.get(k) not in (None, "", 0, "0")}
+        uid = next(iter(targets), "")
+        reply_uin = None if not targets else (
+            int(uid) if len(targets) == 1 and re.fullmatch(r"[1-9][0-9]{0,15}", uid) else 0)
         return Comment(
             uin=int(raw.get("uin") or 0),
+            reply_uin=reply_uin,
             nickname=raw.get("name") or "",
             content=raw.get("content") or "",
             create_time=int(raw.get("create_time") or 0),

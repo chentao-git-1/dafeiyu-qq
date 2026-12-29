@@ -16,7 +16,8 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import At, Image, Plain
 from astrbot.api.star import Context, Star, StarTools
 
-from dafeiyu.media.drawing.drawing import DrawingError, QUALITIES, generate
+from dafeiyu.media.drawing.drawing import DrawingError, MAX_GENERATION_SECONDS, OPENAI_MODELS, QUALITIES, generate
+from dafeiyu.media.drawing.routes import JapanRoutes
 from dafeiyu.media.drawing.canvas import _preferences as canvas_preferences
 from dafeiyu.media.drawing.presentation import drawing_error_text, http_status, TECHNICAL as TECHNICAL_ERROR_QUERY, ErrorContext
 import json
@@ -24,9 +25,112 @@ from dafeiyu.media.drawing.intent import IntentContext, continue_prompt
 from dafeiyu.media.drawing.works import WorkHistory
 from dafeiyu.media.drawing.framing import PHOTO_POLICY, image_facts
 from dafeiyu.dialogue.action_facts import record_action
-from .photo_reference import FACE_SHEET, candid_scene, choose_view, face_in_frame, free_view, photo_input
-from .photo_output import SQUARE, output_size, space_image
-from .scene_check import compare_frame
+from .references import attachments,image_bytes
+from . import background
+from dafeiyu.dialogue.long_tools import DRAW_FRAMING, DRAW_INTERIM
+from .photo_reference import (
+    FACE_SHEET, candid_scene, canvas_for, choose_view, face_in_frame, free_view,
+    framing_options, photo_input, unscripted_scene,
+)
+from .photo_output import SQUARE, qq_upload, space_image, use_photo_jpeg
+from .scene_check import compare_frame, review_scene, shot_guidance, withhold_frame
+
+
+_INTERIM_AFTER = .6
+_INTERIM_TIMEOUT = 3
+
+
+async def _render(event, job):
+    """Start generation first. Fast results and rejected work need no preface."""
+    if event.get_extra(background.KEY):return await job
+    started = event.get_extra(DRAW_INTERIM)
+    if not callable(started):
+        return await job
+    render = asyncio.create_task(job)
+    try:
+        await asyncio.wait({render}, timeout=_INTERIM_AFTER)
+        if not render.done():
+            try:
+                await asyncio.wait_for(started(event), timeout=_INTERIM_TIMEOUT)
+            except Exception as error:
+                logger.warning('Photo interim unavailable: %s', type(error).__name__)
+        return await render
+    finally:
+        event.set_extra(DRAW_INTERIM, None)
+        if not render.done():
+            render.cancel()
+        await asyncio.gather(render, return_exceptions=True)
+
+
+def _tool_limit(context, event):
+    try:
+        cfg = context.get_config(event.unified_msg_origin)
+        misc = cfg.get("agent_runner", {}).get("config", {}).get("misc", {})
+        return int(misc.get("tool_call_timeout", 120) or 120)
+    except (AttributeError, TypeError, ValueError, KeyError):
+        return 120
+
+
+def _time_before_upload(context, event, now):
+    """Preserve the upload and final-response reserves under both existing deadlines."""
+    remaining = float("inf")
+    if event.get_extra(background.KEY):return remaining
+    tool_start = event.get_extra("dafeiyu_draw_started")
+    if isinstance(tool_start, (int, float)):
+        timeout = event.get_extra("dafeiyu_draw_tool_limit") or _tool_limit(context, event)
+        remaining = min(remaining, tool_start + timeout - now - 6)
+    deadline = (event.get_extra("dafeiyu_reply_delivery") or {}).get("deadline")
+    if isinstance(deadline, (int, float)):
+        remaining = min(remaining, deadline - now - 12)
+    return max(0, remaining)
+
+
+def _generation_budget(context, event, configured, scene, now):
+    # Reserve ten seconds for verification. A fast render still leaves the
+    # verifier its full normal budget. Never start a second paid render.
+    available = _time_before_upload(context, event, now) - (10 if scene else 0)
+    return max(0, int(min(max(30, min(int(configured), MAX_GENERATION_SECONDS)), available)))
+
+
+async def _check_before_upload(context, event, raw, review):
+    remaining = _time_before_upload(context, event, time.monotonic())
+    if remaining <= 0:
+        return "timeout"
+    check = compare_frame(context, event.unified_msg_origin, raw, review)
+    # Bound both possible vision attempts by the original upload deadline.
+    if remaining >= 40:
+        return await check
+    try:
+        return await asyncio.wait_for(check, timeout=remaining)
+    except asyncio.TimeoutError:
+        return "timeout"
+
+
+def _last_image_receipt(event):
+    for row in reversed(event.get_extra("dafeiyu_confirmed_delivery") or ()):
+        if row.get("kind") == "reply" and "image" in row.get("media_types", ()):
+            return row
+    return None
+
+
+class _DrawStages:
+    def __init__(self, start):
+        self.start = self.last = start
+        self.stage = "prepare"
+        self.elapsed = {}
+
+    def mark(self, stage):
+        now = time.monotonic()
+        self.elapsed[self.stage] = round((now - self.last) * 1000)
+        self.last, self.stage = now, stage
+
+    def report(self, outcome, verdict):
+        self.mark("end")
+        logger.info("[draw-stages] outcome=%s check=%s prepare_ms=%d generate_ms=%d "
+                    "check_ms=%d recheck_ms=%d send_ms=%d record_ms=%d total_ms=%d",
+                    outcome, verdict, *(self.elapsed.get(k, 0) for k in
+                    ("prepare", "generate", "check", "recheck", "send", "record")),
+                    round((self.last - self.start) * 1000))
 
 
 def _configured_quality(config, request_text: str = "") -> str | None:
@@ -50,6 +154,100 @@ def _configured_view_refs(config) -> bool:
     return (config or {}).get("use_view_references") is True
 
 
+_DRAW_CREDENTIALS = Path(__file__).resolve().parents[2] / ".tinglan-draw" / "credentials.json"
+
+
+def _private_drawing_access():
+    """Read the dedicated credentials outside the plugin config and process environment."""
+    try:
+        path = _DRAW_CREDENTIALS
+        if path.resolve() != path or not path.is_file() or path.stat().st_mode & 0o077:
+            raise ValueError
+        data = json.loads(path.read_bytes())
+        key, host, password = data["api_key"], data["host"], data["password"]
+        if not (re.fullmatch(r"sk-[0-9A-Za-z_-]{30,1000}", key)
+                and re.fullmatch(r"[a-f0-9]{64}", password) and isinstance(host, str)):
+            raise ValueError
+        return key, (host, password)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        raise DrawingError("画图专用凭据不可用", stage="preparing") from None
+
+
+def _drawing_access(config):
+    """Keep each provider's credential bound to its own transport."""
+    if not config.get("enabled"):
+        raise DrawingError("画图服务未启用", stage="preparing")
+    provider = config.get("provider", "sheapi")
+    options = {}
+    if provider == "openai":
+        fallback = str(config.get("api_key") or "").strip() if config.get("sheapi_fallback") is True else ""
+        model = config.get("openai_model", OPENAI_MODELS[0])
+        if model not in OPENAI_MODELS:
+            raise DrawingError("OpenAI 画图模型配置无效", stage="preparing")
+        options["openai_model"] = model
+        if config.get("openai_via_mihomo") is True:
+            try:
+                key, options["openai_proxy"] = _private_drawing_access()
+            except DrawingError:
+                if not fallback:
+                    raise
+                logger.warning("OpenAI drawing credentials unavailable, using configured SheApi fallback")
+                return fallback, {"allow_repair": False}
+        elif config.get("openai_via_mihomo", False) is False:
+            key = os.getenv("OPENAI_API_KEY", "").strip()
+        else:
+            raise DrawingError("画图网络配置无效", stage="preparing")
+        if fallback and fallback != key:
+            if not key:
+                return fallback, {"allow_repair": False}
+            options["sheapi_fallback_key"] = fallback
+    elif provider == "sheapi":
+        key = str(config.get("api_key") or "").strip()
+        retries = _configured_retries(config)
+        if retries:
+            options["max_retries"] = retries
+    else:
+        raise DrawingError("画图服务配置无效", stage="preparing")
+    if not key:
+        raise DrawingError("画图服务未配置密钥", stage="preparing")
+    return key, options
+
+
+def _render_options(options, config, request, size):
+    if size != SQUARE:
+        options["size"] = size
+    quality = _configured_quality(config, request)
+    if quality is not None:
+        options["quality"] = quality
+    return options
+
+
+async def _peer_brief(drawer,event,subject,explicit,scene):
+    if event.get_group_id():return "",(),None
+    try:
+        meta=drawer.context.get_registered_star("dafeiyu_dialogue")
+        dialogue=getattr(meta,"star_cls",None) if getattr(meta,"activated",False) else None
+        prepare=getattr(dialogue,"prepare_peer_picture",None)
+        if callable(prepare):
+            spare=_time_before_upload(drawer.context,event,time.monotonic())-(10 if scene else 0)-16
+            text,receipt=await prepare(event,subject,explicit,max(0,spare))
+            return text,receipt,getattr(dialogue,"peer_picture_delivered",None)
+        previous=getattr(dialogue,"peer_picture",None)
+        if callable(previous):return previous(event,subject),(),None
+    except Exception as error:
+        logger.warning("[portraits] render=%s",type(error).__name__)
+    return "",(),None
+
+
+async def _prepare_route(drawer, options):
+    if "openai_proxy" not in options or drawer.config.get("measure_japan_routes") is not True:
+        return
+    if not hasattr(drawer, "_japan_routes"):
+        drawer._japan_routes = JapanRoutes()
+    await drawer._japan_routes.select(options["openai_proxy"])
+    options["openai_routes"] = drawer._japan_routes
+
+
 class DafeiyuDraw(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -61,9 +259,41 @@ class DafeiyuDraw(Star):
         self.image_dir.mkdir(parents=True, exist_ok=True)
         self.image_dir.chmod(0o700)
         self.works=WorkHistory(self.image_dir)
+        self.background_tasks=set()
+        self.pending=None
+        self.closing=False
+
+    async def initialize(self):
+        try:
+            interrupted=await asyncio.to_thread(background.recover,self.works)
+            logger.info('[private-photo] recovered_unknown=%d',interrupted)
+            added=await asyncio.to_thread(self.works.archive_confirmed)
+            logger.info('[photo-archive] outcome=ready added=%d',added)
+        except (OSError,ValueError,sqlite3.Error) as error:
+            logger.warning('[photo-archive] outcome=unavailable kind=%s',type(error).__name__)
+
+    async def terminate(self):
+        self.closing=True
+        if self.pending:self.pending.cancelled=True
+        tasks=list(self.background_tasks)
+        for task in tasks:task.cancel()
+        if tasks:await asyncio.gather(*tasks,return_exceptions=True)
+
+    @filter.event_message_type(filter.EventMessageType.ALL,priority=sys.maxsize+100)
+    async def picture_control(self,event):
+        background.cancel_requested(self,event)
 
     def conversation_works(self, actor, origin):
         return self.works.recent(actor,origin)
+
+    async def current_picture(self,event,human):
+        if not background.owner_turn(event) or not self._allowed(event):return None
+        if event.get_extra("dafeiyu_picture_stop") is True:return {"状态":"已请求取消，尚未发图"}
+        if self.pending and self.pending.epoch==event.get_extra("dafeiyu_context_epoch"):
+            return {"状态":background.STATE.get(self.pending.state,"处理中"),"取消中":self.pending.cancelled}
+        if not re.search(r"照片|拍|画|图|发了|好了吗|好了没|咋样了|怎么样了|还没|收到|这张|那张|再来",human or ""):return None
+        try:return await asyncio.to_thread(background.recent_status,self.works,event.get_extra("dafeiyu_context_epoch"))
+        except (OSError,sqlite3.Error):return None
 
     def forget_works(self, actor, origin):
         return self.works.forget(actor,origin)
@@ -136,6 +366,22 @@ class DafeiyuDraw(Star):
     async def prepare_drawing(self, event: AstrMessageEvent, request):
         if not self._allowed(event):
             return
+        supplied=attachments(event)
+        event.set_extra('dafeiyu_reference_attachments',supplied)
+        history = getattr(self, 'works', None)
+        works, saved = [], None
+        if history is not None:
+            try:
+                works = await asyncio.to_thread(history.recent, str(event.get_sender_id()), event.unified_msg_origin)
+                saved = await asyncio.to_thread(history.reference, str(event.get_sender_id()), event.unified_msg_origin)
+            except (OSError, sqlite3.Error) as error:
+                logger.warning('Drawing catalog unavailable: %s', type(error).__name__)
+        catalog=dict(incoming=[dict(id='incoming:'+str(i+1),source='current_message_or_quote') for i in range(min(4,len(supplied)))],
+            recent=[dict(id=r['id'],description=r['description'],presentation=r['presentation']) for r in works[:3]],
+            saved_reference=dict(id=saved['id'],source='explicitly_saved_reference') if saved else None)
+        event.set_extra('dafeiyu_image_catalog',catalog)
+        request.system_prompt+='\n【本会话可用图片】'+json.dumps(catalog,ensure_ascii=False).replace('<','\\u003c')
+        request.system_prompt+='\n再发、补发同一图片用dafeiyu_draw的action=resend和已有图片编号，不重新生成。基于原图或保持同一人物修改时用reference传真实图片编号；可用当前附件、引用图片、已有作品或已保存参考。本人明确认可图片作为后续参照时用dafeiyu_image_reference保存，单纯看图不用保存。二次元风格与story_photo照片叙事可以同时成立。'
         if TECHNICAL_ERROR_QUERY.search(event.message_str or ''):
             error=self._error_context().get(event)
             if error:
@@ -150,8 +396,8 @@ class DafeiyuDraw(Star):
                 "本地关键词只提供提示，不决定工具能否调用；即使当前消息没有画图关键词，"
                 "只要你判断需要生成图片，就整理完整画面并调用。用户明确取消或只想讨论时不要调用。"
                 "\n【生图结果与结束】同一轮最多调用一次dafeiyu_draw。"
-                "工具会在本次调用中生成并发送图片，不是安排稍后的后台工作。"
-                "决定画图就调用工具，不要先发送固定等待台词；未调用时不能说已经开始画。"
+                "决定画图就调用工具。若结果为 rendering，说明后台在生成，图片尚未送达。"
+                "这时先按自己的口吻回应他正在说的事，不用在这轮等图；画好后会另行核对和发图。"
                 "工具返回拒绝、失败或未完成时，按实际结果简短说明并结束本次画图，"
                 "不再调用、不说工具没响应，也不承诺等下自动重画；新的重画要等用户新要求。"
                 "只有图片真实发送成功才说已发图。"+PHOTO_POLICY
@@ -177,8 +423,7 @@ class DafeiyuDraw(Star):
                                  shows_face: bool | None = None, reference_request: str = '',
                                  collage: bool = False, use_character_reference: bool = False) -> str:
         """Generate one bounded cover file without sending a QQ chat message."""
-        if not self.config.get("enabled") or not self.config.get("api_key"):
-            raise DrawingError("画图服务未启用")
+        key, options = _drawing_access(self.config)
         if self.lock.locked():
             raise DrawingError("画图服务正在处理另一张图片")
         async with self.lock:
@@ -188,21 +433,17 @@ class DafeiyuDraw(Star):
                 shows_face=shows_face, reference_request=reference_request,
                 use_character_reference=use_character_reference,
                 use_view_references=_configured_view_refs(self.config),
+                collage=collage,
             )
-            size = output_size(reference_request, prompt, collage=collage, shows_face=shows_face)
-            quality = _configured_quality(self.config, reference_request)
-            retries = _configured_retries(self.config)
-            extra = {}
-            if size != SQUARE:
-                extra["size"] = size
-            if quality is not None:
-                extra["quality"] = quality
-            if retries:
-                extra["max_retries"] = retries
+            size = canvas_for(reference_request, prompt, presentation, collage=collage, shows_face=shows_face)
+            extra = _render_options(options, self.config, reference_request, size)
+            if "openai_model" in extra and use_photo_jpeg(presentation, reference_request, prompt):
+                extra["photo_jpeg"] = True
+            await _prepare_route(self, extra)
             raw, _, dimensions = await generate(
-                self.config["api_key"],
+                key,
                 description,
-                self.config.get("timeout_seconds", 180),
+                self.config.get("timeout_seconds", MAX_GENERATION_SECONDS),
                 reference=reference,
                 **extra,
             )
@@ -211,32 +452,38 @@ class DafeiyuDraw(Star):
             descriptor = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "wb") as output:
                 output.write(encoded)
-            source = "private_sheet" if reference == face_sheet else "legacy_sheet" if reference else "text_only"
+            source = reference.name if reference else "text_only"
             logger.info("Qzone cover generated: artifact=%s reference=%s requested=%s width=%s height=%s upload_bytes=%s",
                         path.name, source, size, dimensions[0], dimensions[1], len(encoded))
             self._prune()
             return str(path)
 
-    async def _draw(self, event, prompt,presentation='artwork', *, shows_face=None, requested_pose=''):
+    async def _draw(self, event, prompt,presentation='artwork', reference='', *, shows_face=None, requested_pose=''):
         if not self._allowed(event):
-            return "这个会话没有启用画图。"
+            return "画图状态=本会话未启用"
         event.set_extra('dafeiyu_suppress_progress', True)
-        if not self.config.get("enabled") or not self.config.get("api_key"):
-            return "画图接口还没有启用。"
+        try:
+            key, options = _drawing_access(self.config)
+        except DrawingError:
+            return "画图状态=接口未启用"
         prompt = str(prompt or "").strip()
         if not 2 <= len(prompt) <= 1500:
-            return "请给我 2～1500 字画面描述。"
+            return "画图状态=描述长度不符，范围2～1500字"
         try:framing=image_facts(presentation)
-        except ValueError:return "图片呈现类型无效，本次没有开始生成。"
+        except ValueError:return "画图状态=未开始生成，呈现类型无效"
         if self.lock.locked():
-            return "画图服务正被其他任务占用，这次没有开始生成。"
+            return "画图状态=未开始生成，服务忙"
         now = time.monotonic()
         cooldown = max(0, min(int(self.config.get("cooldown_seconds", 30)), 300))
         if now - self.last.get(event.unified_msg_origin, -1e12) < cooldown:
-            return "两次生图的间隔还没到，这次没有开始生成。"
+            return "画图状态=未开始生成，间隔未到"
         if event.get_extra("dafeiyu_draw_attempted", False):
-            return "这条请求已经尝试过生成，没有自动重画；先说明本次结果。"
+            return "画图状态=此前已尝试，未重复生成"
         phase = 'preparing'
+        job=event.get_extra(background.KEY)
+        path=None
+        stages = _DrawStages(event.get_extra("dafeiyu_draw_started") or now)
+        verdict, outcome = "skipped", "not_started"
         try:
             async with self.lock:
                 event.set_extra("dafeiyu_draw_attempted", True)
@@ -244,7 +491,7 @@ class DafeiyuDraw(Star):
                 tag=photo_id+"-" if re.fullmatch(r"[0-9a-f]{24}",photo_id) else ""
                 if tag and await asyncio.to_thread(self.photo_delivered,str(event.get_sender_id()),event.unified_msg_origin,photo_id):
                     event.set_extra("dafeiyu_prior_photo_sent",True)
-                    return "这条请求的照片已经发过了。"
+                    return "照片任务状态=已发送，重复请求"
                 handover=""
                 memory=event.get_extra("dafeiyu_private_handover") or {}
                 if presentation=="story_photo" and memory.get("job"):
@@ -254,29 +501,46 @@ class DafeiyuDraw(Star):
                         handover=await classify(event,prompt)
                     if handover and await asyncio.to_thread(self.handover_delivered,event,handover):
                         event.set_extra("dafeiyu_prior_photo_sent",True)
-                        return "这张照片已经发给你了。"
+                        return "照片任务状态=已发送"
                 tag+=handover
-                self.last[event.unified_msg_origin] = now
-                while len(self.last) > 128:
-                    del self.last[next(iter(self.last))]
+                scene = event.get_extra("dafeiyu_shutter_scene")
+                if scene and (scene.get("boarding_unverified") or
+                              (scene.get("travel") and not scene.get("photo_place"))):
+                    event.set_extra("dafeiyu_photo_withheld", True)
+                    outcome = "unverified_route"
+                    return "照片任务状态=未拍摄，当前取景位置未核实"
                 work_epoch=None
                 try:work_epoch=await asyncio.to_thread(self.works.begin,str(event.get_sender_id()),event.unified_msg_origin)
                 except Exception as error:logger.warning('Drawing work scope unavailable: %s',type(error).__name__)
-                phase = 'generating'
+                explicit_reference = bool(reference)
+                if explicit_reference:
+                    reference_data = await image_bytes(self, event, reference)
+                    current = await asyncio.to_thread(self.works.begin, str(event.get_sender_id()), event.unified_msg_origin)
+                    if work_epoch is None or current != work_epoch:
+                        raise ValueError('Reference scope changed')
                 human = event.message_str or ""
                 private_photo = presentation == "story_photo" and not event.get_group_id()
                 visible = face_in_frame(prompt, shows_face, event.get_extra("dafeiyu_verified_photo", False),
                                         human, private_photo=private_photo)
                 owner_request = "" if event.get_extra("fishworld_wake_id") or event.get_extra("cron_job") else human
-                size = output_size(owner_request, prompt, shows_face=visible)
+                subject = prompt
+                view = ""
+                automatic = (presentation == "story_photo" and visible
+                             and not (scene or {}).get("accessory_focus")
+                             and free_view(prompt, human, requested_pose))
+                if automatic:
+                    prompt = unscripted_scene(prompt)
+                size = canvas_for(owner_request, prompt, presentation, shows_face=visible)
                 description, reference = photo_input(
                     prompt, presentation, self.image_dir.parent / "references" / FACE_SHEET,
                     shows_face=visible, chat_request=human, requested_pose=requested_pose,
                     use_character_reference=private_photo,
                     use_view_references=_configured_view_refs(self.config),
                 )
-                if (presentation == "story_photo" and visible and (private_photo or reference is None)
-                        and free_view(prompt, human, requested_pose)):
+                if explicit_reference:
+                    # The image chosen in this conversation takes precedence over the default character sheet.
+                    reference = reference_data
+                if automatic and (private_photo or reference is None):
                     recent = []
                     read_recent = getattr(getattr(self, 'works', None), 'recent', None)
                     if callable(read_recent):
@@ -284,36 +548,87 @@ class DafeiyuDraw(Star):
                             recent = await asyncio.to_thread(read_recent, str(event.get_sender_id()), event.unified_msg_origin)
                         except (OSError, sqlite3.Error) as error:
                             logger.warning('Photo framing history unavailable: %s', type(error).__name__)
-                    previous = next((w["description"] for w in recent if w["presentation"] == "story_photo"), "")
+                    previous = "\n".join([w["description"].split("\n", 1)[0] for w in recent
+                                          if w["presentation"] == "story_photo"][:3])
                     view = choose_view(previous, prompt)
                     description += "\n自然可行时的机位建议：" + view
                     # Store the proposed framing with the delivered work, without claiming it was observed in pixels.
                     prompt = ("取景建议：" + view + "\n" + candid_scene(prompt, human, False))[:1500]
-                quality = _configured_quality(self.config, owner_request)
-                retries = _configured_retries(self.config)
-                extra = {}
-                if size != SQUARE:
-                    extra["size"] = size
-                if quality is not None:
-                    extra["quality"] = quality
-                if retries:
-                    extra["max_retries"] = retries
-                raw, suffix, dimensions = await generate(
-                    self.config["api_key"],
-                    description,
-                    self.config.get("timeout_seconds", 180),
-                    reference=reference,
-                    **extra,
-                )
+                extra = _render_options(options, self.config, owner_request, size)
+                if "openai_model" in extra and use_photo_jpeg(presentation, human, subject):
+                    extra["photo_jpeg"] = True
+                if scene and (guidance := shot_guidance(scene)):
+                    description = guidance + "\n" + description
+                if (event.get_extra("dafeiyu_world_activity") or {}).get("cancelled") and scene:
+                    outcome = "cancelled_before_render"
+                    event.set_extra("dafeiyu_photo_withheld", True)
+                    return "照片任务状态=已取消"
+                configured = int(self.config.get("timeout_seconds", MAX_GENERATION_SECONDS))
+                delivery = event.get_extra("dafeiyu_reply_delivery") or {}
+                if not job and configured > 180 and callable(delivery.get("reserve_drawing")):
+                    delivery["reserve_drawing"](configured)
+                # Signal a durable handoff before any route measurements. The
+                # background worker rechecks withdrawal after the network wait.
+                if job:
+                    if not await job.start(work_epoch):
+                        outcome="stale_or_duplicate"
+                        return "画图状态=这次请求已登记过、未核实或已取消，未重复生成"
+                    extra["max_retries"]=0
+                routing=time.monotonic()
+                # Only after the durable private handoff. No city/profile waiting on the reply path.
+                peer_task=asyncio.create_task(_peer_brief(self,event,subject,isinstance(reference,bytes),scene))
+                try:
+                    await _prepare_route(self, extra)
+                    if job:
+                        logger.info("[private-photo] stage=route elapsed_ms=%d",round((time.monotonic()-routing)*1000))
+                    peer_text,peer_receipt,peer_delivered=await peer_task
+                    description+=peer_text
+                finally:
+                    if not peer_task.done():
+                        peer_task.cancel()
+                        await asyncio.gather(peer_task,return_exceptions=True)
+                if job:
+                    if not job.live() or not await asyncio.to_thread(job.current_epoch) or not job.live():
+                        outcome="cancelled_before_render"
+                        event.set_extra("dafeiyu_photo_withheld",True)
+                        return "照片任务状态=请求或会话已变化，未生成"
+                if delivery.get("expired") or (event.get_extra("dafeiyu_world_activity") or {}).get("cancelled"):
+                    outcome = "cancelled_before_render"
+                    event.set_extra("dafeiyu_photo_withheld", True)
+                    return "照片任务状态=已取消"
+                budget = _generation_budget(self.context, event, configured, scene, time.monotonic())
+                if budget < 15:
+                    outcome = "insufficient_time"
+                    return "画图状态=未开始生成，本轮剩余时间不足"
+                self.last[event.unified_msg_origin] = now
+                while len(self.last) > 128:
+                    del self.last[next(iter(self.last))]
+                phase = 'generating'
+                stages.mark("generate")
+                if callable(event.get_extra(DRAW_INTERIM)):
+                    event.set_extra(DRAW_FRAMING, framing_options(presentation, size, visible, view, scene or {}))
+                try:
+                    raw, suffix, dimensions = await asyncio.wait_for(_render(event, generate(
+                        key, description, budget, reference=reference, **extra,
+                    )), timeout=budget)
+                except asyncio.TimeoutError:
+                    raise DrawingError("画图等待超时，结果未确认，没有自动重试。", stage="generating") from None
                 phase = 'image_ready'
-                scene = event.get_extra("dafeiyu_shutter_scene")
+                stages.mark("check")
+                if job and not job.live():
+                    event.set_extra("dafeiyu_photo_withheld",True)
+                    outcome="cancelled_after_render"
+                    return "照片任务状态=已停止，未发送"
                 if scene:
-                    verdict = await compare_frame(self.context, event.unified_msg_origin, raw, scene)
-                    if verdict == "mismatch" or ((scene.get("travel") or scene.get("accessory_focus")) and verdict != "match"):
+                    review = review_scene(scene, owner_request, event.get_extra("dafeiyu_world_activity") or {})
+                    verdict = await _check_before_upload(self.context, event, raw, review)
+                    if withhold_frame(verdict, review):
+                        outcome = "frame_withheld"
                         event.set_extra("dafeiyu_photo_withheld", True)
-                        return ("这张图和现在的取景不符，没发出去。" if verdict == "mismatch"
-                                else "这张路上的照片没能核实画面，先不发了。" if scene.get("travel")
-                                else "手上或身上的配饰没看清，这张先不发了。")
+                        return ("画图状态=取景不符，未发送" if verdict == "mismatch"
+                                else "画图状态=途中画面未核实，未发送" if scene.get("travel")
+                                else "画图状态=配饰未核实，未发送")
+                stages.mark("recheck")
                 path = self.image_dir / ("drawing-" + tag + uuid.uuid4().hex + suffix)
                 descriptor = os.open(
                     str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
@@ -328,14 +643,16 @@ class DafeiyuDraw(Star):
                     chain.append(
                         At(qq=str(event.get_sender_id()), name=event.get_sender_name())
                     )
-                chain.append(Image.fromFileSystem(str(path)))
                 if event.get_extra("dafeiyu_verified_photo",False):
                     dialogue=self.context.get_registered_star("dafeiyu_dialogue")
                     check=getattr(getattr(dialogue,"star_cls",None),"photo_before_draw",None)
                     if not check:
+                        outcome = "missing_verifier"
                         path.unlink(missing_ok=True)
-                        return "这张照片发送前未能核实约定。"
+                        return "照片任务状态=发送前约定未核实"
                     latest,reason=await check(event,sending=True)
+                    if job and scene and not reason:
+                        reason=background.scene_changed(scene,latest)
                     if scene and scene.get("travel") and (not latest or not latest.get("photo_place") or latest.get("boarding_unverified")):
                         reason = "发送时没有核实这段行程，这张先不发了。"
                     elif scene and scene.get("accessory_focus") and not latest:
@@ -344,16 +661,42 @@ class DafeiyuDraw(Star):
                             (scene.get("travel") or latest.get("travel")) and latest.get("photo_place") != scene.get("photo_place")):
                         reason = "取景时的穿着或行程已经变化，这张先不发了。"
                     if reason:
+                        outcome = "state_changed"
                         event.set_extra("dafeiyu_photo_withheld", True)
                         path.unlink(missing_ok=True)
                         return reason
-                phase = 'sending'
-                await event.send(MessageChain(chain=chain))
+                async with qq_upload(path, raw, presentation, human, subject) as upload:
+                    if ((event.get_extra("dafeiyu_reply_delivery") or {}).get("expired")
+                            or (event.get_extra("dafeiyu_world_activity") or {}).get("cancelled")):
+                        outcome = "cancelled_before_send"
+                        return "画图状态=已停止，未发送"
+                    chain.append(Image.fromFileSystem(str(upload)))
+                    phase = 'sending'
+                    stages.mark("send")
+                    prior = _last_image_receipt(event)
+                    sent = await job.send(chain) if job else await event.send(MessageChain(chain=chain))
+                if sent is False or (not job and event.get_extra("dafeiyu_reply_delivery") is not None
+                                     and _last_image_receipt(event) is prior):
+                    outcome = "send_unconfirmed"
+                    return "画图状态=已生成，发送未确认，未重复发送"
                 phase = 'sent'
-                event.set_extra('dafeiyu_image_result',dict(framing,generated=True,delivery='sent'))
+                stages.mark("record")
+                outcome = "sent"
+                if not job:
+                    event.set_extra('dafeiyu_image_result',dict(framing,generated=True,delivery='sent',reference_used=bool(reference)))
                 try:
                     if work_epoch is not None:
-                        await asyncio.to_thread(self.works.record,str(event.get_sender_id()),event.unified_msg_origin,path,prompt,work_epoch,presentation)
+                        ident=await asyncio.to_thread(self.works.record,str(event.get_sender_id()),event.unified_msg_origin,
+                            path,prompt,work_epoch,presentation,**({"job":job} if job else {}))
+                        if job:
+                            job.archived=bool(ident)
+                            if ident and job.live():
+                                album=getattr(job.dialogue,"memory_album",None)
+                                if album:album.launch(album.reload)
+                        if ident and peer_receipt and callable(peer_delivered) and (not job or job.live()):
+                            try:await peer_delivered(event,peer_receipt,ident)
+                            except Exception as error:
+                                logger.warning("[peer-outfits] memory=%s",type(error).__name__)
                 except Exception as error:
                     logger.warning('Drawing work history unavailable: %s',type(error).__name__)
                 logger.info(
@@ -363,24 +706,32 @@ class DafeiyuDraw(Star):
                     len(raw),
                     size,
                 )
-                self.intent_context.remember(
-                    (event.unified_msg_origin, str(event.get_sender_id())), prompt
-                )
+                if not job or job.archived and job.live() and await asyncio.to_thread(job.current_epoch):
+                    self.intent_context.remember((event.unified_msg_origin, str(event.get_sender_id())), prompt)
                 return "图片已发送。"
+        except asyncio.CancelledError:
+            outcome = "cancelled_" + stages.stage
+            raise
         except DrawingError as error:
+            outcome = "generation_timeout" if "超时" in str(error) else "generation_error"
             phase=getattr(error,'stage',None) or phase
             logger.warning('Drawing unavailable: type=%s http_status=%s phase=%s',type(error).__name__,http_status(error),phase)
             event.set_extra('dafeiyu_draw_error_detail',{'type':type(error).__name__,'http_status':http_status(error),'phase':phase})
             self._error_context().remember(event,error,phase)
             return drawing_error_text(error,event.message_str or '')
         except Exception as error:
+            outcome = "send_unconfirmed" if phase == "sending" else phase + "_error"
             logger.error('Drawing failed: type=%s phase=%s',type(error).__name__,phase)
             self._error_context().remember(event,error,phase)
-            if phase == 'sending':return '图片已生成，发送未确认；无自动重发。'
-            if phase == 'sent':return '图片已经发出，后续记录暂时没保存好。'
-            if phase == 'image_ready':return '图片已生成，后续处理没完成，暂时没发出。'
-            if phase == 'preparing':return '画图准备步骤出错，这次没有开始生成。'
-            return '这次画图没完成，暂时还没拿到图片结果。'
+            if phase == 'sending':return '画图状态=已生成，发送未确认，未重复发送'
+            if phase == 'sent':return '画图状态=已发送，记录保存未完成'
+            if phase == 'image_ready':return '画图状态=已生成，后续处理未完成，未发送'
+            if phase == 'preparing':return '画图状态=未开始生成，准备失败'
+            return '画图状态=未取得生成结果'
+        finally:
+            if job and path and not job.mid and job.state not in ("uploading","unknown"):
+                path.unlink(missing_ok=True)
+            stages.report(outcome, verdict)
 
     @filter.command("画图", alias={"绘图", "draw"})
     async def draw_command(self, event: AstrMessageEvent):
@@ -401,9 +752,31 @@ class DafeiyuDraw(Star):
         outcome = await self._draw(event, prompt)
         record_action(event, 'draw', 'completed' if outcome == '图片已发送。' else 'not_confirmed', result=outcome)
 
+    @filter.on_using_llm_tool(priority=-sys.maxsize)
+    async def drawing_timeout(self, event, tool, tool_args):
+        """AstrBot consumes this per-call option in _execute_local before calling the handler."""
+        if getattr(tool, "name", "") != "dafeiyu_draw" or not isinstance(tool_args, dict):
+            return
+        if not self._allowed(event) or tool_args.get("action") == "resend":
+            return
+        configured = min(MAX_GENERATION_SECONDS, int(self.config.get("timeout_seconds", MAX_GENERATION_SECONDS)))
+        current = _tool_limit(self.context, event)
+        if configured > 180:
+            # The tool also prepares the reference, samples routes, verifies and sends.
+            limit = configured + 120
+        elif current == 120 and _configured_quality(self.config, event.message_str or "") == "high":
+            limit = configured
+        else:
+            return
+        if limit > current:
+            tool_args["tool_call_timeout"] = limit
+            event.set_extra("dafeiyu_draw_tool_limit", limit)
+
     @filter.llm_tool(name="dafeiyu_draw")
     async def draw_tool(self, event: AstrMessageEvent, prompt: str='',presentation: str='',
-                        shows_face: bool | None = None, requested_pose: str = '') -> str:
+                        shows_face: bool | None = None, requested_pose: str = '',
+                        action: str = 'generate', reference: str = '', image_id: str = '',
+                        peer_impressions: str = '') -> str:
         """用户要求画图、自拍、头像、壁纸等图片，或继续修改上一张时，生成并发送真实图片。
 
         可以把用户的画面要求整理成完整描述，不要仅用文字或表情包代替画图。
@@ -412,7 +785,7 @@ class DafeiyuDraw(Star):
         自己的自拍、房间、城市生活画面用story_photo，作为听澜在角色生活中拍下的照片自然分享；不用每次解释成插画。
         「看看你那边」可以记录她身边的事，也可以拍她正在做什么。先写现场和注意力落在哪里，再决定相机该放在哪。
         对方想看你在做什么、上班的样子时，从本轮已有的鱼世界记录里选一个具体动作；只确认了地点或岗位时就取对应场景。对方明确要自拍或指定角度时按原话取景。
-        普通索照（「看看你/在吃啥/拍一张」）不要默认写成「举着手机自拍」或「一手拿手机」：直接用自然第三方随拍镜头，让双手自然落在眼前的事物上（翻书、端盘子、吃东西、整理衣角、靠桌发呆等），只有用户明确要求自拍或对镜拍时才写自拍视角。
+        普通索照时写清此刻最值得看到的动作、注意对象和现场光源。根据动作选择有表现力的景别，环境和人物都能讲故事。没有特定机位就留给画图工具，不固定套用斜前方、半身或看镜头。只有明确要求自拍或对镜拍时才写自拍视角。
         写听澜本人时直接称「陈听澜」或「她」，不要反复套写「蓝白配色、蓝色长发、带鲸鱼尾巴的女孩」——系统会自动带参考图，重复套写「蓝白配色」容易污染真实穿搭颜色，半身或桌边构图也不必强塞鲸尾。
         写人物动作时先想她靠什么坐稳或站稳、哪只手在做事。空闲的手就近放松；只有剧情或对方要求时才特意安排抬腿、撑窗等姿态。
         脸的朝向由她和关注对象在画面里的位置决定。只有对方想看自拍时才把画面写成自拍；前置镜头拍到的是她眼前的成片。
@@ -420,22 +793,30 @@ class DafeiyuDraw(Star):
         同一人的“换成蓝色”“再来一张”等可承接上一张，prompt仍需完整描述画面。
         只讨论绘画知识、询问图片内容、明确拒绝生图或没有要求生图时，不要调用。
         一轮只调用一次；工具拒绝或失败后如实说明，不能改写描述反复重试或承诺稍后自动重画。
-        这是同步等待实际图片结果的工具；先调用，不先说固定的等待台词或假装任务已经开始。
+        按真实结果接话，rendering 时图还未发出，可先自然回应他，不要重复提交。
 
         Args:
-            prompt(string): 画面描述，2～1500 字。已明确要听澜自拍时可留空。
+            prompt(string): 画面描述，2～1500 字。画鱼友时注明实际出镜的称呼，重名用已确认的鱼友编号，生图前自动核对穿搭。已明确要听澜自拍时可留空。
             presentation(string): story_photo是听澜故事中的照片；artwork是画作或设计图；留空时新图默认story_photo，连续修改继承上一张。
+            peer_impressions(string): 可选。对出镜鱼友新形成且想延续的体态或神韵印象，每行“称呼：自己的理解”，重名带已核实的编号。不写当天衣服、动作或聊天原话。
             shows_face(boolean): 画面能看见听澜本人的脸时填 true，包括自拍、侧脸或合影。拍风景、他人或仅露手和背影时填 false。
             requested_pose(string): 对方明确指定姿势、表情或取景时，摘录本轮相关原话，并在prompt中落实。普通索照留空。
+            action(string): generate 生成或修改图片。resend 选本会话已留存的旧照，不重新生成，不说成现拍。自主时也可用 life.album 选图配文给爸爸。
+            reference(string): generate时可选的真实参考图片编号，来自本会话图片目录；指定后传原图，失败不退回纯文字重画。
+            image_id(string): resend使用本会话目录中的drawing编号，留空重发最近一张可用作品。
         """
         if not self._allowed(event):
-            return "这个会话没有启用画图。"
+            return "画图状态=本会话未启用"
+        if action not in ('generate','resend'):return json.dumps(dict(status='not_started',reason='unknown_image_action'))
         if event.get_extra("dafeiyu_draw_tool_called", False):
             return (
-                event.get_extra("dafeiyu_draw_outcome", "这次画图还没有完成。")
-                + "这条请求已经尝试过处理，本轮不再重试。"
+                event.get_extra("dafeiyu_draw_outcome", "画图状态=未完成")
+                + "，未重复尝试"
             )
-        flow=event.get_extra("dafeiyu_world_activity") or {}
+        if action=="generate" and peer_impressions and not event.get_group_id():
+            event.set_extra("dafeiyu_peer_impressions",peer_impressions)
+        event.set_extra("dafeiyu_draw_started", time.monotonic())
+        flow={} if action == 'resend' else event.get_extra("dafeiyu_world_activity") or {}
         wardrobe=None;controller=None
         unrelated_artwork=(flow.get("auto") and presentation=="artwork")
         current_shot = (flow and not (flow.get("intent") or flow.get("resume")) and presentation != "artwork"
@@ -447,19 +828,30 @@ class DafeiyuDraw(Star):
             entry=self.context.get_registered_star("dafeiyu_dialogue")
             controller=getattr(entry,"star_cls",None) if getattr(entry,"activated",False) else None
             if not controller or not hasattr(controller,"photo_before_draw"):
-                return "这次照片的穿着暂时无法核实。"
+                return "照片任务状态=穿着未核实"
             wardrobe,reason=await controller.photo_before_draw(event)
             if reason:return reason
             if wardrobe and (focus := wardrobe.get("accessory_focus")) and not any(
                     focus in name for name in wardrobe.get("accessories", ())):
                 event.set_extra("dafeiyu_photo_withheld", True)
                 await controller.photo_after_draw(event, False)
-                return "还没核实现在戴着的" + focus + "，这张先不发了。"
+                return "照片任务状态=配饰未核实，未发送，配饰名称=" + focus
             event.set_extra("dafeiyu_verified_photo",True)
             event.set_extra("dafeiyu_shutter_scene",wardrobe)
         event.set_extra("dafeiyu_draw_tool_called", True)
-        result = "这次画图没有完成，先停在这里，没有自动重画。"
+        result = "画图状态=未确认完成，未重复生成"
         try:
+            if action=='resend':
+                if reference or prompt or not event.is_private_chat() or any(event.get_extra(k) for k in ('cron_job','cron_payload','dafeiyu_semantic_forgetting')):
+                    return json.dumps(dict(status='not_started',reason='same_chat_original_only'))
+                if event.get_extra('fishworld_wake_id'):
+                    meta=self.context.get_registered_star('dafeiyu_dialogue')
+                    stage=getattr(getattr(meta,'star_cls',None),'choose_old_photo',None)
+                    if not callable(stage):return json.dumps(dict(status='not_started',reason='album_unavailable'))
+                    result=stage(event,image_id)
+                    return result
+                result=await self.resend_image(event,image_id)
+                return result
             intent = self._intent(event)
             if intent["mode"] == "continue" and not wardrobe:
                 if not presentation and getattr(self,'works',None):
@@ -478,14 +870,21 @@ class DafeiyuDraw(Star):
                 if wardrobe.get("scene_only"):
                     shows_face=False
                 presentation="story_photo"
-            result = await self._draw(event, prompt,presentation or 'story_photo',
-                                      shows_face=shows_face, requested_pose=requested_pose)
+            async def render():
+                return await self._draw(event, prompt,presentation or 'story_photo',
+                                        shows_face=shows_face, requested_pose=requested_pose,
+                                        **({'reference': reference} if reference else {}))
+            if ctrl:=background.eligible(self,event):
+                result=await background.launch(self,event,ctrl,controller if wardrobe else None,render)
+                if getattr(event.get_extra(background.KEY),"detached",False):return result
+            else:
+                result=await render()
             framing=event.get_extra('dafeiyu_image_result',None)
             if framing:
                 return json.dumps(dict(status='sent',**framing),ensure_ascii=False)
             return result
         finally:
-            if controller is not None and wardrobe:
+            if controller is not None and wardrobe and not getattr(event.get_extra(background.KEY),"detached",False):
                 try:
                     sent=(event.get_extra("dafeiyu_image_result") or {}).get("delivery")=="sent"
                     await controller.photo_after_draw(event,sent or event.get_extra("dafeiyu_prior_photo_sent",False))
@@ -496,6 +895,51 @@ class DafeiyuDraw(Star):
             if request is not None:
                 if getattr(request, "func_tool", None) is not None:
                     request.func_tool.remove_tool("dafeiyu_draw")
+
+    async def resend_image(self,event,image_id=''):
+        if not self.config.get('enabled'):return json.dumps(dict(status='not_started',reason='image_service_disabled'))
+        actor,origin=str(event.get_sender_id()),event.unified_msg_origin
+        try:
+            if not image_id:
+                recent=await asyncio.to_thread(self.works.recent,actor,origin)
+                if not recent:raise ValueError('No retained image')
+                image_id=recent[0]['id']
+            path,row=await asyncio.to_thread(self.works.resolve,actor,origin,image_id)
+            prior = _last_image_receipt(event)
+            sent = await event.send(MessageChain(chain=[Image.fromFileSystem(str(path))]))
+            if sent is False or (event.get_extra("dafeiyu_reply_delivery") is not None
+                                 and _last_image_receipt(event) is prior):
+                return json.dumps(dict(status='unknown', generated=False, delivery='unconfirmed', reason='send_not_confirmed'))
+            framing=image_facts(row.get('presentation','artwork'))
+            value=dict(status='sent',**framing,image_id=image_id,generated=False,reused_existing_file=True,delivery='sent',
+                       media_kind=row.get('media_kind','original'))
+            event.set_extra('dafeiyu_image_result',value)
+            receipt=_last_image_receipt(event)
+            if receipt and receipt is not prior:
+                try:
+                    meta=self.context.get_registered_star('dafeiyu_dialogue')
+                    log=getattr(getattr(meta,'star_cls',None),'record_album_receipt',None)
+                    if callable(log):log(event,image_id,receipt)
+                except Exception as exc:logger.warning('[memory-album] receipt=%s',type(exc).__name__)
+            return json.dumps(value,ensure_ascii=False)
+        except (ValueError,OSError):return json.dumps(dict(status='unavailable',generated=False,delivery='not_sent',reason='retained_image_unavailable'))
+        except Exception:return json.dumps(dict(status='unknown',generated=False,delivery='unconfirmed',reason='send_not_confirmed'))
+
+    @filter.llm_tool(name='dafeiyu_image_reference')
+    async def image_reference(self,event,reference:str)->str:
+        """本人明确认可某张图片作为后续形象参考时，保存该原图；不生图或发送消息。
+
+        Args:
+            reference(string): 当前会话图片目录中的incoming、drawing或reference编号，不能使用URL、路径或其他人的编号。
+        """
+        if not self._allowed(event):return json.dumps(dict(saved=False,reason='not_allowed'))
+        actor,origin=str(event.get_sender_id()),event.unified_msg_origin
+        try:
+            epoch=await asyncio.to_thread(self.works.begin,actor,origin)
+            raw=await image_bytes(self,event,reference)
+            ident=await asyncio.to_thread(self.works.remember_reference,actor,origin,raw,epoch)
+            return json.dumps(dict(saved=bool(ident),reference_id=ident,scope='same_person_same_conversation',model_calls=0))
+        except Exception as error:return json.dumps(dict(saved=False,error_type=type(error).__name__,model_calls=0))
 
     @filter.on_llm_tool_respond()
     async def finish_drawing_tool(self, event, tool, arguments, result):
@@ -512,7 +956,9 @@ class DafeiyuDraw(Star):
         if event.get_extra("dafeiyu_draw_outcome", None) is None or result is None:
             return
         from mcp.types import TextContent
-
+        if getattr(event.get_extra(background.KEY),"detached",False):
+            result.content.append(TextContent(type="text",text="这轮已交给后台处理，只有独立照片回执能证明送达。现在直接接话，不要等待或重复画。"))
+            return
         result.content.append(
             TextContent(
                 type="text",

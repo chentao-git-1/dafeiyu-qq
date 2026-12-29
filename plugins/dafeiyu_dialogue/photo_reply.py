@@ -1,7 +1,9 @@
 """Keep delivered pictures in their QQ turn and keep FishWorld wakes out of human follow-ups."""
 import copy
+from dafeiyu.dialogue.free_expression import fact
 import json
 import re
+import time
 
 from dafeiyu.dialogue.generation import Generation, empty_learning
 from dafeiyu.memory.content import content_text
@@ -49,7 +51,29 @@ def capture_filter(original, runners, enabled=lambda:True):
         other = getattr(getattr(getattr(active,"run_context",None),"context",None),"event",None)
         if is_wake(other):
             return None
-        return original(event)
+        if not (other and private_owner(other) and private_owner(event)):
+            return original(event)
+        from dafeiyu.memory.exchanges import forget_request
+        from dafeiyu.memory.interaction import SENSITIVE
+        from dafeiyu.memory.state import forbidden
+        text = (event.get_extra('jingjing_original_input') or {}).get('text') or getattr(event,'message_str','')
+        if not isinstance(text,str) or not text.strip():
+            return original(event)
+        # A privacy request needs its own turn. Never tack it onto a tool result.
+        if forget_request(text) is not None or forbidden(text):
+            return None
+        result = original(event)
+        ticket = getattr(result,'ticket',None)
+        mid = str(getattr(getattr(event,'message_obj',None),'message_id','') or '')
+        parent = str(getattr(getattr(other,'message_obj',None),'message_id','') or '')
+        if (ticket is not None and parent and mid and mid!=parent and not SENSITIVE.search(text)
+                and not text.lstrip().startswith(('/','!','！','[SYSTEM NOTICE')) and '\x60\x60\x60' not in text
+                and other.unified_msg_origin==event.unified_msg_origin and other.get_sender_id()==event.get_sender_id()
+                and getattr(result,'target_run_id',None)==parent):
+            additions = other.get_extra('dafeiyu_native_followups') or {}
+            additions.setdefault(mid,(ticket,text.strip(),time.time()))
+            other.set_extra('dafeiyu_native_followups',additions)
+        return result
     return capture
 
 
@@ -158,7 +182,10 @@ def prepare(event, req):
                 after_image=False;after_ack=False
             else:
                 plain=role=="assistant" and not row.get("tool_calls")
-                after_ack=bool(plain and owner_ack and SIMPLE_REPLY.fullmatch(body.strip()))
+                # Follow the actual image/ack turn, regardless of the words
+                # she chose. A question or a new offer can change the subject.
+                after_ack=bool(plain and owner_ack and body.strip() and
+                               not re.search(r"[?？]|(?:再|另|还想|要不|给你|换个).{0,10}(?:拍|画|发图)|要不要|行不行",body))
                 after_image=bool(plain and body==MARK and delivered and not has_human_followup)
                 owner_ack=False
             calls=(row.get("tool_calls") or []) if role=="assistant" else []
@@ -195,10 +222,8 @@ def local_reply(event,human,draft):
     # interjections are reusable from an invalid envelope; no facts or actions.
     if SIMPLE_REPLY.fullmatch(plain):
         reply=plain
-    elif re.search(r"喜欢|好看|不错",human):
-        reply="嘿嘿，谢谢你呀。"
     else:
-        reply="嗯嗯。"
+        reply=fact("照片反馈","对方刚回应上一张照片，接着聊，不重新拍照或描述新图",mode="闲聊")
     return Generation(reply,(),empty_learning(),"neutral",("social",))
 
 
@@ -213,6 +238,13 @@ def confirmed_image(event):
 
 
 def shot_wording(event, text):
+    if text and getattr(event.get_extra("dafeiyu_background_picture"),"detached",False):
+        parts=re.findall(r"[^。！？!?\n]+[。！？!?\n]*",text)
+        claim=re.compile(r"(?:已|刚|刚刚)?(?:发给你了|发过去了|发好啦|拍好啦|发图了|发出去了|已经发了)|"
+                         r"(?:图|照片|自拍).{0,6}(?:发好了|发了|发出去了|收到了吗|看到了吗)")
+        keep=[p for p in parts if not claim.search(p) or re.search(r"没|别|如果|等|还未|以后|要是",p)]
+        if len(keep)!=len(parts):
+            return "".join(keep).strip() or fact("照片进度","已交给后台处理，尚未确认送达",mode="处理中")
     if not text or not (event.get_extra("dafeiyu_shutter_scene") or event.get_extra("dafeiyu_photo_withheld")):
         return text
     withheld = event.get_extra("dafeiyu_photo_withheld")
@@ -229,8 +261,8 @@ def shot_wording(event, text):
     if len(kept) == len(parts):
         return text
     if withheld:
-        return "刚弄的那张没核实好，我先没发。" + "".join(kept).strip()
-    return "".join(kept).strip() or "图发过去啦。"
+        return fact("照片发送","画面校验未通过，未发送",mode="未完成")+"".join(kept).strip()
+    return "".join(kept).strip() or fact("照片发送","图片已送达，画面细节未知",mode="已确认")
 
 
 def save_image(event, run_context):

@@ -15,6 +15,8 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
 )
 from .delivery import INTERIM_SEND, RECEIPTS_KEY, append_receipt, owner_delivery_source, send_world
 from dafeiyu.runtime.diagnostics import phase
+from dafeiyu.runtime.qq_connection import receipt_for
+from dafeiyu.initiative import stickers
 from dafeiyu.dialogue.action_facts import system_notice
 from .text_pacing import OwnerTextPacing
 
@@ -100,8 +102,20 @@ class ReplyReliability:
         if policy is not None and not policy(event,message):return False
         components=list(getattr(message,'chain',[]) or [])
         with phase('send', event):
-            def send():
-                return asyncio.wait_for(self.original_send(event, message), timeout=self.send_timeout)
+            async def send():
+                renderer = event.get_extra(stickers.RENDERER)
+                if not (renderer and purpose == 'reply' and event.get_extra('dafeiyu_generation_valid')
+                        and not event.get_extra('dafeiyu_semantic_forgetting')
+                        and not event.get_extra('dafeiyu_world_quiet')
+                        and not event.get_extra('dafeiyu_generation_failure_kind')
+                        and any(isinstance(p, Plain) and '〔' in p.text for p in components)):
+                    return await asyncio.wait_for(self.original_send(event, message), timeout=self.send_timeout)
+                world = event.get_extra('fishworld_wake_id')
+                lane = 'world' if world else 'group' if event.get_group_id() else 'private'
+                with stickers.speech(renderer, event.unified_msg_origin, event.get_sender_id(),
+                                     event.get_extra('dafeiyu_generation_final_text'), lane,
+                                     '' if world else event.message_str):
+                    return await asyncio.wait_for(self.original_send(event, message), timeout=self.send_timeout)
             source = owner_delivery_source(event, ['image'] if any(isinstance(p, Image) for p in components) else ())
             if purpose == 'reply' and source in ('world_share','world_progress'):
                 result, mid = await send_world(event, source, send)
@@ -109,8 +123,9 @@ class ReplyReliability:
                     self.confirm_delivery(event, components, purpose, mid)
                     return True
                 return False
-            result = await send()
-        if result is not False:self.confirm_delivery(event,components,purpose)
+            with receipt_for(event) as wire:
+                result = await send()
+        if result is not False:self.confirm_delivery(event,components,purpose,wire['mid'])
         return result
 
     async def send_interim(self, event, text):
@@ -183,6 +198,8 @@ class ReplyReliability:
                 result = await self._send_direct(event, message,purpose='reply')
                 if result is False:return
                 if tail is not None:
+                    if components[-1] is tail.parts[0]:
+                        tail.first_confirmed = True
                     tail.last_confirmed = tail.attempted
                     tail.last_text = plain
                 if state:
@@ -246,6 +263,7 @@ class ReplyReliability:
         # pipeline. A human request or manual wake still expects a QQ reply.
         optional_reply = bool(event.get_extra("fishworld_optional_owner_reply", False))
         state = {
+            "deadline": time.monotonic() + self.timeout,
             "admitted": False,
             "completed": False,
             "expired": False,
@@ -258,6 +276,19 @@ class ReplyReliability:
             "send_started": False,
             "delivery_failed": False,
         }
+        drawing_deadline = None
+
+        def reserve_drawing(seconds):
+            """Allow one active generation to finish without extending unrelated turns."""
+            nonlocal drawing_deadline
+            now = time.monotonic()
+            if drawing_deadline is not None or state["expired"] or now >= state["deadline"]:
+                return
+            # Include node sampling, image review, upload and the final reply.
+            drawing_deadline = max(state["deadline"], now + min(300, max(0, int(seconds))) + 105)
+            state["deadline"] = drawing_deadline
+
+        state["reserve_drawing"] = reserve_drawing
         event.set_extra(STATE_KEY, state)
         self.stats["started"] += 1
         self.stats["active"] += 1
@@ -274,6 +305,8 @@ class ReplyReliability:
         task.add_done_callback(finished)
         try:
             done, _ = await asyncio.wait({task}, timeout=self.timeout)
+            if not done and drawing_deadline is not None:
+                done, _ = await asyncio.wait({task}, timeout=max(0, drawing_deadline - time.monotonic()))
             if not done:
                 state["expired"] = True
                 event.stop_event()
@@ -332,12 +365,19 @@ class ReplyReliability:
                 self.stats["empty_fallbacks"] += 1
                 await self._notice(event, system_notice('reply', dict(status='failed', retry=False)))
         finally:
+            state.pop("reserve_drawing", None)
             self.stats["active"] -= 1
             flush = event.get_extra('dafeiyu_flush_experience')
             if flush is not None:
                 await flush()
 
     async def close(self):
+        # Give active owner replies the remaining shutdown window before
+        # retiring the transport. The rollout also waits before requesting stop.
+        live=[task for task,(event,_) in self.task_states.items()
+              if not task.done() and not event.get_extra("fishworld_wake_id") and event.is_private_chat()]
+        if live:
+            await asyncio.wait(live,timeout=min(self.send_timeout,25))
         tasks = list(self.tasks)
         for task in tasks:
             tracked = self.task_states.get(task)

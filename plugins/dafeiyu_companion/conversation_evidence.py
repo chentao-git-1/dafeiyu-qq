@@ -1,5 +1,9 @@
 """Attribute a private exchange before choosing or reviewing a spontaneous follow-up."""
+import asyncio
+from datetime import datetime
 import json
+from pathlib import Path
+import time
 import re
 import sqlite3
 
@@ -7,9 +11,11 @@ from dafeiyu.dialogue.catalog import MemoryCatalog
 from dafeiyu.dialogue.retrieval import json_object
 from dafeiyu.dialogue.review import structured_result
 from dafeiyu.initiative.spontaneous_policy import (
-    INITIATIVE_REVIEW_POLICY, comparison_sources_hint, parse_initiative_review, review_initiative as review_other,
+    INITIATIVE_REVIEW_POLICY, comparison_sources_hint, parse_initiative_review, repeats_share, review_initiative as review_other,
 )
 from dafeiyu.memory.interaction import SENSITIVE, privacy_time
+from dafeiyu.memory.owner_days import CHANGE, FEELING, FICTION, PLAN, TZ, safe
+from dafeiyu.world.verified_context import GUIDANCE
 
 
 OWNER_REPORT = re.compile(r"(?:了[吗没嘛吧？?]|了没有|了吗|了没|好[了没]|完[了没]|怎么样了|还顺利吗|"
@@ -37,12 +43,13 @@ def waiting_message(plugin, key, sent_at=None):
             if not callable(getattr(natural, "exchange_store", None)):
                 return ""
             path = natural.exchange_store().path
-            sql = ("SELECT reply AS body FROM exchanges WHERE qq=? AND origin=? AND message_id=? "
-                   "AND at BETWEEN ? AND ?")
+            sql = ("SELECT reply AS body FROM exchanges WHERE qq=? AND origin=? AND message_id=? AND confirmed=1 "
+                   "AND at>? AND at<=?")
             params = (OWNER, SESSION, mid)
         elif source == "qq":
             path = plugin.path.parent.parent / "dafeiyu_runtime/outgoing.db"
-            sql = "SELECT body FROM outgoing WHERE qq=? AND message_id=? AND sent_at BETWEEN ? AND ?"
+            sql = ("SELECT o.body FROM outgoing o WHERE o.qq=? AND o.message_id=? AND o.sent_at>? AND o.sent_at<=? "
+                   "AND NOT EXISTS(SELECT 1 FROM forgotten_outgoing f WHERE f.qq=o.qq AND f.message_id=o.message_id)")
             params = (OWNER, mid)
         else:
             # Internal world wakes do not have a saved private chat exchange.
@@ -57,19 +64,52 @@ def waiting_message(plugin, key, sent_at=None):
     return body.strip() if isinstance(body, str) and not SENSITIVE.search(body) else ""
 
 
-def recent_interactions(items, owner, origin):
+def recent_interactions(items, owner, origin, *, cutoff=0, now=float('inf')):
     result=[]
-    for item in items:
-        if item.owner!=owner or item.origin!=origin or item.kind!="exchange":continue
+    visible=(item for item in items if item.owner==owner and item.origin==origin and item.kind=="exchange"
+             and cutoff<item.recorded_at<=now)
+    for item in sorted(visible,key=lambda r:r.recorded_at,reverse=True):
         try:pair=json.loads(item.text)
         except (TypeError,ValueError):continue
         if not isinstance(pair,dict):continue
         human,reply=pair.get("human"),pair.get("reply")
-        if not isinstance(human,str) or not isinstance(reply,str) or not human.strip():continue
-        if human.startswith("【鱼的世界后台唤醒；"):continue
+        if not safe(human) or not safe(reply):continue
         result.append({"id":item.id,"recorded_at":item.recorded_at,"主人原话":human,"听澜当时的回复":reply})
         if len(result)==6:break
     return result
+
+
+def interaction_view(recent, delivered, now, cutoff):
+    """Short, transient pointers into this recipient's existing private packet."""
+    def clock(stamp):
+        return datetime.fromtimestamp(stamp,TZ).isoformat(timespec='seconds')
+
+    turns=[]
+    sent=[]
+    for row in recent:
+        at=row['recorded_at']
+        if not max(cutoff,now-86400)<at<=now:continue
+        words=row['主人原话']
+        hints=[]
+        if not FICTION.search(words) and not listener_request(words):
+            if FEELING.search(words):hints.append('感受')
+            if PLAN.search(words):hints.append('打算')
+            if CHANGE.search(words):hints.append('后续或更正')
+        item=dict(记录=row['id'],往来时间=clock(at))
+        if hints:item['可能涉及']=hints
+        turns.append(item)
+        sent.append((at,row['听澜当时的回复'],'回复'))
+    for at,body in delivered:
+        if max(cutoff,now-18*3600)<at<=now and safe(body):
+            sent.append((at,body,'发送回执'))
+    messages=[]
+    for at,body,kind in sorted(sent,key=lambda row:row[0],reverse=True):
+        excerpt=' '.join(body.split())[:96]
+        if any(row['节选']==excerpt for row in messages):continue
+        messages.append(dict(时间=clock(at),距今秒=int(now-at),来源=kind,节选=excerpt))
+        if len(messages)==3:break
+    if not turns and not messages:return {}
+    return dict(最近来回=turns,最近已发=messages)
 
 
 def listener_request(words):
@@ -106,12 +146,50 @@ def verdict(raw, source, body, previous):
     return parse_initiative_review(json.dumps(obj,ensure_ascii=False),body,previous)
 
 
-async def review_initiative(provider,source,body,recent,previous):
+def repeats_delivered_conversation(root,owner,origin,body,previous,now):
+    """Compare locally. Never copy old private bodies into a prompt or the initiative store."""
+    if origin!="dafeiyu-qq:FriendMessage:"+owner:return False
+    path=Path(root)/"plugin_data"
+    wire=path/"dafeiyu_runtime/outgoing.db"
+    indexes=path/"dafeiyu_companion/proactive.db"
+    candidates=[r.get("source") for r in previous[:12] if r.get("kind")=="conversation" and r.get("source")]
+    if not candidates or not wire.is_file() or not indexes.is_file():return False
+    try:
+        cutoff=max(now-18*3600,privacy_time(wire,origin))
+        marks=",".join("?" for _ in candidates)
+        confirmed=MemoryCatalog._read(indexes,
+            "SELECT d.key,d.mid FROM share_dispatches d JOIN attempts a ON a.day=d.day AND a.slot=d.slot "
+            "WHERE d.outcome='delivered' AND d.started BETWEEN ? AND ? AND d.mid IS NOT NULL "
+            "AND a.kind='conversation' AND a.status='sent' AND a.source IN ("+marks+")",
+            (cutoff,now,*candidates))
+        keys={r["key"]:str(r["mid"]) for r in confirmed}
+        if not keys:return False
+        marks=",".join("?" for _ in keys)
+        rows=MemoryCatalog._read(wire,
+            "SELECT o.body,w.tag,o.message_id FROM outgoing o JOIN wire_share_receipts w "
+            "ON o.qq=w.qq AND o.message_id=w.message_id WHERE o.qq=? AND w.tag IN ("+marks+") "
+            "AND o.sent_at BETWEEN ? AND ? AND w.at BETWEEN ? AND ? AND NOT EXISTS "
+            "(SELECT 1 FROM forgotten_outgoing f WHERE f.qq=o.qq AND f.message_id=o.message_id)",
+            (owner,*keys,cutoff,now,cutoff,now))
+        prior=[r["body"] for r in rows if keys.get(r["tag"])==str(r["message_id"])
+               and isinstance(r["body"],str) and 0<len(r["body"])<=120 and not SENSITIVE.search(r["body"])]
+        if not repeats_share(body,prior):
+            return False
+        from dafeiyu.initiative import continuity
+        return not continuity.changed(body,continuity.recent(root,now))
+    except (OSError,sqlite3.Error):
+        return False
+
+
+async def review_initiative(provider,source,body,recent,previous,progress=None):
     if source.get("kind")!="conversation":
         return await review_other(provider,source,body,recent,previous)
     # A question can assume that the recipient carried out an action even with
     # an implicit subject. Reject an unambiguous reversal before calling either reviewer.
     if listener_request(source["evidence"]) and chasing_owner(body):return False
+    if source.get("recollection") and (chasing_owner(body) or re.search(
+            r"刚刚|刚才|我现在|我这会儿|我正在|我已经|刚到|刚做完|你还没回|你怎么没", body)):
+        return False
     policy=INITIATIVE_REVIEW_POLICY.replace('{"facts_supported":true',
         '{"attribution":{"subject":"discussion","owner_quote":""},"facts_supported":true')
     policy+=("\n核对选中这对原话的说话人。主人说的“你”指听澜，听澜回复里的“我”也是听澜。"
@@ -121,9 +199,35 @@ async def review_initiative(provider,source,body,recent,previous):
              "其他情况owner_quote留空。转述、猜测、建议听澜做、听澜自己说要做都不能给主人的行动作证。"
              "听澜的打算也不能证明她已经做了。资料不够或角色对调时facts_supported=false。")
     policy += comparison_sources_hint(previous)
+    if source.get('photo'):
+        policy += "\n附图是以前发过的私聊作品。核实登记时间与画面证据，过去和现在不能混淆。创作要求不是画面事实，发送版、预览版不能当原图。"
+    if source.get("recollection"):
+        policy += "\n这是一段标了日期的旧话。只允许清楚地回忆或说新的感受。把旧状态当现在、假定旧计划已完成、催答、翻隐私、凭空添加共同经历，都应拒绝。"
     async def call(prompt,system):
         answer=await provider.text_chat(prompt=prompt,system_prompt=system,contexts=[],func_tool=None,request_max_retries=0)
         return answer.completion_text
     packet=dict(draft=body,history=recent,materials=dict(initiative_source=source,recent_own_shares=previous,
                 initiative_without_direct_request=True))
+    if progress is not None:
+        packet["materials"]["world"] = progress.packet()
+        policy += "\n" + GUIDANCE
+        # Re-read after drafting. A FishWorld share can arrive between
+        # selecting an older private turn and reviewing its proposed follow-up.
+        from dafeiyu.initiative import continuity
+        engine = getattr(progress, "engine", None)
+        root = continuity.root_for(getattr(engine, "store", None))
+        recorded = source.get("recorded_at")
+        if root and type(recorded) in (int,float):
+            shared = await asyncio.to_thread(continuity.recent,root,engine.clock())
+            updates = continuity.review_context(shared,body,recorded)
+            if updates:
+                packet["materials"]["since_conversation"] = updates
+                policy += ("\nsince_conversation 是选中那轮对话之后你已说过的进展标签，及本草稿中需比较的片段。"
+                           "只作背景，不能证明现实。时间相近、话题相同或没有新进展都不能单独成为拒绝理由。"
+                           "按事情进展比较，不把已知结果倒退成准备去做，不把换算剩余分钟当作新信息。"
+                           "有新见闻、新感受、真正变动或新问题仍可分享。")
+        policy += ("\n用 world.beijing_now 和 world.current 复核当下的地点、行程和活动。"
+                   "后续行动（含失败和满房）优先于旧对话。预计到达或结束时间不证明已经完成。"
+                   "当前进度缺少依据、与最新状态冲突或把旧计划当成新进展时，facts_supported=false。"
+                   "明确回忆、提问或表达感受无需伪装成最新进展。")
     return await structured_result(call,packet,policy,lambda raw:verdict(raw,source,body,previous),25)

@@ -4,13 +4,35 @@ import re
 from pathlib import Path
 
 from dafeiyu.media.drawing import framing
+from dafeiyu.media.drawing.canvas import LANDSCAPE, PORTRAIT, SQUARE, _preferences, output_size
 from dafeiyu.media.drawing.drawing import DrawingError
 
 
 FACE_SHEET = "tinglan-face.jpg"
+FILM_STYLE = (
+    "画一幅原创二维手绘动画电影剧照。用纤细有轻重的线条和柔和笔触，画出焦点处的材质、透光和细小反光。"
+    "以本次地点、时间、天气和现场光源为准。明亮处保留颜色，暗部有层次，轮廓光只落在迎光边缘。"
+    "日景让天光和环境反光自然过渡；夜景有暖灯时用琥珀色局部光衬靛蓝暗部。"
+    "前景引导视线，中景突出这一刻的动作或景物，远处手绘环境用空气透视拉开距离。"
+    "只画本次内容，按指定机位、裁切、画风和人物数量取景。不要附加字幕、标志或边框。"
+)
+FILM_IDENTITY = (
+    "参考图上排是同一部动画的画风样张，只借鉴线条、发丝透光和环境层次。"
+    "下方是陈听澜本人的形象设定，五官、发型和发色以下方为准。"
+    "她只出现于要求她出镜的镜头，合影中其他人物各有自己的外貌。"
+    "不要照搬参考的手势、衣着、道具、地点或版式。"
+)
+FILM_SCENERY = "参考图仅示范手绘笔触与光色层次，重新设计本次场景，不沿用参考中的地点、物品或版式。"
+SHOT_REQUEST = re.compile(r"自拍|合影|合照|头像|正脸|正面|侧脸|侧面|背影|对镜|不露脸|特写|近[照景]|远景|"
+                          r"中景|全景|半身|全身|俯[视拍]|仰[视拍]|平[视拍]|广角|机位|角度|构图|斜前方|随拍|镜头")
+GENERIC_CAMERA = re.compile(r"(?:镜头)?(?:从)?(?:斜前方|侧前方|正前方|侧面|侧后方偏斜)?(?:自然|日常)?随拍|"
+                            r"(?:构图)?半身(?:构图|为主|偏多)?")
+VERTICAL = re.compile(r"自拍|对镜|全身|从头到脚|人物特写|脸部特写|竖屏壁纸|手机壁纸|单人肖像")
+OTHER_STYLE = re.compile(r"水彩(?:画|风)|水墨(?:画|风)|油画风|像素风|铅笔素描|真人写真|写实摄影|"
+                         r"黏土风|粘土风|三维渲染|3D(?:渲染|风格)|黑白漫画", re.I)
 CHARACTER = ("陈听澜是蓝紫色长发的女孩，微卷发丝细而有层次，轻薄的碎刘海，浅灰蓝偏紫的眼睛，"
              "柔和的脸颊和小巧的下颌。合影中这些特征只属于听澜。")
-BODY_POSE = ("先按人物正在做的事安排身体的重心和支点，再画衣服。肩到肘、肘到腕的走向连贯，"
+BODY_POSE = ("先按人物正在做的事安排身体的重心和支点，再画衣服。手指与物件相接处要有合理的抓握和遮挡。肩到肘、肘到腕的走向连贯，"
              "袖口跟着前臂，手腕和手掌自然衔接。两侧肩膀各接一条手臂，按照动作安排每只手的去向；被餐具或车把挡住的手按实际遮挡。")
 PASSENGER_SEAT = ("普通椅面托住髋和大腿，静坐时小腿从座椅前沿自然垂下、脚底着地；"
                   "若人物正在做别的动作或指定了姿势，按那一刻实际的支点来画。")
@@ -66,11 +88,11 @@ LENS_GREETING = re.compile(
 )
 SHOT_CLAUSE = re.compile(r"([^，,。；;！？!?\n]+)([，,。；;！？!?]?)")
 VIEWS = (
-    "人物在画面右侧，关注的对象在画面左侧；从能看见她朝画面左边望过去的位置取景。",
-    "人物在画面左侧，关注的对象在画面右侧；从能看见她朝画面右边望过去的位置取景。",
-    "从她关注的对象附近朝她取景，让物件在前景、人物在纵深处，脸接近正面，目光落向那个对象。",
-    "从斜前方中景取景，让周围环境占一半以上画面，人物在现场光线里自然融入场景。",
-    "镜头略靠近桌面或柜台高度平拍，近景带出她手头的物件与自然神情，背景留出空间纵深。",
+    "环境远景，听澜在一侧三分线上，脸和动作仍清楚可辨。用现场景物的走向把视线带向她。",
+    "侧面中景，让她与关注的对象分居画面两侧，沿视线留白，保留两者间的空间。",
+    "贴近她关注的物件取景，让物件虚落在前景边缘，焦点在后方她的眼神和表情。",
+    "从略高于她视线的位置俯拍，用动作形成对角线，交代双手和周围空间的关系。",
+    "情绪近景，脸在画面一侧，焦点落在眼睛和被光勾亮的碎发上，背景化为有层次的色块。",
 )
 # A request to see the fish identifies the subject, even if the planner copies
 # the whole request into requested_pose. It specifies no camera direction.
@@ -82,20 +104,133 @@ PHOTO_ONLY = re.compile(r"(?:(?:我想|想|让我|给我|我|请|再|也|就|来
                         r"[吧呀啊哦呢嘛呗啦哈~～\s]*")
 
 
+def framing_line(presentation, size, visible, view, scene):
+    """Compose a short intent from the selected shot, never from untrusted prose."""
+    if size not in (PORTRAIT, LANDSCAPE, SQUARE):
+        return ""
+    if presentation == "artwork":
+        canvas = {SQUARE: "方画幅", LANDSCAPE: "横构图", PORTRAIT: "竖构图"}[size]
+        return "我先按" + canvas + "排一下画面"
+    if presentation != "story_photo":
+        return ""
+    if scene.get("accessory_focus"):
+        return "我把镜头凑近点，细节看得清些"
+    if scene.get("scene_only"):
+        return "我把镜头转过去，给你看我这边"
+    if view in VIEWS:
+        intent = ("把周围也拍进去", "从侧面拍，给旁边留点空",
+                  "借一点前景，让焦点落在眼睛上", "把镜头举高一点", "靠近一点拍眼睛")[VIEWS.index(view)]
+        return "这张我想" + intent
+    axis = {SQUARE: "方框", LANDSCAPE: "横着", PORTRAIT: "竖着"}[size]
+    if axis == "方框":
+        return "我试试把这张裁成方的"
+    return "这张我" + axis + ("拍，找个合适的角度" if visible else "取景，把眼前这幕装进去")
+
+
+def framing_options(presentation, size, visible, view, scene):
+    """Other details of this actual shot, without interpolating tool arguments."""
+    first = framing_line(presentation, size, visible, view, scene)
+    if not first:
+        return ()
+    canvas = {
+        PORTRAIT: ("这张我想竖着来", "上下多留一点位置"),
+        LANDSCAPE: ("我想把画面横过来", "两边的空间也留着"),
+        SQUARE: ("我用方画幅试试", "这张四边留得匀一点"),
+    }[size]
+    if presentation == "artwork":
+        detail = ("我先定一下画里的明暗", "先把大致的轮廓勾出来")
+    elif scene.get("accessory_focus"):
+        detail = ("我先对准那件小饰品", "细节那儿我想留得清楚一点")
+    elif scene.get("scene_only"):
+        detail = ("这次留给眼前的景色", "我往画面外面让一让")
+    elif view in VIEWS:
+        detail = (
+            ("我想往旁边站一点", "这张想让你多看看周围"),
+            ("侧脸这边留点空", "我想把视线那头也带进去"),
+            ("我想让前面稍微虚一点", "眼神那儿留得清楚些"),
+            ("我试试从上面往下拍", "想把手上的动作也带进去"),
+            ("这次想凑近点", "我想让背景虚一点"),
+        )[VIEWS.index(view)]
+    elif visible:
+        detail = ("我先找个露脸的角度", "我想把表情留清楚些")
+    else:
+        detail = ("我来挪一挪镜头", "我先找一下画面的重点")
+    return (first, detail[0], canvas[0], detail[1], canvas[1])
+
+
 def choose_view(previous: str, scene: str) -> str:
-    choices = [view for view in VIEWS if view not in previous] or list(VIEWS)
+    # Keep the face, hands and any verified detail that the frame check needs to see.
+    if re.search(r"衣着细节留在画面外|脸部特写", scene):
+        return VIEWS[4]
+    if re.search(r"全身|从头到脚|在街上|走在|骑着|沿着|跑向|路过", scene):
+        pool = VIEWS[:2]
+    elif re.search(r"翻书|看书|读书|下棋|餐桌|手里|手上|手腕|捧着|端着|拿着|抱着", scene):
+        pool = VIEWS[1:4]
+    elif re.search(r"困倦|睡意|发呆|眼眶|轻笑|闭眼|托腮", scene):
+        pool = (VIEWS[4], VIEWS[1], VIEWS[2])
+    else:
+        pool = VIEWS
+    choices = [view for view in pool if view not in previous] or [
+        view for view in pool if view not in previous.split("\n", 1)[0]
+    ] or list(pool)
     seed = hashlib.blake2s((scene + previous[:80]).encode("utf-8")).digest()
     return choices[int.from_bytes(seed[:4], "big") % len(choices)]
 
 
 def free_view(scene: str, request: str, pose: str) -> bool:
-    if requested_direction(request, pose) or re.search(r"自拍|合影|头像|正脸|正面|侧脸|背影|对镜|不露脸", request):
+    if requested_direction(request, pose) or SHOT_REQUEST.search(request):
         return False
     current = scene.rpartition("\n本轮完整画面描述：")[-1]
     if current != scene and not re.search(r"再拍|再来一张|换.{0,3}(?:角度|机位)", request):
         return False
+    # A generic camera greeting removed from the actual shot cannot dictate its framing.
+    current = re.sub(r"(?:真实感|日常|随手)自拍|(?:側|侧)身举着手机自拍", "", current)
     return not (re.search(r"[左右][边侧方]|[朝向往][左右]|画面[偏靠]?[左右]", request)
-                or re.search(r"画面[的偏靠]?[左右]|从(?:她|人物)?[左右]侧(?:拍|取景)|合影|背影|正面照", current))
+                or re.search(r"画面[的偏靠]?[左右]|从(?:她|人物)?[左右]侧(?:拍|取景)|合影|合照|背影|正面照|"
+                             r"俯拍|仰拍|特写|全景|远景|近景|中景|自拍|全身照|从头到脚", current))
+
+
+def unscripted_scene(scene: str) -> str:
+    """Remove only stock, standalone camera clauses from an unconstrained shot."""
+    prior, marker, current = scene.rpartition("\n本轮完整画面描述：")
+    def keep(match):
+        if GENERIC_CAMERA.fullmatch(match[1].strip()):
+            return ""
+        return re.sub(r"^(?:构图)?半身(?:构图)?带(?:出)?(?=.)", "画面中可见", match[0])
+    cleaned = SHOT_CLAUSE.sub(keep, current).rstrip("，, ")
+    return prior + marker + (cleaned or current)
+
+
+def canvas_for(request: str, scene: str, presentation: str, *, collage=False, shows_face=False) -> str:
+    """Film frames default to landscape. Keep explicit settings and existing art sizes."""
+    base = output_size(request, scene, collage=collage, shows_face=shows_face)
+    if presentation != "story_photo":
+        return base
+    orientation, detail, pair = _preferences(request)
+    if orientation:
+        return orientation
+    if detail is False or collage or base == LANDSCAPE or pair:
+        return base
+    if specifically_requested(request, re.compile("头像|证件照")):
+        return SQUARE
+    if specifically_requested(request, VERTICAL) or (
+        shows_face and not VERTICAL.search(request) and specifically_requested(current_frame(scene), VERTICAL)
+    ):
+        return PORTRAIT
+    return LANDSCAPE
+
+
+def film_sheet(reference: Path) -> Path | None:
+    # Each sheet pairs a film strip with the exact approved identity/view below it.
+    # A later identity replacement must take effect even before sheets are rebuilt.
+    root = reference.parent.parent if reference.parent.name == "views" else reference.parent
+    sheet = root / "film" / reference.name
+    try:
+        if sheet.is_file() and sheet.stat().st_mtime_ns >= reference.stat().st_mtime_ns:
+            return sheet
+    except OSError:
+        pass
+    return None
 
 
 def specifically_requested(request: str, pattern: re.Pattern) -> bool:
@@ -239,7 +374,8 @@ def face_in_frame(description: str, shows_face: bool | None, portrait: bool, req
 def photo_input(description: str, presentation: str, face_sheet: Path, *,
                shows_face: bool | None = None, portrait: bool = False, chat_request: str | None = None,
                requested_pose: str = "", reference_request: str = "",
-               use_character_reference: bool = False, use_view_references: bool = False) -> tuple[str, Path | None]:
+               use_character_reference: bool = False, use_view_references: bool = False,
+               collage: bool = False) -> tuple[str, Path | None]:
     """Attach an identity image only to a picture that includes Tinglan's face."""
     framing.image_facts(presentation)
     source = chat_request if chat_request is not None else reference_request
@@ -252,6 +388,7 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
             reference_choice = False
     match_face = reference_choice is True
     prefer_reference = use_character_reference and reference_choice is not False
+    custom_style = specifically_requested(source, OTHER_STYLE)
 
     if presentation == "story_photo" and shows_face and chat_request is not None:
         pose = requested_direction(chat_request, requested_pose)
@@ -272,16 +409,23 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
     if presentation == "artwork" and not shows_face:
         return description, None
     style = ""
+    scenery = None
     if presentation == "story_photo":
-        style = ("画一幅清透细腻的二维动画插画，按本次提供的地点、时间与动作取景，用现场光线表现这一刻。"
-                 "每个镜头从已描述的动作或景物里选一个视觉重点。沿用指定的角度和裁切；"
-                 "画面里有接触动作时，画清相接处的遮挡、受力或贴合。"
-                 "挑一处看得见的材质，用它在现场光线下的明暗表现质感，周围景物保持简洁。")
+        style = ("严格采用本次指定的画风。" if custom_style else FILM_STYLE)
+        style += ("按本次日记给定的分格和主次安排各镜头。" if collage else
+                  "只呈现一个连续场景，单镜头铺满整张画幅，不分格、不拼图。")
         if shows_face:
+            if not custom_style:
+                style += "发丝分束，碎发轻透，眼神清晰自然，面部保留手绘明暗。"
             style += BODY_POSE
             current = description.rpartition("\n本轮完整画面描述：")[-1]
             if SEATED_WINDOW.search(current) and not SPECIAL_SEAT.search(current + source):
                 style += PASSENGER_SEAT
+        elif reference_choice is not False and not custom_style:
+            guide = face_sheet.parent / "film" / "scenery.jpg"
+            if guide.is_file():
+                scenery = guide
+                style += FILM_SCENERY
     if shows_face:
         if match_face or prefer_reference or (presentation == "artwork" and not use_character_reference and reference_choice is None):
             view_ref = select_view_reference(face_sheet, description, source) if use_view_references else None
@@ -289,7 +433,13 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
             if reference is None and use_character_reference and framing.STORY_REFERENCE and framing.STORY_REFERENCE.is_file():
                 reference = framing.STORY_REFERENCE
             if reference:
-                if view_ref is not None:
+                guide = film_sheet(reference) if presentation == "story_photo" and not custom_style else None
+                if guide is not None:
+                    reference = guide
+                    identity = FILM_IDENTITY
+                    if view_ref is None:
+                        identity += "下方多视图是同一人。全身入镜时保留双腿和腰后的蓝白鲸尾。"
+                elif view_ref is not None:
                     identity = ("借参考图辨认陈听澜，沿用她的脸型、眉眼、鼻唇、发色与碎刘海。"
                                 "只借参考图确认五官与发型，不要照搬参考图的背景或姿势。"
                                 "合影中只有听澜使用这组五官。让本次画面决定姿势、视线、表情、服装、光照、背景与构图。")
@@ -299,6 +449,10 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
                                 "合影中只有听澜使用这组五官。"
                                 "只在听澜露脸的画面使用这些特征。其他人物保留各自的外貌，空镜与背影按场景要求。"
                                 "让本次画面决定姿势、视线、表情、服装、光照、背景与构图。")
+                if "衣着细节留在画面外" in description:
+                    # No wardrobe evidence. Do not invite a wide shot or copy clothing from the guide.
+                    identity = re.sub(r"全身入镜时[^。]*。", "", identity)
+                    identity += "只取面部与发丝的细节，取景下沿避开衣领。"
                 return style + identity + "\n本次画面要求：" + description, reference
             if match_face:
                 raise DrawingError("这次指定的听澜脸部参考图暂时不可用。", stage="preparing")
@@ -308,6 +462,6 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
         return description, None
     if specifically_requested(current_frame(description), OWN_BACK):
         return (style + "听澜背向镜头，保留蓝紫色长卷发。只画取景内能看到的部分；拍到腰腿时，"
-                "她有普通双腿，腰后伸出一条蓝白鲸尾。衣着按此刻场景。\n本次画面要求：" + description), None
+                "她有普通双腿，腰后伸出一条蓝白鲸尾。衣着按此刻场景。\n本次画面要求：" + description), scenery
     return (style + "把镜头对准描述中的景物、物件或其他人物。拍摄者在镜头后，"
-            "描述点明的手或背影可以自然入画。\n本次画面要求：" + description), None
+            "描述点明的手或背影可以自然入画。\n本次画面要求：" + description), scenery

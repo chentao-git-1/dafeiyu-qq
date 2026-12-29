@@ -19,6 +19,11 @@
     "default": 1,
     "description": "主回复结构失败时用同一上下文重试的次数，0 使用旧恢复策略。"
   },
+  "owner_cache_window": {
+    "type": "bool",
+    "default": false,
+    "description": "模型上下文至少 131072 且容量充足时，主人私聊按实际占用保留最多 120 轮对话。旧的长工具回执仅在发给模型时精简，历史原件不改。鱼世界自动任务沿用原窗口。"
+  },
   "relationship_memory_v1": {
     "type": "bool",
     "description": "在正常聊天生成中形成可修正的关系看法，确认送达后保存；无分数、等级或额外模型调用",

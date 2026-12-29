@@ -196,12 +196,30 @@ class HeartbeatNotes:
 
         return _edit(self.path, _HEADER, drop)
 
+    _IDLE_REPEAT_SUMMARIES = frozenset({
+        "不动，继续睡。",
+        "已查看世界，沿用上轮打算。",
+        "已查看世界，处于免打扰时段。",
+        "已查看世界，正在和爸爸私聊，先不空转。",
+    })
+
     def record(self, now: float, summary: str) -> None:
         if not isinstance(summary, str) or not summary.strip():
             raise ValueError("活动摘要不能为空")
         local = datetime.fromtimestamp(now, BEIJING)
         day = local.date().isoformat()
         path = self.directory / "activity" / f"{day}.md"
-        line = f"- {local:%H:%M:%S} {' '.join(summary.split())}"
-        _edit(path, f"# {day} 活动记录（北京时间）\n\n",
-              lambda content: (_append_line(content, line), None))
+        clean_summary = " ".join(summary.split())
+        line = f"- {local:%H:%M:%S} {clean_summary}"
+
+        def append(content: str):
+            if clean_summary in self._IDLE_REPEAT_SUMMARIES:
+                for prev in reversed(content.splitlines()):
+                    stripped = prev.strip()
+                    if stripped.startswith("- "):
+                        if stripped.endswith(" " + clean_summary):
+                            return content, None
+                        break
+            return _append_line(content, line), None
+
+        _edit(path, f"# {day} 活动记录（北京时间）\n\n", append)

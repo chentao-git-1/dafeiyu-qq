@@ -7,6 +7,7 @@ from functools import partial
 from astrbot.api import logger
 from astrbot.core.message.components import Image, Reply
 from dafeiyu.media.drawing.canvas import canvas_directives
+from dafeiyu.world.photo_light import diary_light
 from .diary import DiaryCancelled
 from .public_material import CAMERA, COSTUME, reference_request as owner_reference
 from .utils import get_image_urls
@@ -325,7 +326,15 @@ async def _scene_with_outfit(scene, text, read_outfit, costume_override=False):
     return brief + '\n这个时刻的穿搭没有核实，衣着留在取景范围外，让手边的动作和环境交代这一刻。'
 
 
-async def _draw_world_diary(render, text, scenes, read_outfit, collage, direction='', costume_override=False):
+async def _draw_world_diary(render, text, scenes, read_outfit, collage, direction='', costume_override=False,
+                            *, editorial=None):
+    read_plan = getattr(editorial, 'candidate_plan', None)
+    if callable(read_plan):
+        world = (await read_plan(text)).get('world_life') or {}
+        if world.get('source') in ('world_history', 'world_day'):
+            approved = {r.strip() for r in world.get('timeline') or () if isinstance(r, str)}
+            scenes = [(brief + (diary_light(world.get('date'), row) if row in approved else ''), visible, row)
+                      for brief, visible, row in scenes]
     instruction = '\n本张图的拍摄要求：' + direction if direction else ''
     if costume_override:
         instruction += ' 本图按指定服装呈现；这是画面改装，不是当天的换装记录。'
@@ -436,12 +445,14 @@ async def prepare_post_images(context, text, event=None, with_image=True, image_
                                              CAMERA.sub('', direction)))
                 scene = _directed_scene(text, timeline, subject, shows_face, own_subject=own_subject)
                 if scene:
-                    return await _draw_world_diary(render, text, [scene], read_outfit, False, direction, costume_override)
+                    return await _draw_world_diary(render, text, [scene], read_outfit, False, direction, costume_override,
+                                                   editorial=editorial)
             else:
                 limit = 2 if layout == 'separate' else (3 if daily_album or layout == 'collage' else 1)
                 scenes = world_cover_scenes(text, timeline, shows_face, limit=limit, panel_briefs=True)
                 collage = len(scenes) == 3 or (layout == 'collage' and len(scenes) == 2)
-                return await _draw_world_diary(render, text, scenes, read_outfit, collage, direction, costume_override)
+                return await _draw_world_diary(render, text, scenes, read_outfit, collage, direction, costume_override,
+                                               editorial=editorial)
             # An independently requested subject should not inherit the rest of the diary.
             prompt = '按主人指定的独立场景画一幅完整插画。'
             image_prompt = direction

@@ -1,5 +1,6 @@
 """Read-only, turn-scoped verification for the bound FishWorld private chat."""
 import asyncio
+from dafeiyu.dialogue.free_expression import fact
 import copy
 import json
 from datetime import datetime, timedelta
@@ -94,7 +95,9 @@ def _fish_contacts(plugin):
 
 
 def start_social(plugin, event, check, source):
-    human = check["human"]
+    from . import handovers
+    memory=event.get_extra(handovers.KEY) or {}
+    human = memory.get("meeting_query") or check["human"]
     if action_continuity.formal_question(human,str(source.get("previous_text") or "")):
         return None
     prior = getattr(plugin, "_last_peer_question", None)
@@ -216,7 +219,14 @@ async def view_for(plugin, event, check, *, check_sleep=False):
     check["view_read"] = True
     check["view_reads"] += 1
     plugin.review_stats["live_state_reads"] += 1
-    view = await current_route(plugin.context, event, check["scope"], details=True)
+    from . import world_prefetch
+    pending=event.get_extra(world_prefetch.PENDING)
+    if pending and "route" in pending and not check.get("dirty") and check["view_reads"]==1:
+        if not world_prefetch.direct_valid(plugin,event,pending):return None
+        view=await pending["route"]
+        if not world_prefetch.direct_valid(plugin,event,pending):return None
+    else:
+        view = await current_route(plugin.context, event, check["scope"], details=True)
     check["view"] = (transit_scene.with_departure(plugin, event, view, time.time())
                      if bound(plugin,event,check) and progress.fresh(view, time.time(), check_sleep=check_sleep) else None)
     return check["view"]
@@ -351,15 +361,34 @@ async def past_ride(plugin, event, check, text):
         check["past"][day] = [m.groups() for m in re.finditer(r"(?m)^(\d\d:\d\d)\s+(出发[：:]\s*骑车[^。\n]{1,120})",raw)]
     rows = check["past"][day]
     if not rows:
-        return "单凭现在的位置，我还确认不了先前那趟骑车的情况。"
+        return fact("骑车经历","只有当前的位置，无法确认过去那趟骑车",mode="未核实")
     dest = re.search(r"骑(?:着)?(?:自行|单)?车(?:去|到)([\u3400-\u9fff]{2,12}?)(?=[，,。“”\"'」\s]|$)",text)
     matches = [row for row in rows if dest[1] in row[1]] if dest else rows
     if not matches or not dest and len(matches)>1:
-        return "这段行程不能只凭现在的位置改口，我还没对上刚才说的那一趟。"
+        return fact("骑车经历","过去路线未匹配到唯一记录",mode="未核实")
     clock, trip = matches[-1]
     # State the documented trip; a different trip today cannot disprove or
     # confirm the user's proposed destination.
-    return f"{day[5:].replace('-', '月')}日 {clock}的记录是“{trip}”。"
+    return f"{day[5:].replace('-', '月')}日 {clock}「{trip}」"
+
+
+def without_eta_echo(text):
+    """Drop only a repeated, bare arrival estimate. Keep destinations and corrections."""
+    if not text or re.search(r'[“”「」]|原话',text):return text
+    seen=set()
+    out=[]
+    parts=re.findall(r"[^，,。！？!?；;\n]+[，,。！？!?；;\n]*|[，,。！？!?；;\n]+",text)
+    for index,phrase in enumerate(parts):
+        simple=re.fullmatch(r"\s*(?:我)?(?:预计|大概|估计|差不多|约)?\s*(\d{1,2}[:：]\d\d)\s*(?:左右|前后)?(?:就|能|会)?到[啦了呀]?[。！!\s]*",phrase)
+        next_part=parts[index+1] if index+1<len(parts) else ""
+        richer=simple and re.match(r"\s*(?:我)?(?:预计|大概|估计)?\s*"+re.escape(simple[1])+r"\s*到家[啦了呀，,。！!\s]",next_part)
+        if simple and (simple[1].replace("：",":") in seen or richer):
+            if out and out[-1].endswith(("，",",")):out[-1]=out[-1][:-1]+"。"
+            continue
+        if not re.search(r"[？?]|你|她|他|没到|不到|不一定|别|可能赶不上",phrase):
+            seen.update(t.replace("：",":") for t in re.findall(r"(\d{1,2}[:：]\d\d)\s*(?:左右|前后)?(?:就|能|会)?到",phrase))
+        out.append(phrase)
+    return "".join(out)
 
 
 async def wording(plugin, event, text):
@@ -373,6 +402,8 @@ async def wording(plugin, event, text):
             and world_observation.asks_body_status(question)):
         row = world_prefetch.latest(plugin, event) or {}
         return world_observation.body_wording(question, checked, row.get("result"))
+    if event.is_private_chat() and not event.get_extra("fishworld_wake_id"):
+        checked=without_eta_echo(checked)
     return photo_reply.shot_wording(event, checked)
 
 
@@ -380,7 +411,7 @@ async def _verified_wording(plugin, event, text):
     from . import handovers
     shopping = event.get_extra(KEY) or {}
     if shopping.get("shop"):
-        return shop_followup.wording(shopping["shop"], text) if bound(plugin, event, shopping) else "这次店里的情况我还没核实。"
+        return shop_followup.wording(shopping["shop"], text) if bound(plugin,event,shopping) else fact("店内情况","来源失效",mode="未核实")
     memory=await handovers.wording(plugin,event,text)
     if memory is not None:return memory
     crew = await action_continuity.crew_wording(plugin,event,text)
@@ -390,7 +421,7 @@ async def _verified_wording(plugin, event, text):
     if not check or not text or event.get_extra("dafeiyu_semantic_forgetting"):
         return text
     if not bound(plugin,event,check):
-        return "这次的鱼世界记录我暂时核实不了。"
+        return fact("鱼世界记录","无法核实当前记录",mode="未核实")
     if check.get("personal"):
         text = personal_actions.wording(check["personal"], text)
     social = check["social"]
@@ -400,17 +431,17 @@ async def _verified_wording(plugin, event, text):
         # On a direct disputed fact, the utterance and its author/time are the
         # answer. Avoid endorsing a denial, a guessed invitation or a fictitious
         # check, even when the draft omitted its structured claims.
-        if not bound(plugin,event,check): return "这次的聊天记录我还没核实。"
+        if not bound(plugin,event,check):return fact("聊天记录","来源已变化",mode="未核实")
         return peers.verified_wording(social,text)
     answer = await past_ride(plugin,event,check,text)
     if answer:
-        if not bound(plugin,event,check): return "先前那趟行程我还没核实。"
+        if not bound(plugin,event,check):return fact("先前行程","来源已变化",mode="未核实")
         view = await view_for(plugin,event,check)
         return answer + (progress.state_summary(view) if view and bound(plugin,event,check) else "")
     focus = check.get("focus", "")
     if focus or progress.claims_progress(text,names):
         view = await view_for(plugin,event,check)
-        if not bound(plugin,event,check): return "我当前的状态还没核实。"
+        if not bound(plugin,event,check):return fact("当前状态","来源已变化",mode="未核实")
         text = progress.corrected(text,view,names,focus)
         if focus:
             reviewed = any(view is observed and text == accepted
@@ -440,12 +471,12 @@ async def _verified_wording(plugin, event, text):
                 elif len(check["incidental"]) < 2:
                     await verify_social(plugin,event,check,s,direct=False)
                 check["incidental"][key] = s
-            if not bound(plugin,event,check): return "这次的聊天记录我还没核实。"
+            if not bound(plugin,event,check):return fact("聊天记录","来源已变化",mode="未核实")
             parts[i] = peers.verified_wording(s,part)
         text = "".join(parts)
     if (progress.CHECKED.search(text) and (not check["view"] or "记录" in text) and not any(
             r.get('complete') and r.get('result') and r.get('tool') in
             ('world_history','dafeiyu_recall','get_friend_msg_history','dafeiyu_chat_history')
             for r in event.get_extra('dafeiyu_dialogue_tool_evidence', []))):
-        return "这点我还没从记录里核实。"
+        return fact("记录核对","未取得相关查询回执",mode="未核实")
     return text

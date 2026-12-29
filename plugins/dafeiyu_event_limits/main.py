@@ -194,9 +194,9 @@ class EventLimits(Star):
                 self.notice_until.popitem(last=False)
             minutes = max(1, math.ceil((retry_at - now) / 60))
             text = (
-                "【系统状态】本群半小时回复额度已用完，约{}分钟后恢复。"
+                "这边我说得有点多啦，约{}分钟后再来群里聊～"
                 if reason == "group"
-                else "【系统状态】本会话半小时回复额度已用完，约{}分钟后恢复。"
+                else "我这会儿回得有点密，约{}分钟后再说吧～"
             ).format(minutes)
             token = NOTICE_TURN.set(turn)
             try:
@@ -232,7 +232,7 @@ class EventLimits(Star):
                 quota_notices_use_model=False,
                 personal_scope="qq_user_across_private_and_groups",
                 segments_count_as_one_reply=True,
-                off_peak_unlimited=True,
+                off_peak_unlimited=False,
                 admin_exempt=True,
                 admin_exempt_from_group_quota=True,
                 admin_replies_consume_quota=False,

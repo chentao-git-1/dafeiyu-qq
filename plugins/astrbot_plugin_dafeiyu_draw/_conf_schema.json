@@ -1,9 +1,14 @@
 {
   "enabled": {"type":"bool","description":"启用画图","default":false},
+  "provider": {"type":"string","description":"画图服务","options":["sheapi","openai"],"default":"sheapi"},
+  "openai_via_mihomo": {"type":"bool","description":"OpenAI 生图使用专用 Mihomo 代理和独立凭据，失败不直连","default":false},
+  "sheapi_fallback": {"type":"bool","description":"OpenAI 连接未建立、限流或服务不可用时使用原 SheApi 直连兜底，单独计费","default":false},
+  "openai_model": {"type":"string","description":"OpenAI 画图模型","options":["gpt-image-2.5-sunburst","gpt-image-2.5-flare"],"default":"gpt-image-2.5-sunburst"},
   "api_key": {"type":"string","description":"SheApi 画图令牌","secret":true,"default":""},
   "cooldown_seconds": {"type":"int","description":"每个会话的画图冷却秒数","default":30},
-  "timeout_seconds": {"type":"int","description":"非流式出图等待超时秒数","default":180},
-  "quality": {"type":"string","description":"默认画质档位（medium 均衡 / high 高细节）","default":"medium"},
-  "retry_on_5xx": {"type":"int","description":"上游 5xx/429 或瞬断时自动重试次数（0~2）","default":1},
+  "timeout_seconds": {"type":"int","description":"单次生图上限（秒，最长 300，单独预留选线、核对和发送时间）","default":300},
+  "measure_japan_routes": {"type":"bool","description":"在专用 Mihomo 上按实际下载速度选择日本节点，需配置对应分流账号","default":false},
+  "quality": {"type":"string","description":"默认画质档位（medium 均衡 / high 高细节）","default":"high"},
+  "retry_on_5xx": {"type":"int","description":"仅 SheApi 部分 5xx/429 自动重试次数（0~2）","default":1},
   "use_view_references": {"type":"bool","description":"特写/指定表情角度时优先匹配 references/views 参考图","default":true}
 }

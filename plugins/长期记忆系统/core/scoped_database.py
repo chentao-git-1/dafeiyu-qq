@@ -1,4 +1,4 @@
-"""Shared recall with explicit ownership/origin and owner-protected mutations."""
+"""Source-scoped recall and owner-protected mutations."""
 import json
 import re
 import sqlite3
@@ -7,6 +7,7 @@ from .scope import current_scope, requested_visibility, scope_from_values, owner
 from .utils import now_ts, parse_tags
 from .quality import QualityDatabaseMixin
 from .provenance import expected_revision, StaleSource
+from dafeiyu.dialogue.contracts import long_term_filter
 
 class ScopedMemoryDatabase(QualityDatabaseMixin, MemoryDatabase):
     async def initialize(self):
@@ -18,12 +19,18 @@ class ScopedMemoryDatabase(QualityDatabaseMixin, MemoryDatabase):
             for name,definition in (('visibility',"TEXT NOT NULL DEFAULT ''"),('scope_id',"TEXT NOT NULL DEFAULT ''"),
                     ('owner_name',"TEXT NOT NULL DEFAULT ''"),('origin_kind',"TEXT NOT NULL DEFAULT ''"),('merged_into','INTEGER')):
                 if name not in names:await self._conn.execute('ALTER TABLE memories ADD COLUMN '+name+' '+definition)
-            cursor=await self._conn.execute("SELECT id,user_id,session_id,visibility,scope_id,owner_name,origin_kind FROM memories WHERE visibility!='shared' OR scope_id='' OR owner_name='' OR origin_kind=''")
+            cursor=await self._conn.execute("SELECT id,user_id,session_id,visibility,scope_id,owner_name,origin_kind FROM memories WHERE visibility IN ('','shared') OR scope_id='' OR owner_name='' OR origin_kind=''")
             for row in await cursor.fetchall():
                 scope=scope_from_values(row[1],row[2])
+                visibility,key=row[3],row[4]
+                if visibility in ('','shared') or not key:
+                    visibility='group' if scope.kind=='group' else 'private'
+                    key=scope.key or 'legacy:private:'+scope.user_id
                 await self._conn.execute('UPDATE memories SET visibility=?,scope_id=?,owner_name=?,origin_kind=? WHERE id=?',
-                    ('shared',scope.platform+':shared',owner_name(row[1],row[5]),row[6] or origin_kind(row[2],row[3]),row[0]))
+                    (visibility,key,row[5] or owner_name(row[1]),row[6] or origin_kind(row[2],scope.kind),row[0]))
             await self._conn.execute('CREATE INDEX IF NOT EXISTS idx_memory_visibility ON memories(user_id,visibility,scope_id)')
+            await self._conn.execute('CREATE INDEX IF NOT EXISTS idx_memory_session_time ON memories(session_id,updated_at)')
+            await self._conn.execute("CREATE INDEX IF NOT EXISTS idx_memory_public ON memories(scope_id,updated_at) WHERE visibility='public'")
             await self._conn.execute('''CREATE TABLE IF NOT EXISTS memory_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,memory_id INTEGER NOT NULL,
                 previous_record TEXT NOT NULL,changed_at REAL NOT NULL,action TEXT NOT NULL)''')
@@ -60,10 +67,13 @@ class ScopedMemoryDatabase(QualityDatabaseMixin, MemoryDatabase):
         clause='merged_into IS NULL'
         values=[]
         if scope is not None:
-            clause+=" AND visibility='shared' AND scope_id IN (?,?)"
-            values=[scope.platform+':shared','legacy:shared']
+            if scope.kind not in ('group','private'):
+                clause+=' AND 0'
+            else:
+                visible,values=long_term_filter(scope.user_id,scope.key,scope.platform,scope.kind=='group')
+                clause+=' AND '+visible
         sql,count=re.subn(r'\bFROM\s+memories\b','FROM (SELECT * FROM memories WHERE '+clause+') AS memories',sql,count=1,flags=re.I)
-        if not count:raise RuntimeError('Invalid shared memory SELECT')
+        if not count:raise RuntimeError('Invalid scoped memory SELECT')
         return sql,tuple(values)+tuple(params)
 
     async def _fetchall(self,sql,params=()):
@@ -75,22 +85,30 @@ class ScopedMemoryDatabase(QualityDatabaseMixin, MemoryDatabase):
         return await super()._fetchone(sql,params)
 
     @staticmethod
-    def _write_scope(user_id,session_id):
+    def _write_scope(user_id,session_id,content=None):
         scope=current_scope.get() or scope_from_values(user_id,session_id)
-        if current_scope.get() is not None and str(user_id)!=scope.user_id:raise ValueError('不能写入其他人的记忆')
-        return 'shared',scope.platform+':shared'
+        if current_scope.get() is not None and (str(user_id)!=scope.user_id or scope.kind=='unknown'
+                or session_id and session_id!=scope.key):
+            raise ValueError('只能写入本人当前会话的记忆')
+        if requested_visibility.get()=='public':
+            if (not scope.allow_public or not scope.public_text
+                    or content is not None and str(content).strip()!=scope.public_text):
+                raise ValueError('公开内容必须与本人明确授权的原文一致。')
+            return 'public',scope.platform+':public'
+        return ('group' if scope.kind=='group' else 'private'),scope.key or 'legacy:private:'+scope.user_id
 
     async def add_memory(self,user_id,content,memory_type='user_fact',tags=None,importance=0.5,session_id='',source='auto'):
-        visibility,key=self._write_scope(user_id,session_id)
+        visibility,key=self._write_scope(user_id,session_id,content)
         now=now_ts()
         tags_json=json.dumps(parse_tags(tags),ensure_ascii=False)
         scope=current_scope.get()
+        if scope is not None:session_id=scope.key
         display_name=owner_name(user_id,scope.sender_name if scope else '')
         source_kind=origin_kind(session_id,scope.kind if scope else '')
         async with self._lock:
             await self.assert_generation()
-            cursor=await self._conn.execute('SELECT id FROM memories WHERE merged_into IS NULL AND user_id=? AND content=? AND visibility=? AND scope_id=? LIMIT 1',
-                (str(user_id),content,visibility,key))
+            cursor=await self._conn.execute('SELECT id FROM memories WHERE merged_into IS NULL AND user_id=? AND session_id=? AND content=? AND visibility=? AND scope_id=? LIMIT 1',
+                (str(user_id),session_id,content,visibility,key))
             previous=await cursor.fetchone()
             if previous:
                 await self._conn.execute('UPDATE memories SET tags=?,importance=?,updated_at=?,source=?,owner_name=? WHERE id=?',
@@ -129,12 +147,18 @@ class ScopedMemoryDatabase(QualityDatabaseMixin, MemoryDatabase):
 
     async def clear(self,user_id,session_id=None):
         scope=current_scope.get()
-        if scope is not None and str(user_id)!=scope.user_id:return 0
+        if scope is not None and (str(user_id)!=scope.user_id or scope.kind=='unknown'
+                or session_id and session_id!=scope.key):return 0
         async with self._lock:
             await self.bump_revision()
             if scope is not None:
-                cursor=await self._conn.execute('DELETE FROM memories WHERE user_id=? AND visibility=? AND scope_id=?',
-                    (scope.user_id,'shared',scope.platform+':shared'))
+                if scope.kind=='group' or session_id:
+                    cursor=await self._conn.execute('DELETE FROM memories WHERE user_id=? AND session_id=?',
+                        (scope.user_id,scope.key))
+                else:
+                    # An explicit private "forget all" continues to cover this user's platform.
+                    cursor=await self._conn.execute("DELETE FROM memories WHERE user_id=? "
+                        "AND (instr(session_id,?)=1 OR session_id='')",(scope.user_id,scope.platform+':'))
             else:
                 sql='DELETE FROM memories WHERE user_id=?'+(' AND session_id=?' if session_id else '')
                 cursor=await self._conn.execute(sql,(str(user_id),session_id) if session_id else (str(user_id),))
@@ -151,7 +175,7 @@ class ScopedMemoryDatabase(QualityDatabaseMixin, MemoryDatabase):
 
     async def import_memories(self,records):
         scope=current_scope.get()
-        if scope is not None and scope.user_id==MEMORY_ADMIN:
+        if scope is not None and scope.kind=='private' and scope.user_id==MEMORY_ADMIN:
             with using_scope(None):return await super().import_memories(records)
         if scope is not None:
             records=[{**record,'user_id':scope.user_id,'session_id':scope.key} for record in records]
@@ -166,6 +190,11 @@ class ScopedMemoryDatabase(QualityDatabaseMixin, MemoryDatabase):
         if not content or len(content)>2000:raise ValueError('更正内容需要1到2000字')
         record=await self.get(int(memory_id))
         if not record or not await self._editable(memory_id):raise ValueError('只能更正自己的记忆；管理员可管理全体记忆')
+        scope=current_scope.get()
+        if scope and (record['session_id']!=scope.key or str(record['user_id'])!=scope.user_id):
+            raise ValueError('请在原会话中由本人更正。')
+        visibility,key=(self._write_scope(record['user_id'],record['session_id'],content) if scope else
+                        (record['visibility'],record['scope_id']))
         async with self._lock:
             await self.assert_generation()
             await self.bump_revision()
@@ -173,14 +202,18 @@ class ScopedMemoryDatabase(QualityDatabaseMixin, MemoryDatabase):
             if current is None:raise ValueError('Memory no longer exists')
             record=self._to_dict(current)
             await self._archive(record,'correct')
-            await self._conn.execute('UPDATE memories SET content=?,updated_at=? WHERE id=?',(content,now_ts(),int(memory_id)))
+            await self._conn.execute('UPDATE memories SET content=?,updated_at=?,visibility=?,scope_id=? WHERE id=?',
+                                     (content,now_ts(),visibility,key,int(memory_id)))
             await self._conn.commit()
-        return record['visibility']
+        return visibility
 
     async def set_visibility(self,memory_id,value):
-        raise ValueError('当前采用带归属和来源的共享记忆，不再设置私信或群聊读取隔离')
+        raise ValueError('记忆跟随原会话，只有本人明确授权的内容可以公开。')
 
     async def recall_candidates(self,user_id,limit=300):
+        if current_scope.get() is None:
+            return await self._fetchall('SELECT * FROM memories WHERE user_id=? ORDER BY updated_at DESC LIMIT ?',
+                (str(user_id),max(1,int(limit))))
         return await self._fetchall('SELECT * FROM memories ORDER BY updated_at DESC LIMIT ?',(max(1,int(limit)),))
 
     async def list_memories(self,user_id,session_id=None,page=1,page_size=10):
@@ -210,4 +243,8 @@ class ScopedMemoryDatabase(QualityDatabaseMixin, MemoryDatabase):
 
     async def export_all(self,user_id=None):
         scope=current_scope.get()
-        return await super().export_all(None if scope is not None and scope.user_id==MEMORY_ADMIN else user_id)
+        if (scope and scope.kind=='private' and scope.user_id==MEMORY_ADMIN
+                and scope.platform=='dafeiyu-qq' and str(user_id)==MEMORY_ADMIN):
+            # Explicit self-export also includes older records without a usable session.
+            with using_scope(None):return await super().export_all(MEMORY_ADMIN)
+        return await super().export_all(scope.user_id if scope else user_id)

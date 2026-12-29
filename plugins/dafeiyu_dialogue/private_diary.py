@@ -1,5 +1,6 @@
 """Read Tinglan's dated first-person notes without putting the archive in chat history."""
 import asyncio
+from dafeiyu.dialogue.free_expression import fact
 import copy
 from collections import Counter
 from datetime import date, datetime, timedelta
@@ -23,6 +24,12 @@ BOOK = re.compile(r'日[记記]本?|私人日[志誌]|手[记記札]')
 WROTE = re.compile(r'(?:昨[天晚夜]|前[天晚]|那[天晚]|上次|当时).{0,12}(?:为啥|为什么|怎么).{0,8}写'
                    r'|(?:昨晚|昨夜|前晚|那晚)(?:你|都|又|究竟|到底|具体|还)*写(?:了|的)?(?:些?什么|啥)')
 FOLLOW = re.compile(r'那(?:句|段|篇)|为什么.{0,5}写|怎么会.{0,5}(?:想|写)|原话|原文')
+READ = re.compile(r'(?:给我|让我|帮我|请你|想|能不能|可以|能|再|去)?(?:翻|读|查|念|看一?看|看一下|找一找|找找|发给我)'
+                  r'|原文|全文|哪一?[句篇天页段]|(?:写|记|说|讲|提)(?:过|了|的|着)?(?:些|点|的是)?(?:什么|啥|哪)'
+                  r'|(?:怎么|为什么|为啥).{0,6}(?:写|记)|(?:有没有|是否).{0,12}(?:提到|写过|记过)'
+                  r'|日[记記]里.{0,18}(?:吗|呢|[？?])|(?:给我|让我|想)看')
+WRITING = re.compile(r'(?:别|不要|不用|没让|没叫|不是让|不是叫).{0,10}(?:翻|查|读|看|提|写|日记)'
+                     r'|(?:去|记得|帮我|开始|该|准备|打算|想|要|别忘了)写.{0,5}日记|(?:写|记|放|加)(?:进|到|在).{0,4}日记')
 ABILITY = re.compile(r'(?:能(?:不?能|否|够)?|可以|可不可以|会不会|有权限).{0,8}(?:读|看|翻|查)|(?:看|读|翻)(?:得[见到]|得了)|能访问')
 OPENING_WORDS = re.compile(r'日记本?|私人|每天|现在|已经|以前|之前|你自己|自己|你写的|最新|最近|最后|上一篇|一篇|一页|上一页|'
                            r'给我|让我|看看|翻翻|读读|翻看|看到|看得见|看得到|翻得了|读得到|可不可以|可以|能不能|能够|能否|有权限|能访问|'
@@ -160,17 +167,35 @@ def diary_purchase(query, previous):
                  (BARE_BUY.fullmatch(query) or re.search(r'那天|那晚|那件事|那一趟|日记里|当时', query))))
 
 
+def requests_read(query):
+    """Mentioning a diary or asking to write in it is not a request for an entry."""
+    if WRITING.search(query):
+        return False
+    if WROTE.search(query):
+        return True
+    if not BOOK.search(query):
+        return False
+    if READ.search(query) or ABILITY.search(query):
+        return True
+    if re.search(r'写(?:了|完|好|过|下)?(?:一?篇)?日记|日记.{0,4}写(?:完|好|了)',query):
+        return False
+    title = re.sub(r'(?:上|这|本|下)(?:周|星期)[一二三四五六日天]|(?<!\d)\d{1,2}[日号]', '', _subject(query))
+    return not OPENING_WORDS.sub('', title).strip(' 的，。！？?!')
+
+
 def lookup(root,origin,query,previous,mode,now,*,asked=False):
     today=datetime.fromtimestamp(now,TZ).date()
     if not query or outward(query) or OTHER.search(query) or SENSITIVE.search(query):return None
     purchase = mode == 'owner' and asks_purchase(query)
     if purchase and not asked and not diary_purchase(query, previous):
         return None
-    related=bool(BOOK.search(previous) and not OTHER.search(previous) and
+    related=bool(BOOK.search(previous) and requests_read(previous) and not OTHER.search(previous) and
                  (FOLLOW.search(query) or purchase and diary_purchase(query, previous)))
     if not asked and not BOOK.search(query) and WROTE.search(query):
         if OTHER.search(previous) or re.search(r'代码|文案|说说|小说|剧本|歌曲|论文|留言',query+' '+previous):return None
-    explicit=mode=='owner' and bool(asked or BOOK.search(query) or WROTE.search(query) or related)
+    explicit=mode=='owner' and bool(asked or requests_read(query) or related or purchase and diary_purchase(query, previous))
+    if mode=='owner' and BOOK.search(query) and not explicit:
+        return None
     if not explicit and (CASUAL.fullmatch(query) or not terms(_subject(query))):return None
     requested=day_in(query,today) if mode=='owner' else None
     if not requested and related:requested=day_in(previous,today)
@@ -278,10 +303,16 @@ def reading_reply(event,human,*,fallback=False,draft=''):
     p=notes[-1];day=p.get('date');text=p.get('text','')
     if p['mode']=='index':
         stamp=date.fromisoformat(day)
-        return f'能，我可以翻自己的日记。最近一篇是{stamp.month}月{stamp.day}日写的。'
+        label=f"{stamp.month}月{stamp.day}日"
+        return fact("日记","能读自己的日记，最新一篇的日期为"+label,label,mode="已确认")
     if p['mode']=='missing':
-        if day=='invalid':return '这个日期对不上，你指的是哪一天？'
-        return '我没翻到'+(day+' 那篇日记。' if day else '和这件事对得上的日记。')
+        if day=='invalid':return fact("日记日期","日期无效，缺少要查的日期",mode="待澄清")
+        # A failed optional lookup is not the subject of the conversation. Keep
+        # the reviewed response unless it purports to quote an unread entry.
+        if draft and not WHOLE.search(human) and not re.search(r'[「“『"]|日[记記].{0,8}(?:写着|写了|记着|提到)|我(?:那天|当时)写',draft):
+            if not day or not requests_read(human) or re.search(r'没.{0,5}(?:找到|翻到|查到|看见|看到|记录|写)|找不到|不确定|记不清|说不准|哪天|哪篇|哪一篇',draft):
+                return ''
+        return fact("日记",(day or "相关话题")+" 未找到匹配条目，不能推断未写过",day,mode="未核实")
     if p['mode']=='entry' and WHOLE.search(human) and not re.search(r'哪[一几]?[句段]|那[一几]?[句段]|哪部分',human):return text
     purchase=purchase_question(event,human)
     if not text:return ''
@@ -296,13 +327,13 @@ def reading_reply(event,human,*,fallback=False,draft=''):
     if not excerpt:
         excerpt=next((s.strip() for s in text.splitlines() if s.strip() and not re.match(r'^\d{4}[年/-]',s)),text)[:180]
     written=date.fromisoformat(day)
-    opening=f'{written.month}月{written.day}日，我写的是' if misdated else '我那天写的是'
-    quote=opening+'「'+excerpt+'」'+('' if excerpt.rstrip().endswith(('。','！','？','…')) else '。')
+    date_label=f"{written.month}月{written.day}日" if misdated else ""
+    quote=(date_label+"\n" if date_label else "")+"「"+excerpt+"」"
     if purchase:
         check=event.get_extra(PURCHASE) or {}
         if check.get('date')==day and check.get('read'):
             return quote+'\n'+supported_answer(check)+'。'
-        return quote+'\n光凭这篇日记，我说不准那天到底买没买。'
+        return quote+'\n'+fact("购买","日记不足以证实是否购买",mode="未核实")
     return quote
 
 

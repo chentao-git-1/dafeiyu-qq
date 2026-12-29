@@ -151,7 +151,8 @@ class DailyRandomPublisher:
                     post = await self.service.publish_post(text=text, images=images, before_publish=before_publish)
                 except ImagePreparationFailed:
                     # Only an error known to precede the post write can fall back.
-                    post = await self.service.publish_post(text=text, images=[], before_publish=before_publish)
+                    images = []
+                    post = await self.service.publish_post(text=text, images=images, before_publish=before_publish)
                 if not post.tid:
                     raise RuntimeError("No published post ID")
                 await self._set_status(day, 'published', tid=post.tid)
@@ -169,7 +170,7 @@ class DailyRandomPublisher:
                 await self._set_status(day, 'cancelled', text='')
             except Exception as exc:
                 await self._set_status(day, 'unknown' if publication_started else 'failed', error_type=error_code(exc))
-                await problem(self.cfg.client, 'qzone_publish', 'QZONE_WRITE')
+                await problem(self.cfg.client, 'qzone_publish', 'QZONE_WRITE' if publication_started else 'QZONE_GENERATION')
                 logger.warning('QQ空间每日发布未完成：%s，%s；保留记录避免重复发送', day, error_code(exc))
             finally:
                 if not self._terminated:

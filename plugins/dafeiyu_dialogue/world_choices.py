@@ -7,9 +7,14 @@ from collections import defaultdict
 import aiohttp
 
 from .current_activity import ENTRY
+from dafeiyu.world.action_checks import Options
+from dafeiyu.world.home_storage import unavailable_meals
 
 
-MAP_URL = "https://api.yuyuworld.app/v1/public/map"
+MAP_URL = "https://api.yuyuworld.com/v1/public/map"
+# Only city-confirmed aliases, and only while the published ID/name pair
+# still agrees. New IDs and the current room list take precedence.
+PLACE_ALIASES = {"langhua-burger":("burger","浪花汉堡"),"沙滩":("newtown-beach","听澜沙滩")}
 IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
 MENU_HEADER = re.compile(r"[^（(：:【】#“”「」<>]{1,30}[（(][^\n]*[）)][:：]")
 PLATE = re.compile(r"· (.+?) (eat-dish-\d+(?:、eat-dish-\d+)*) —— (.+)")
@@ -60,6 +65,10 @@ class PublicMap:
         if any(code == value for code, _ in rows):
             return value, ""
         exact = [(code, name) for code, name in rows if name == value]
+        if group=="places" and not exact and (alias:=PLACE_ALIASES.get(value)):
+            if (alias in rows and sum(n==alias[1] for _,n in rows)==1
+                    and (IDENTIFIER.fullmatch(value) or sum(value in n for _,n in rows)==1)):
+                return alias[0],""
         if not exact and group == "regions" and IDENTIFIER.fullmatch(value):
             # A region only filters a read. Never expand a prefix into a journey.
             exact = [(code, name) for code, name in rows if code.startswith(value)]
@@ -68,17 +77,44 @@ class PublicMap:
         options = exact or [(code, name) for code, name in rows if name.partition("（")[0] == value]
         if options:
             return value, "请从鱼世界地图里选具体编号：" + "、".join(f"{n} {c}" for c,n in options)
+        if group=="places" and len(value)>=2 and not IDENTIFIER.fullmatch(value):
+            related=[(c,n) for c,n in rows if value in n]
+            if related:
+                return value,"地图上有相关地点，请自己选确切的目的地："+"、".join(
+                    f"{n} {c}" for c,n in related[:8])
         return value, ""
 
 
 class NativeMenu:
     def __init__(self, text, *, full=False):
+        self.options = Options(text)
+        self.full = full
         self.names = defaultdict(dict)
         self.families = defaultdict(dict)
+        for code,product in self.options.products.items():
+            self.add(product.name,code,"")
         self.local_places = set()
         self.takeaways = set()
         self.meal_actions = set()
         self.cancel_actions = set()
+        self.garden = {}
+        self.pests = None
+        # FishWorld lists these whole-garden verbs inline, next to the
+        # numbered plot operations. A shop can be present on the same page.
+        tasks = [line for line in text.splitlines() if line.startswith("地里的活（world_do") and "）：" in line]
+        if len(tasks) == 1:
+            unit = re.search(r"浇水 water、除草 weed、捉虫 bug（几畦一起）", tasks[0])
+            if unit:
+                self.garden = {"浇水":"water", "除草":"weed", "捉虫":"bug"}
+                for label,code in self.garden.items():
+                    self.add(label,code,"")
+                plots = [line for line in text.splitlines() if re.fullmatch(r"· \d+ 号畦：.{1,300}",line)]
+                if any(re.search(r"有(?:了|几只)?(?:蚜|菜青|小)?虫|虫害严重|爬着.{0,6}虫|长虫",line)
+                       and not re.search(r"没有|没见|未见|无虫",line) for line in plots):
+                    self.pests=True
+                elif any(re.fullmatch(r"(?:地里|菜地里|几畦地里)(?:没看见|没有|未见)(?:虫|虫害|虫子)[。！]?",line)
+                         for line in text.splitlines()):
+                    self.pests=False
         self.body = ""
         for line in text.splitlines()[1:]:
             if not line.startswith(("你在：","在做：","同时：","同行：","身体：")):
@@ -88,6 +124,7 @@ class NativeMenu:
                 break
         self.packed_names = {}
         self.plates = defaultdict(dict)
+        self.unfit_plates = unavailable_meals(text) if "eat-" in text else set()
         self.food_checked = full
         section = prefix = ""
         native_actions = False
@@ -113,8 +150,9 @@ class NativeMenu:
                     elif not re.search(r"加.{0,10}(?:id|编号)|现在做不了", line):
                         section = "actions"
                 continue
-            if section in ("rooms","local") and line.startswith("· ") and "：" in line:
-                self.local_places.add(line[2:].partition("：")[0])
+            if section in ("rooms","local") and line.startswith("· ") and (
+                    "：" in line or section=="local" and re.fullmatch(r"· [\w·（） -]{1,42}(?: —— [^<>]{1,180})?",line)):
+                self.local_places.add(line[2:].partition("：")[0].partition(" —— ")[0].strip())
                 # A room can explicitly list a verb and its ID even while the fish
                 # is elsewhere. Furniture descriptions without an action ID do not count.
                 if section == "rooms":
@@ -179,7 +217,8 @@ class NativeMenu:
     def ready_meals(self):
         meals = defaultdict(dict)
         for label, plates in self.plates.items():
-            meals[label.removesuffix("（好吃）")].update(plates)
+            safe={k:v for k,v in plates.items() if k not in self.unfit_plates}
+            if safe:meals[label.removesuffix("（好吃）")].update(safe)
         return meals
 
     @staticmethod
@@ -212,6 +251,13 @@ class NativeMenu:
             return value, f"本轮菜单写着「{recipe[0]} {value}」{recipe[1]}。"
         if any(value in codes for codes in self.names.values()):
             return value, ""  # A native ID always keeps its original meaning.
+        if (m:=re.fullmatch(r"(water|weed|bug)-\d+",value)) and m[1] in self.garden.values():
+            return value, f"地里的活只列了 {m[1]}，会一起处理几畦，不能指定一畦。尚未执行，由你决定是否一起做。"
+        if value in ("cast", "cast-", "甩一竿", "抛竿") and self.options.fishing:
+            return value, self.options.bait_choices()
+        product = self.options.product(value)
+        if product != value and value not in self.names:
+            return product, ""
         matches = self.names.get(value, {})
         if len(matches) == 1:
             code, reason = next(iter(matches.items()))

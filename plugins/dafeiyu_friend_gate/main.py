@@ -82,9 +82,11 @@ class FriendGate(Star):
             bot.subscribe('request.friend', self.callback)
 
     async def watch_platform(self):
+        failures = 0
         while True:
             self.attach()
-            if self.bot is not None and time.time() - self.last_sync['checked_at'] >= 30:
+            retry = min(300, 30 * 2 ** min(failures, 4))
+            if self.bot is not None and time.time() - self.last_sync['checked_at'] >= retry:
                 try:
                     async with self.lock:
                         if self.state.get('auto_approve_all',True) or self.state.get('allowed'):
@@ -100,9 +102,14 @@ class FriendGate(Star):
                             await self.welcome_friends(users)
                     self.last_sync['checked_at'] = time.time()
                     self.last_sync.pop('error_type', None)
+                    if failures:
+                        logger.info('Friend policy synchronization restored after %d failures', failures)
+                    failures = 0
                 except Exception as error:
                     self.last_sync.update({'checked_at': time.time(), 'error_type': type(error).__name__})
-                    logger.warning('Friend policy synchronization failed: %s', type(error).__name__)
+                    failures += 1
+                    if failures in (1, 3) or failures % 12 == 0:
+                        logger.warning('Friend policy synchronization failed: %s count=%d', type(error).__name__, failures)
             await asyncio.sleep(10)
 
     def can_approve(self, uid):

@@ -9,7 +9,8 @@ import time
 from astrbot.api import logger
 from dafeiyu.life import vehicle_trades
 
-from . import board, growth_actions, heartbeat_pace, wording_trial
+from . import board, growth_actions, heartbeat_pace, own_interest, sleep_choice, wording_trial
+from . import commitments, promise_progress
 from .core import BEIJING, heartbeat_prompt, in_quiet_hours
 from .heartbeat_notes import HeartbeatNotes
 from .heartbeat_world import leisure_time, overview_minute, overview_text, parked_vehicles
@@ -29,7 +30,7 @@ MESSAGE_TASK = re.compile(r"回复|回信|答复|回话|回应|转告|捎话|通
 DESTINATION_TASK = re.compile(r"^(?:去|到|抵达|前往|赶到|返回|回到|回家|出发去)")
 ACTION_GROUPS = (r"买|购买|采购|打包|下单", r"吃|用餐", r"喝|饮用", r"卖|出售", r"钓|垂钓",
                  r"穿上|换上|换装", r"发布|发表", r"阅读|读书|读完|看书")
-REST = {"sleeping": "不动，继续睡。", "quiet": "已查看世界，处于免打扰时段。",
+REST = {"sleeping": "不动，继续睡。", "woke": "按自己定的时间起床了。", "quiet": "已查看世界，处于免打扰时段。",
         "continuing": "已查看世界，沿用上轮打算。",
         "chatting": "已查看世界，正在和爸爸私聊，先不空转。",
         "quota": "已查看世界，今天的模型唤醒额度已用完。", "failed": "本轮未取得可用的世界现状。",
@@ -84,6 +85,8 @@ def tool_receipt(tool, arguments, result):
     if name == "world_do" and vehicle_trades.receipt(arguments.get("id"), head):
         return Receipt(head, "trade", arguments["id"])
     if name == "world_do" and arguments.get("id") == "work" and re.match(r"^好的[，。]\s*你在[^。，]{1,35}上了一班[（(]",head):
+        return Receipt(head, "progress")
+    if name == "world_do" and re.search(r"[，,]\s*(?:[01]\d|2[0-3]):[0-5]\d\s*(?:读完|看完|听完|结束|完成)", head):
         return Receipt(head, "progress")
     if name == "world_say" and SPEECH.match(head):
         # A nearby recipient can hear an in-person utterance. A sent letter proves only delivery.
@@ -162,7 +165,7 @@ class HeartbeatTasks:
         '\n世界行动仍使用这轮原有工具。最终只返回一个 JSON 对象：'
         '{"heartbeat":{},"owner_reply":""}。待办改动和下次考虑的时间放在 heartbeat 内。'
         '决定休息时可以写 heartbeat.summary 为“不动”。'
-        '只要没在睡觉、爸爸也没说在忙，有刚发生的小事、感受、吐槽或单纯想起爸爸，都可以填 owner_reply 发句 QQ 碎碎念，不用太克制；没话想说时留空即可。'
+        '爸爸全天都欢迎你发 QQ，深夜和凌晨也一样。他没说要安静时，有新鲜事、感受、吐槽或单纯想起他，都可以填 owner_reply 找他聊，没话想说就留空。'
         '内部记录由程序根据这一轮的动作回执生成。'
     )
 
@@ -204,6 +207,11 @@ class HeartbeatTasks:
         notes = self._heartbeat_notes(binding)
         tasks = notes.pending()
         raw = overview_text(overview)
+        if commitments.KEY in self.store.data and binding==self.store.data.get("binding"):
+            try:
+                tasks=promise_progress.sync_notebook(self.store.data,notes,tasks)
+            except (OSError,ValueError,KeyError,TypeError,AttributeError):
+                logger.warning("[spoken-plans] notebook sync deferred")
         if (tasks and overview_minute(raw, datetime.fromtimestamp(now, BEIJING))
                 and binding == self.store.data.get("binding")):
             # Older installations can already own the bike without a local trade receipt.
@@ -371,12 +379,13 @@ class HeartbeatTasks:
                 continue
             source = turn.mood_sources.get(item["source"])
             if source:
-                change = {k: item[k] for k in ("tone", "delta", "strength", "span") if k in item}
+                change = {k: item[k] for k in ("tone", "delta", "strength", "span","motive","outlook") if k in item}
                 changes.append(dict(change, source=source[0], at=source[1]))
         if changes:
             try:
+                links=growth_actions.feeling_links(event) if self.follow_scope(event)==turn.scope and self.watch_key_matches() else {}
                 self._store_feelings(turn.scope, event.unified_msg_origin, audience("heartbeat\0" + turn.wake),
-                                     changes, time.time())
+                                     changes, time.time(),links=links)
             except (OSError, ValueError) as exc:
                 logger.warning("[鱼世界] 本轮心情未保存（%s）", type(exc).__name__)
 
@@ -431,6 +440,12 @@ class HeartbeatTasks:
                     return
             budget = event.get_extra('dafeiyu_contact_store')
             if budget:
+                from dafeiyu.initiative import continuity
+                if event.unified_msg_origin==continuity.ORIGIN:
+                    reply=continuity.public_text(reply)
+                    if not reply:
+                        return
+                    event.set_extra(continuity.DRAFT,reply)
                 key = 'world:' + str(event.get_extra('fishworld_wake_id'))
                 if not budget.reserve_contact(key):
                     return
@@ -449,23 +464,40 @@ class HeartbeatTasks:
             at = snapshot["at"]
             record = self.store.data["heartbeat"]
             record.update(p0_seen=turn.p0_keys, p0_seen_at=at)
+            sleep = record.get(sleep_choice.PLAN) or {}
+            if valid and "started" in sleep and sleep["started"] >= at and isinstance(choice, dict):
+                sleep_choice.set_deadline(sleep, choice.get("wake_after_minutes"), sleep["started"])
             heartbeat_pace.choose(record, choice or {}, snapshot["result"], at, turn.last_action)
+            if valid and self._heartbeat_current(event,snapshot):
+                action=event.get_extra("dafeiyu_world_action_turn") or {}
+                interest=action.get("resume_on")
+                if (interest in heartbeat_pace.RESUME and action.get("auto") and
+                        getattr(action.get("memory"),"revision",None)==action.get("wait_rev")):
+                    record["resume_on"]={"kind":interest,"at":at}
+                elif (record.get("resume_on") or {}).get("at",0)<at:
+                    record.pop("resume_on",None)
             witness = event.get_extra("fishworld_witnessed_wording")
             if callable(witness) and (sample := witness((choice or {}).get("noticed_wording"))):
                 growth_actions.remember_wording(self.store.data, *sample, at)
             trial = (choice or {}).get("try_wording")
             if trial is not None and self._heartbeat_current(event, snapshot) and self.watch_key_matches():
                 wording_trial.apply_choice(self.store.data, event, trial, at)
+            own_interest.finish(self, event, snapshot, (choice or {}).get("interest"))
         turn.finished = True
         if event.get_extra("fishworld_heartbeat_standalone_valid"):
             self._remember_standalone_feelings(event, turn, choice.get("feelings"))
         completed = None
         try:
+            data=commitments.scoped(self.store.data,event.get_extra("dafeiyu_context_epoch"))
+            if (data and valid and accepted and not event.get_extra("dafeiyu_generation_framing_recovered")
+                    and promise_progress.review(data,event.get_extra(commitments.OFFER),
+                                                (choice or {}).get("promise"),time.time())):
+                logger.info("[spoken-plans] resident adjusted plan")
             done = (choice or {}).get("todo_done")
             if isinstance(done, dict) and isinstance(done.get("id"), str):
                 task = turn.tasks.get(done["id"])
                 match = next((r for r in turn.receipts if task and proves_task(task, done.get("evidence"), r)), None)
-                if match and turn.notes.complete(done["id"], task):
+                if match and not promise_progress.is_linked(data,done["id"]) and turn.notes.complete(done["id"], task):
                     completed = f"已办好：{task}。{match.text[:160]}"
             drop = (choice or {}).get("todo_drop")
             if (valid and not event.get_extra("dafeiyu_generation_framing_recovered")
@@ -473,14 +505,19 @@ class HeartbeatTasks:
                 task = turn.tasks.get(drop["id"])
                 reason = " ".join(str(drop.get("reason") or "").split())[:120]
                 if task and len(reason) >= 2 and turn.notes.cancel(drop["id"], task, reason):
+                    promise_progress.dismiss(data,drop["id"],time.time())
                     note_text = f"已取消待办：{task}（{reason}）"
                     completed = f"{completed}；{note_text}" if completed else note_text
             add = (choice or {}).get("todo_add")
             if (isinstance(add, dict) and add.get("priority") in ("P0", "P1", "P2")
                     and isinstance(add.get("text"), str) and 0 < len(add["text"].strip()) <= 160
                     and len(add["text"].splitlines()) == 1 and "<!--" not in add["text"]
+                    and not promise_progress.duplicate(data,add["text"])
                     and not any(r.kind == "trade" and proves_task(add["text"],r.text,r) for r in turn.receipts)):
                 turn.notes.add(add["priority"], add["text"], occasion=turn.wake)
+            if data and any(r.get("note") and not r.get("retired") and not commitments.pending(r)
+                            for r in data["plans"].values()):
+                promise_progress.sync_notebook(self.store.data,turn.notes,turn.notes.pending())
             summary = " ".join(r.text[:160] for r in turn.receipts[-2:])
             if url := event.get_extra("fishworld_tieba_last_read"):
                 summary = (summary + " 读了贴吧原帖 " + url + "。").strip()

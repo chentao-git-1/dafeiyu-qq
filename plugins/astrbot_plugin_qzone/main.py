@@ -20,7 +20,7 @@ from .core.db import PostDB
 from .core.llm_action import LLMAction
 from .core.model import Comment, Post
 from .core.post_images import prepare_post_images
-from .core.public_material import autonomous_request, material_scope
+from .core.public_material import material_scope, post_inputs
 from .core.qzone import QzoneAPI, QzoneParser, QzoneSession
 from .core.scheduler import AutoComment, AutoPublish
 from .core.sender import Sender
@@ -569,7 +569,7 @@ class QzonePlugin(Star):
             self.cfg.client = event.bot
             logger.debug("QQ空间所需的 CQHttp 客户端已初始化")
 
-        # 按概率触发点赞+评论
+        # 可选的聊天触发和定时访问共用决策与去重记录。
         sender_id = event.get_sender_id()
         if (
             not self.cfg.source.is_ignore_user(sender_id)
@@ -579,11 +579,17 @@ class QzonePlugin(Star):
             posts = await self.service.query_feeds(
                 target_id=target_id, pos=0, num=1, no_self=True, no_commented=True
             )
+            from .core.operations import react_to_posts
             for post in posts:
+                if str(post.uin) != str(target_id):
+                    continue
                 try:
-                    await self.service.comment_posts(post, event=event)
-                    if self.cfg.trigger.like_when_comment:
-                        await self.service.like_posts(post)
+                    counts = await react_to_posts(self.cfg, self.service, [post])
+                    if counts["generation_failures"] or counts["write_failures"]:
+                        logger.warning("QQ空间聊天触发的互动未完成")
+                        continue
+                    if not counts["commented"] and not counts["liked"]:
+                        continue
                     await self.sender.send_post(
                         event,
                         post,
@@ -591,7 +597,7 @@ class QzonePlugin(Star):
                         send_admin=self.cfg.trigger.send_admin,
                     )
                 except Exception as e:
-                    logger.error(e)
+                    logger.error("QQ空间聊天触发的互动不可用：%s", type(e).__name__)
 
     @filter.platform_adapter_type(filter.PlatformAdapterType.AIOCQHTTP)
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE)
@@ -968,7 +974,8 @@ class QzonePlugin(Star):
             return "QQ空间草稿仅限爸爸本人在QQ私信或已开放的群聊中使用。"
         self.cfg.client = event.bot
         try:
-            if autonomous_request(event):text='';topic=''
+            scope = material_scope(event)
+            text, topic = post_inputs(scope, text, topic)
             text = text.strip() or await self.llm.generate_post(topic=topic, event=event)
             if not text:
                 return "草稿生成失败，请重试。"
@@ -1012,7 +1019,7 @@ class QzonePlugin(Star):
             if scope['reference_request'] == 'attachment' and not scope['text_only']:
                 return "当前空间配图只能使用已保存的听澜角色参考图。这条消息里的附件不能用作绘图参考，动态尚未发布。"
             autonomous = scope['autonomous_text']
-            if autonomous:text='';topic=''
+            text, topic = post_inputs(scope, text, topic)
             text = text.strip() or await self.llm.generate_post(topic=topic, event=event)
             if not text:
                 return "正文为空，尚未发布。"

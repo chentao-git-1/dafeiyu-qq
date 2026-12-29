@@ -16,7 +16,7 @@ from .heartbeat_world import CLOCK, overview_text
 
 
 KEY = "fishworld_heartbeat_travel_guard"
-MAP = "https://api.yuyuworld.app/v1/public/map"
+MAP = "https://api.yuyuworld.com/v1/public/map"
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 TRIP = re.compile(r"(?:正在|在)?(?:步行|骑车|打车|坐公交|坐地铁|骑自行车|骑电动车)?"
                   r"(?:去(?P<place>[^，,。\n]{1,80}?)|回(?P<home>家))的路上"
@@ -131,6 +131,7 @@ class TravelGuard:
         self.snapshot = snapshot
         self.trip = trip_from(snapshot["result"], snapshot["at"])
         self.activity, self.compatible = heartbeat_activity.from_overview(overview_text(snapshot["result"]), snapshot["at"])
+        self.conflict = None
         self.lock = asyncio.Lock()
         self.names = None
 
@@ -181,8 +182,11 @@ class TravelGuard:
                     and heartbeat_activity.interrupts(original.name, args, self.compatible)):
                 label, end = self.activity
                 until = datetime.fromtimestamp(end, BEIJING).strftime("%H:%M")
-                return notice(f"「{label}」还在进行，预计 {until} 结束。换做这件事可能会提前结束当前活动。"
-                              f"你可以继续做，也能回消息。决定提前结束时，再选新动作并填 interrupt_activity 为「{label}」。")
+                retry = self.conflict == self.activity
+                self.conflict = self.activity
+                status = "进度未变，相同请求不会加快结束。" if retry else "这次没发出新动作，以免提前结束当前活动。"
+                return notice(f"「{label}」还在进行，预计 {until} 结束。{status}"
+                              f"可先聊聊天或结束本轮，等完成后再决定。想现在改做别的，填 interrupt_activity 为「{label}」。")
             same = (original.name == "world_go" and args.get("by") and trip and now < trip[1]
                     and await self.same_place(trip[0], args.get("place")))
             if not self.bound(context):
@@ -190,6 +194,8 @@ class TravelGuard:
             if same and time.time() < trip[1]:
                 return notice(f"本轮鱼世界现状显示你正在去{trip[0]}的路上，本次继续现有行程。")
             result = await original.call(context, **args)
+            if (getattr(result, "meta", None) or {}).get("dafeiyu_local_action_notice"):
+                return result
             if original.name == "world_now" and overview_text(result):
                 self.trip = trip_from(result, time.time())
                 self.activity, self.compatible = heartbeat_activity.from_overview(overview_text(result), time.time())
@@ -200,6 +206,8 @@ class TravelGuard:
                     self.activity = activity
                     if original.name == "world_go":
                         self.compatible.clear()
+            if self.activity != self.conflict:
+                self.conflict = None
             if original.name == "world_go" and args.get("by") and not getattr(result, "isError", False):
                 meta = getattr(result, "meta", None) or {}
                 text = next((p.text for p in getattr(result, "content", ()) if getattr(p, "type", None) == "text"), "")

@@ -7,7 +7,7 @@ import time
 from astrbot.api import logger
 from .current_activity import FOOTER,clock_at
 from .live_progress import fresh,timestamp
-from .meeting_terms import NUM,TIME,Places,clock_value,number
+from .meeting_terms import NUM,TIME,Places,clock_value,number,without_clock_ranges
 from .world_observation import SHANGHAI
 from .world_outing import LINE,read_world
 
@@ -19,36 +19,69 @@ MODES=re.compile(r"步行|走路|走过去|打车|出租车|坐公交|公交车|
 MODE_NAME={"走路":"步行","走过去":"步行","出租车":"打车","坐公交":"公交","公交车":"公交","坐地铁":"地铁",
            "乘地铁":"地铁","骑自行车":"骑车","骑电动车":"电动车"}
 ROUTE_MODE=re.compile(r"(步行|打车|公交|地铁|骑车|骑自行车|骑电动车|电动车)\s*(\d+)\s*分钟")
-ARRIVAL=re.compile(r"^(?:我)?(?:左右|前|之前|就|能|会|才|准时|可以|预计|大概|赶|到时候)*到")
-PERSON=re.compile(r"你们?|他[们她]?|她们?|我")
+ARRIVAL=re.compile(r"^(?:我)?(?:左右|前|之前|就|能|会|才|准时|可以|预计|大概|赶)*到(?!不了|底|期|账|手|岗时间|的|时候|中午|半夜|天黑|傍晚|下班|周末|点)")
+QUOTED=re.compile(r"""“[^”]*”|「[^」]*」|『[^』]*』|《[^》]*》|"[^"]*"|‘[^’]*’|'[^']*'""")
+REPORTED=re.compile(r"(?:别人|[你他她]|[\u3400-\u9fff]{1,6})(?:说[过了]?|告诉我|问我|提醒我|以为我|猜我)[：:\s]*$")
+SUBJECT=re.compile(r"(?:你们?|他们?|她们?|我)")
+OTHER_QUESTION=re.compile(r"\s*(?:你|那你|他|她|请问|对了|哪|谁|还要|要不要一起|能不能帮|要我带|想吃|想看)")
+AFTER_ARRIVAL=re.compile(r"到[^，。！？,]{0,12}(?:了|后)(?:我)?(?:就|再|会|才|给你|跟你|告诉你)")
 MOVING=re.compile(r"(?:^|[，,。])\s*我(?:这会儿|现在|已经|正|都)?(?:在(?:去[^，。]{1,18}的)?路上|快到(?:了|啦)|马上就到(?:了|啦|[。，,]|$))")
 AT_MEETING=re.compile(r"(?:^|[，,。])\s*我(?:也|刚|已经)?(?:到啦|到你那(?:儿|边)了|到了(?:[。！!，,]|$)|到[^。！？，,]{1,16}了)")
 
 
-def promised(text,now):
-    plain=re.sub(r"“[^”]*”|「[^」]*」|《[^》]*》|\"[^\"]*\"","…",text)
-    for sentence in re.split(r"[。！!\n；;]",plain):
-        if EXEMPT.search(sentence) or re.search(r"[？?]",sentence):continue
-        for clause in re.split(r"[，,]",sentence):
+def _arrival(text,now):
+    plain=QUOTED.sub("…",text)
+    for sentence in re.findall(r"[^。！？!?\n；;]+[？?]?",without_clock_ranges(plain)):
+        # Questions, timetables and somebody else's ETA do not turn into ours.
+        # Conversely, a separate question must not hide "我十点到书店，你在哪儿？".
+        if re.match(r"\s*(?:如果|假如|要是|比如|我说过|明天|明早|明晚|后天|下周|昨天|上次)",sentence):
+            continue
+        if re.match(r"\s*(?:听说|你说|他说|她说)",sentence):
+            fresh=re.search(r"[，,]\s*(?=我(?!说|听|问|想|记得))",sentence)
+            if not fresh:continue
+            sentence=sentence[fresh.end():]
+        clauses=re.split(r"[，,]",sentence)
+        if sentence.endswith(("？","?")) and not OTHER_QUESTION.match(clauses[-1]):
+            continue
+        for index,clause in enumerate(clauses):
+            if EXEMPT.search(clause) or re.search(r"[？?]|(?:吗|么|行不行|好不好|可不可以)[呀啊]?$",clause):continue
+            if index and not re.search("我",clause):
+                previous=clauses[index-1]
+                if (REPORTED.search(previous) or re.search(r"[他她](?:说|回复|答应).{0,10}$",previous)
+                        or re.search(r"明早|明晚|明天|后天|下周",previous)):continue
             relative=DURATION.search(clause)
+            if relative and re.match(r"(?:不了|期|账|手|底)|\s*"+NUM+r"{1,4}\s*(?:小时|分钟|钟头)",clause[relative.end():]):
+                relative=None
             clocks=[m for m in TIME.finditer(clause) if ARRIVAL.match(clause[m.end():].lstrip())]
             match=relative or (clocks[0] if len(clocks)==1 else None)
             if not match:continue
             pre=clause[:match.start()].strip()
-            people=PERSON.findall(pre)
+            people=SUBJECT.findall(pre)
+            if not relative and not people:
+                tail=clause[match.end():].strip()
+                # The clock striking an hour isn't a journey. A bare "五点到"
+                # still needs the normal check, as does "我五点到门口".
+                if re.match(r"(?:一到|到[了啦]?(?:就|正好|[～~—\s])*(?:开饭|开席|开吃|动筷|上菜|开锅))",tail):continue
+                if re.fullmatch(r"到[了啦][呀啊～~]*",tail) and not pre and not index:continue
             if people and people[-1]!="我":continue
+            if REPORTED.search(pre.removesuffix("我").strip()) or REPORTED.search(pre):continue
+            if not people and index and re.search(r"[你他她](?:在路上|还没到|先走|坐车|出发|开车|骑车)",clauses[index-1]) and not re.match(r"\s*我",clause[match.end():]):continue
             # A named third party or an impersonal timetable is not the fish's promise.
             if not people and pre and not re.fullmatch(r"(?:嗯|好|行|那|最多|最迟|最晚|预计|大约|大概|再过|差不多|还有|约|再|过|赶在|[，, ])+",pre):continue
-            if re.search(r"我(?:看|听|问|猜|提醒|让|记得).{0,16}$",pre):continue
+            if re.search(r"我(?:看|听|问|猜|提醒|让|记得|的(?:车|航班)|坐的车).{0,16}$|提前$",pre):continue
             if relative:
                 val=0.5 if match[1]=="半" else number(match[1])
                 limit=now+val*(3600 if match[2]!="分钟" else 60)
             else:
-                limit=clock_value(match,sentence,now)
+                limit=clock_value(match,clause,now)
                 if not limit:continue
                 if now-limit>12*3600 and not re.search(r"今[早天晚日]",sentence):limit+=86400
-            return limit,bool(UPPER.search(clause)),bool(re.search(r"约|左右|大概|差不多",clause))
-    return None
+            return (limit,bool(UPPER.search(clause)),bool(re.search(r"约|左右|大概|差不多",clause))),clause.strip()
+    return None,""
+
+
+def promised(text,now):
+    return _arrival(text,now)[0]
 
 
 def matches(eta,claim):
@@ -98,12 +131,12 @@ async def check(plugin,event,turn,peer,text):
     from .action_continuity import current_view,still_bound
     from .handovers import for_recipient
     ctx,entry=context(event,peer)
-    now=time.time();claim=promised(text,now)
+    now=time.time();claim,clause=_arrival(text,now)
     turn.pop("peer_eta_evidence",None)
     status=None
     if not claim:
-        for part in re.findall(r"[^。！？!?\n]+[。！？!?]?",text):
-            if EXEMPT.search(part) or re.search(r"[？?“”「」]",part):continue
+        for part in re.findall(r"[^。！？!?\n]+[。！？!?]?",QUOTED.sub("…",text)):
+            if EXEMPT.search(part) or re.search(r"[？?]",part) or AFTER_ARRIVAL.search(part):continue
             status="trip" if MOVING.search(part) else "arrived" if AT_MEETING.search(part) else None
             if status:break
         if not status:return "",None
@@ -117,11 +150,17 @@ async def check(plugin,event,turn,peer,text):
         fish=plugin.context.get_registered_star("astrbot_plugin_fishworld").star_cls
         catalog=await mem.public_map.read(getattr(fish,"session",None)) or mem.public_map.rows
         places=Places(catalog.get("places",()))
-    label,target=destination(places,text,entry)
+    plain=without_clock_ranges(QUOTED.sub("…",text))
+    focus=clause if clause and (places.spoken(clause) or "到家" in clause) else plain
+    if clause and focus==plain:
+        # An unrelated question about their next stop cannot retarget our trip.
+        focus=plain.partition(clause)[0]+clause
+    label,target=destination(places,focus,entry)
+    detail="只需核对「"+clause[:64]+"」这句到达承诺，其他聊天内容可以保留。" if clause else ""
     view=await current_view(plugin,event,turn)
     def bound():return still_bound(plugin,event,turn) and version==mem.revision
     if not bound() or not fresh(view,time.time()):
-        return "当前位置和行程尚未核实，这句到达信息尚未发出。可以先说此刻能确定的事。","unknown"
+        return detail+"当前位置和行程尚未核实，这句到达信息尚未发出。可以先说此刻能确定的事。","unknown"
     here=view.get("text","")
     if status:
         on_route=view.get("kind")=="trip"
@@ -141,15 +180,15 @@ async def check(plugin,event,turn,peer,text):
             if matches(arrive,claim):
                 turn["peer_eta_evidence"]={"终点":dest,"在途预计到达":datetime.fromtimestamp(arrive,SHANGHAI).isoformat()}
                 return "","trip"
-            return "当前这趟去"+dest+"的行程预计"+datetime.fromtimestamp(arrive,SHANGHAI).strftime("%H:%M")+"到。原句尚未发出，可以按这趟行程说。","trip"
-        return "现在在途中，尚未对上对方所在地点与这趟行程的终点。这句具体时间尚未发出。","unknown"
+            return detail+"当前这趟去"+dest+"的行程预计"+datetime.fromtimestamp(arrive,SHANGHAI).strftime("%H:%M")+"到。原句尚未发出，可以按这趟行程说。","trip"
+        return detail+"现在在途中，尚未对上对方所在地点与这趟行程的终点。这句具体时间尚未发出。","unknown"
     if target and view.get("at")==target[0]:
-        return f"已经在{target[1]}，走到对方具体位置要多久尚未核实。可以说自己在哪、怎么碰面。原句尚未发出。","onsite"
+        return detail+f"已经在{target[1]}，走到对方具体位置要多久尚未核实。可以说自己在哪、怎么碰面。原句尚未发出。","onsite"
     tasks=view.get("activities",[])
     untils=[timestamp(a.get("until")) for a in tasks if a.get("name")]
     task="，正在"+str(tasks[0]["name"]) if tasks and tasks[0].get("name") else ""
-    prefix=f"当前在{here.removeprefix('在')}{task}。"
-    selected=mode(text)
+    prefix=f"当前在{here.removeprefix('在')}{task}。"+detail
+    selected=mode(clause) or mode(plain.partition(clause)[0])
     if not target or not selected:
         return prefix+"尚未核实"+(label or "对方所在地点")+"的到达时间。可以先回自己的打算，或选定走法再估时。原句尚未发出。","no_route"
     cache=turn.setdefault("peer_route_previews",{})

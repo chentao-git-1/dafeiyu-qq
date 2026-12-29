@@ -1,13 +1,15 @@
 """Verify an owner's QQ account of a new FishWorld utterance against this turn's sends."""
 from dataclasses import dataclass
+from dafeiyu.dialogue.free_expression import fact
 import re
 
 from .handovers import SAY_RECEIPT
+from .peer_language import render
 from .world_activity import raw_text
 
 
 PEER = re.compile(r"([^#\s]{0,30})#(\d{1,12})")
-KNOWN_REFUSAL = re.compile(r"^\[E_(?:RULE|UNKNOWN|FORMAT|RATE|AUTH|SUSPENDED)\]")
+KNOWN_REFUSAL = re.compile(r"^\[E_(?:RULE|UNKNOWN|FORMAT|RATE|QUOTA|AUTH|SUSPENDED)\]")
 LOCAL = "dafeiyu_local_action_notice"
 
 
@@ -28,7 +30,7 @@ def attempt(args):
     peer = PEER.fullmatch(str(args.get("fish") or ""))
     words = args.get("text")
     if peer and isinstance(words, str) and words.strip():
-        return Attempt(peer[2], peer[1], words.strip(), call=args)
+        return Attempt(peer[2], peer[1], render(words).strip(), call=args)
     return None
 
 
@@ -170,11 +172,11 @@ def wording(turn, draft, contacts=()):
         if move_answers:
             correction = ""
         elif len(ids) == 1 and not unknown and relevant and all(r.outcome == "skipped" for r in (matched or relevant)):
-            correction = "刚才那句话没发出去。"
+            correction = fact("消息发送","发送没有成功",mode="未完成")
         elif len(ids) == 1 and relevant and any(r.outcome == "sent" for r in relevant) and not matched:
-            correction = "我刚给" + target + "发了消息。"
+            correction = fact("消息发送",target+" 已发送，未证明对方回复",target,mode="已确认")
         else:
-            correction = "刚才那句话有没有送到，我还不确定。"
+            correction = fact("消息发送","送达情况不明",mode="未核实")
         if not correction and index and chunks[index-1].rstrip().endswith(("，", ",")) and "\n" in original:
             chunks[index-1] = chunks[index-1].rstrip().rstrip("，,") + "。"
         chunks[index] = original[:len(original)-len(original.lstrip())] + correction + ("\n" if original.endswith("\n") else "")

@@ -290,7 +290,7 @@ class MemoryDatabase:
                 )
                 count += 1
             except (TypeError, ValueError):
-                logger.warning("导入时跳过非法记录: %r", rec)
+                logger.warning("导入时跳过非法记忆记录")
         return count
 
     # ---------------------------------------------------------------- read ops

@@ -41,18 +41,32 @@ class WorldContext(Star):
     async def _loop(self):
         await asyncio.sleep(5)
         failures = 0
-        while True:
-            try:
-                await self._fetch()
-            except (OSError, ValueError, KeyError, RuntimeError, aiohttp.ClientError) as error:
-                failures += 1
-                if failures in (1, 10):
-                    logger.warning("[鱼的世界] 读取状态失败 (%s)", type(error).__name__)
-            else:
-                failures = 0
-            await asyncio.sleep(min(60 * 2 ** min(failures, 4), 600))
+        async with self._session() as session:
+            while True:
+                started = time.monotonic()
+                try:
+                    await self._fetch(session)
+                except (OSError, ValueError, KeyError, RuntimeError, aiohttp.ClientError) as error:
+                    failures += 1
+                    if failures in (1, 3) or failures % 10 == 0:
+                        age = int(time.monotonic()-self.fetched_at) if self.fetched_at else -1
+                        logger.warning("[鱼的世界] 读取状态失败 type=%s count=%d elapsed_ms=%d last_ok_s=%d",
+                                       type(error).__name__, failures, (time.monotonic()-started)*1000, age)
+                else:
+                    if failures:
+                        logger.info("[鱼的世界] 状态读取恢复 failures=%d", failures)
+                    failures = 0
+                await asyncio.sleep(min(60 * 2 ** min(failures, 4), 600))
 
-    async def _fetch(self):
+    @staticmethod
+    def _session():
+        return aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=12, connect=6, sock_read=10),
+            connector=aiohttp.TCPConnector(keepalive_timeout=75, limit=2),
+            cookie_jar=aiohttp.DummyCookieJar(), trust_env=False,
+        )
+
+    async def _fetch(self, session=None):
         path = CONFIG_PATH if CONFIG_PATH.is_file() else FALLBACK_CONFIG
         cfg = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(cfg, dict):
@@ -64,8 +78,7 @@ class WorldContext(Star):
         endpoint = urlsplit(url)
         if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None:
             raise ValueError("World status requires an HTTPS endpoint")
-        timeout = aiohttp.ClientTimeout(total=12)
-        async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
+        async with self._session() if session is None else contextlib.nullcontext(session) as session:
             async with session.get(url, headers={"Authorization": "Bearer " + key}, allow_redirects=False) as response:
                 if response.status != 200:
                     raise RuntimeError(f"HTTP {response.status}")

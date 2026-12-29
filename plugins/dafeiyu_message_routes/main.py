@@ -37,7 +37,7 @@ def social_can_notify(uid):
         return True
 
 
-@register('dafeiyu_message_routes', 'Local', 'QQ目标映射与有据可查的私聊状态', '0.2.2')
+@register('dafeiyu_message_routes', 'Local', 'QQ目标映射与有据可查的私聊状态', '0.2.3')
 class MessageRoutes(Star):
     def __init__(self, context):
         super().__init__(context)
@@ -58,7 +58,7 @@ class MessageRoutes(Star):
         groups=await self.directory(event)
         return json_response({'groups':groups,'contacts':contacts,'last_request':self.audit,
             "private_history":dict(self.private_history.stats, enabled=True, owner_private_only=True,
-                source="NapCat.get_friend_msg_history",version="0.2.2")})
+                source="NapCat.get_friend_msg_history",version="0.2.3")})
 
     @staticmethod
     def cross_voice_request(text, groups, contexts, contacts=None):
@@ -318,6 +318,17 @@ class MessageRoutes(Star):
             event.set_extra('dafeiyu_preference_send_note', '对方现在关闭了主动消息或处于免打扰时段，本次没有发送。')
             return
         if output_intent(event.message_str or '') != 'voice' and not event.get_extra('dafeiyu_cross_group_voice', False):
+            return
+        # This route calls the speech provider directly, outside AstrBot's
+        # ordinary TTS stage. Do not silently relay private text instead.
+        try:
+            enabled = self.context.get_config(event.unified_msg_origin).get('provider_tts_settings',{}).get('enable')
+        except Exception:
+            enabled = False
+        if enabled is not True:
+            arguments['messages'] = []
+            event.set_extra('dafeiyu_cross_group_voice', True)
+            event.set_extra('dafeiyu_group_voice_error', '语音输出已暂停，本次未向目标发送任何内容。')
             return
         if private_target and social_profile(private_target)['voice'] == 'text':
             event.set_extra('dafeiyu_cross_group_voice', True)

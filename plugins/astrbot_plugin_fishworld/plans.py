@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from .core import BEIJING, COMPLETION_KINDS as SIGNAL_KINDS
+from . import hosting
 
 SIGNAL_HOLD = 15 * 60
 MISSED_HOLD = 48 * 3600
@@ -125,7 +126,9 @@ def build_plan(change: dict, now: float, observed_at: float, evidence: list[dict
         if start <= now:
             raise ValueError("The proposed start has already passed")
         opened = max(now, start)
-        due = opened if until is None else choose_minute(identity, opened, until)
+        # Guest arrival is an appointment. The end describes how long the meal lasts.
+        fixed = hosting.is_meal({"title":title,"intent":intent})
+        due = opened if until is None or fixed else choose_minute(identity, opened, until)
         until = until if until is not None else opened + 30 * 60
     if until <= max(due, now) or until - opened > 7 * 86400:
         raise ValueError("Invalid FishWorld plan window")
@@ -196,7 +199,7 @@ def missed_plans(plans: list[dict], now: float):
     return [row for row in plans if row["until"] <= now < row["until"] + MISSED_HOLD]
 
 
-def plan_context(now: float, plans: list[dict], due: list[dict], missed: list[dict], *, structured=True, intention_id=None) -> str:
+def plan_context(now: float, plans: list[dict], due: list[dict], missed: list[dict], *, structured=True, intention_id=None, dinners=(), autonomous=False, kitchen=None) -> str:
     rows = []
     for status, items in (("到时提醒", due), ("时段已过", missed), ("自己的待办", plans)):
         for plan in items:
@@ -204,6 +207,10 @@ def plan_context(now: float, plans: list[dict], due: list[dict], missed: list[di
                              state=status, start=local_minute(plan["opened"]),
                              until=local_minute(plan["until"]), event=plan["event"]))
     packet=dict(beijing=local_minute(now),plans=rows)
+    if kitchen:packet["我的厨房"]=kitchen
+    if dinners:
+        packet["在家请客"]=dinners
+        if autonomous:packet["筹备说明"]=hosting.NOTE
     if intention_id:packet["当前意向id"]=intention_id
     data = json.dumps(packet, ensure_ascii=False).replace("<", "\\u003c")
     policy = PLAN_POLICY if structured else "以下是你自己以前留下的打算和时间状态，按当前情况自行决定。"

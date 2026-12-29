@@ -135,7 +135,7 @@ class MemoryManager:
             name,uid,source=attribution(m)
             label = TYPE_LABELS.get(m.get("type", ""), m.get("type", ""))
             lines.append(
-                f"#{m['id']} [{name}/QQ{uid}；来源{source}；{label}；共享] {m.get('content', '')} "
+                f"#{m['id']} [{name}/QQ{uid}；来源{source}；{label}；{'公开' if m.get('visibility')=='public' else '原会话'}] {m.get('content', '')} "
                 f"(重要度 {m.get('importance', 0.5):.2f})"
             )
         return "\n".join(lines)

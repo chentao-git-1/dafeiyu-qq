@@ -1,9 +1,8 @@
-"""体验守护：反重复改写 + 兜底话术不进历史。
+"""同会话回复去重。
 
 - 取同会话最近 3 条回复，普通闲聊高度重复（>=0.86）时尝试一次 6 秒改写。
 - 对话协议在定稿前处理候选措辞，普通文本在 agent 结束时处理。
-- 兜底话术（刚走神/没听清）直接发出但不写进对话历史，避免模型下一轮跟着犯迷糊。
-- 只处理最终用户可见文本：跳过工具调用轮、JSON 协议输出和兜底话术。
+- 只处理最终用户可见文本，不直接发送异常提示。
 """
 import asyncio
 import difflib
@@ -15,21 +14,15 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from astrbot.api import logger
-from astrbot.api.event import MessageChain, filter
+from astrbot.api.event import filter
 from astrbot.api.star import Context, Star, register
-from astrbot.core.message.components import Plain
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 from dafeiyu.memory.spoken_style import technical_turn
 
 PLATFORM = "dafeiyu-qq"
 _MISSING = object()
 SIMILAR = 0.86
-NOT_REPLY = ("刚走神了一下", "[ComponentType", "【系统状态】")
-FALLBACK_TEXTS = (
-    "刚走神了一下，你再说一遍？",
-    "刚走神了，没听清你说的啥。",
-    "这次没处理好，我先停一下，免得一直让你等。",
-)
+NOT_REPLY = ("[ComponentType", "【系统状态】")
 STYLE = (
     "\n【聊天节奏】像随手回QQ，篇幅和句式随当下情绪自由变化，别套固定模板："
     "对方只发几个字或随口应声时，直接 1 条 3～12 字的短气泡回完就很自然，不必每轮都凑成 3 条；真想聊再一短一长错落拆条，别凑字数相近的对称句。"
@@ -160,7 +153,7 @@ class UXGuard(Star):
             return False
         if re.search(r'"focus"\s*:', text):
             return False
-        return text not in FALLBACK_TEXTS and not any(mark in text for mark in NOT_REPLY)
+        return bool(text.strip()) and not any(mark in text for mark in NOT_REPLY)
 
     @staticmethod
     def _sync_history(run_context, original, replacement=None):
@@ -315,15 +308,7 @@ class UXGuard(Star):
         if getattr(response, "tools_call_name", None) or getattr(response, "role", "assistant") != "assistant":
             return
         text = str(getattr(response, "completion_text", "") or "").strip()
-        if text in FALLBACK_TEXTS:
-            # 兜底话术直接发出去，但清空 completion_text，避免写进对话历史被模型看见。
-            try:
-                await event.send(MessageChain(chain=[Plain(text)]))
-            except Exception as error:  # noqa: BLE001
-                logger.debug("[ux] 兜底话术发送失败：%s", type(error).__name__)
-                return
-            response.completion_text = ""
-            self._sync_history(run_context, text)
+        if event.get_extra("dafeiyu_generation_failure_kind"):
             return
         if not self._is_reply(text):
             return

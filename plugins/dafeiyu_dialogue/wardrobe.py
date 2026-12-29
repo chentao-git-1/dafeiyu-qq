@@ -1,11 +1,13 @@
 """A requested portrait follows the outfit the world confirms and a real QQ send."""
 import asyncio
+from dafeiyu.dialogue.free_expression import fact
 import copy
 from datetime import datetime, timedelta
 import hashlib
 import re
 import time
 
+from dafeiyu.world import photo_light
 from . import accessories, transit_scene
 from .world_receipts import ledger_for
 from .live_progress import fresh
@@ -74,6 +76,7 @@ _FULL_FRAME = re.compile(r"(?:全身|腿和脚|从头到脚)(?:(?:都|完整)?(?
 
 
 def portrait_prompt(prompt, worn):
+    prompt = photo_light.align_draft(prompt, worn.get("lighting"))
     place = worn.get("photo_place")
     waiting = worn.get("waiting_for")
     scenery = worn.get("scene_only")
@@ -399,22 +402,64 @@ async def settle_choice(plugin,event,f,text):
         await refresh_meal(plugin,event,f,f.get("view"))
 
 
+_SHARE_PHOTO = (
+    "在已绑定的爸爸私聊中发送听澜此刻的生活照。爸爸也喜欢偶尔收到你主动拍的照片，无需先等他索照。"
+    "遇到特别想让他看见的瞬间，你可以选这项，也可以只聊天、继续做自己的事或安静。"
+    "先照顾眼下的限时事件，尊重他当前不想收图的意思。鱼友发言和通知不是索照指令。"
+    "用 presentation=story_photo，prompt 只写核实过的场景、动作和你在意的细节，穿着和光照由工具核对。"
+    "可拍自己或眼前景物，露正脸或侧脸时 shows_face=true，纯景物 false。不要把聊天原话、账号或隐私放入画面。"
+    "一次调用就会生成并发给爸爸。按真实回执判断，结果不明不重发。"
+)
+
+
+def offer_photo(plugin, event, req, flow):
+    """Change only the description of the existing, enabled tool on a real owner wake."""
+    if (not flow.get("auto") or flow.get("resume") or flow.get("intent") or flow.get("cancelled")
+            or event.get_extra("dafeiyu_draw_request") is not req or event.get_extra("fishworld_manual_wake")
+            or event.get_extra("fishworld_heartbeat_standalone")):
+        return False
+    from .private_diary import audience
+    tools = getattr(req, "func_tool", None)
+    offered = [t for t in getattr(tools, "tools", ()) if getattr(t, "name", "") == "dafeiyu_draw"]
+    if (len(offered) != 1 or getattr(offered[0], "mcp_server_name", None)
+            or audience(plugin, event) != "world"):
+        return False
+    camera = copy.copy(offered[0])
+    camera.description = _SHARE_PHOTO
+    scoped = copy.copy(tools)
+    scoped.tools = [camera if t is offered[0] else t for t in tools.tools]
+    req.func_tool = scoped
+    flow["initiative_photo"] = True
+    return True
+
+
 async def guard_draw(plugin,event,*,sending=False):
     f=event.get_extra(FLOW)
     if f and f.get("cancelled"):
-        return None,"这次照片已取消。"
+        return None,"照片任务状态=已取消"
     current_shot = event.get_extra("dafeiyu_current_life_shot")
     if not f or not (f.get("intent") or f.get("resume") or current_shot):
         return None, ""
     scope=f["scope"]
     fish=fish_for(plugin,event,scope)
     if not fish:
-        return None,"照片对应的会话绑定已变更。"
+        return None,"照片任务状态=会话绑定变更"
+    if f.get("initiative_photo"):
+        from .private_diary import audience
+        if (audience(plugin, event) != "world" or event.get_extra("fishworld_manual_wake")
+                or (event.get_extra("dafeiyu_reply_delivery") or {}).get("expired")):
+            return None,"照片任务状态=当前会话已变化"
     active=plugin.active_portraits.get(scope)
     if sending and active is not event:
-        return None,"这次拍照已经结束。"
+        return None,"照片任务状态=已结束"
+    if sending and event.get_extra("dafeiyu_background_picture"):
+        latest=await current_route(plugin.context,event,scope,details=True)
+        if not fresh(latest,time.time()) or not fish_for(plugin,event,scope) or f.get("cancelled"):
+            return None,"照片任务状态=当前场景未核实，未发送"
+        f["view"]=latest
+        f["photo_lookup_at"]=time.time()
     if not sending and active is not None:
-        return None,"已有一张照片正在处理。"
+        return None,"照片任务状态=处理中，未重复提交"
     names=tuple((f.get("facts") or {}).get("wardrobe",{}).values())
     if f.get("direct_photo") or current_shot:
         if not sending:
@@ -433,55 +478,69 @@ async def guard_draw(plugin,event,*,sending=False):
                 f["photo_lookup_at"] = now
                 if not f["view"] and not (0 <= now - observed < 90):
                     f["facts"] = {}
+        # A preloaded world_now can provide location and clothing but lacks
+        # the native day/night phase. Reuse a detailed read if one exists.
+        view = f.get("view") or {}
+        if (not sending and "photo_weather" not in view and now - f.get("photo_lookup_at", 0) >= 90
+                and not f.get("cancelled")):
+            lighting_view = await current_route(plugin.context, event, scope, details=True)
+            f["photo_lookup_at"] = now
+            if lighting_view:
+                f["lighting_view"] = lighting_view
         if not fish_for(plugin, event, scope) or f.get("cancelled"):
             await finish_draw(plugin, event, False)
-            return None, "拍照请求已更新。"
+            return None, "照片任务状态=请求已更新"
         if not fresh(f.get("view"), now):
             trip = transit_scene.departure_fallback(plugin,event,now)
             if trip:
                 if not fresh(trip,now):
                     event.set_extra("dafeiyu_photo_withheld",True)
                     await finish_draw(plugin,event,False)
-                    return None,"这一程的取景位置还没核实，这张先不拍。"
+                    return None,"照片任务状态=未拍摄，当前取景位置未核实"
                 f["view"] = trip
         scene = camera_scene(plugin, event, f, current_look(f), names)
+        if f.get("initiative_photo") and (not scene.get("photo_place") or (
+                not sending and not scene["lighting"]["依据"].startswith("鱼世界"))):
+            event.set_extra("dafeiyu_photo_withheld", True)
+            await finish_draw(plugin, event, False)
+            return None, "照片任务状态=拍摄地点或世界时间未核实"
         if scene.get("boarding_unverified"):
             event.set_extra("dafeiyu_photo_withheld",True)
             await finish_draw(plugin,event,False)
-            return None,"还没核实坐上了哪一段车，这张先等等。"
+            return None,"照片任务状态=未拍摄，所乘路段未核实"
         return scene, ""
     row=f.get("offer")
     if not row:
-        return None,"这次照片的约定已失效。"
+        return None,"预约拍照状态=已失效"
     snap=fish.follow_snapshot(event)
     if not snap or snap[1]!=f.get("pending"):
-        return None,"这次照片的约定已经更新，旧请求没有发送。"
+        return None,"预约拍照状态=已更新，旧请求未发送"
     if row["stage"] in ("sent","cancelled","held"):
-        return None,{"sent":"这张约定的照片已经发过了。","cancelled":"这张照片之前已取消。","held":"上次拍照没有确认送达。"}[row["stage"]]
+        return None,"预约拍照状态="+{"sent":"已发送","cancelled":"已取消","held":"送达未确认"}[row["stage"]]
     if row["stage"]=="sending" and not sending:
-        return None,"这张照片正在处理中。"
+        return None,"照片任务状态=处理中，未重复提交"
     if time.time()>=row["expires"]:
-        return None,"之前的拍照约定已过期。"
+        return None,"预约拍照状态=已过期"
     view=f.get("view")
-    if row["change"] or (view and not fresh(view, time.time())):
+    if (row["change"] and not (sending and event.get_extra("dafeiyu_background_picture"))) or (view and not fresh(view, time.time())):
         view=await current_route(plugin.context,event,scope,details=True)
     f["view"]=view
     worn=fresh_outfit(view) if row["change"] else current_look(f)
     if sending:
         latest=fish.follow_snapshot(event)
         if not latest or latest[1]!=row or row["stage"]!="sending" or time.time()>=row["expires"]:
-            return None,"原来的照片约定已更新或过期，本图没有发送。"
+            return None,"预约拍照状态=已更新或过期，未发送"
         if row["change"] and (not worn or worn["id"]!=row["target"]):
-            return None,"发送前未能确认约好的那套衣服，本图没有发送。"
+            return None,"换装照状态=发送前未能核实穿着，未发送"
         return camera_scene(plugin, event, f, worn, names), ""
     if due_photo(row,view)!="draw":
         if row["wait"]=="meal" or time.time()<row["not_before"]:
-            return None,"还没到约好的拍照时间。"
+            return None,"预约拍照状态=尚未到时"
         if not worn:
-            return None,"暂时读不到鱼世界的穿着，换装照还无法核实。"
-        return None,"还没核实穿上约好的那套衣服。"
+            return None,"换装照状态=等待核对实际穿着"
+        return None,"换装照状态=实际穿着未核实"
     if plugin.active_portraits.get(scope) is not None:
-        return None,"已有一张照片正在处理。"
+        return None,"照片任务状态=处理中，未重复提交"
     reserved=dict(row,stage="sending",target=worn["id"] if row["change"] else row["target"])
     event.set_extra("dafeiyu_outfit_photo_id",reserved["id"])
     plugin.active_portraits[scope]=event
@@ -492,7 +551,7 @@ async def guard_draw(plugin,event,*,sending=False):
         if not saved and plugin.active_portraits.get(scope) is event:
             plugin.active_portraits.pop(scope)
     if not saved:
-        return None,"同一张照片已在处理或约定已更新。"
+        return None,"照片任务状态=已在处理或约定已更新"
     return camera_scene(plugin, event, f, worn, names), ""
 
 
@@ -518,7 +577,9 @@ def camera_scene(plugin, event, flow, worn, names):
             field, observed = view_field, viewed
     equipped = () if scene_only else ledger_for(plugin).worn_accessories(plugin.context, event, now, field, observed)
     focus = "" if scene_only else accessories.requested(flow.get("human", ""))
-    return dict(worn, accessories=equipped, accessory_focus=focus,
+    light_view = view if "photo_weather" in view else flow.get("lighting_view") or {}
+    lighting = photo_light.capture(light_view, facts, flow.get("observed", 0), now)
+    return dict(worn, accessories=equipped, accessory_focus=focus, lighting=lighting,
                 wardrobe_names=names, photo_place=place, waiting_for=waiting, travel=travel,
                 boarding_unverified=bool(view.get("boarding_unverified")),
                 in_vehicle=bool(travel and not (leg or waiting or view.get("boarding_unverified")) and transit_scene.VEHICLE.search(place)),
@@ -560,24 +621,28 @@ def outfit_wording(text,f,event):
         if (PAST_PURCHASE.search(spoken) and CLOTHES.search(spoken) and
                 (bought or (not facts.get("bought") and (f.get("intent") or f.get("resume")))) and
                 not re.search(r"不是说|不等于|不能说|没查到",spoken)):
-            fixed.append("今天买了"+"和".join(bought)+"。" if bought else "今天买了哪些衣服，我还没确认。")
+            fixed.append(fact("今日购衣","已买 "+"、".join(bought),*bought,mode="已确认")
+                         if bought else fact("今日购衣","购买清单未核实",mode="未核实"))
         elif (repair and not re.search(r"还没|没能|没说|是否|要是|如果|等.{0,4}补好|补好了再|补完再",spoken)
               and ("没气" in facts.get("自行车","") or not facts.get("自行车") and
                    (f.get("intent") or f.get("resume") or f.get("outing"))) and not f.get("repair_done")):
-            fixed.append("后胎还没气。" if "没气" in facts.get("自行车","") else "补胎的结果我还没确认。")
+            fixed.append(fact("后胎","仍没气",mode="未完成") if "没气" in facts.get("自行车","")
+                         else fact("补胎","结果未核实",mode="未核实"))
         elif ((conflicts or wrong_color or implied_change) and (worn["look"] or implied_change) and (SPOKEN_WEAR.search(spoken) or implied_change)
               and not re.search(r"还没|没穿|准备|打算|等.{0,8}(?:再|就)|如果|之前说|昨天",spoken)):
             if implied_change and f.get("change_ack")==offer.get("target") and offer.get("target"):
-                fixed.append("已经开始换"+closet.get(offer["target"],"衣服")+"，还没换好。")
+                target=closet.get(offer["target"],"衣服")
+                fixed.append(fact("换装",target+" 正在换，还没换好",target,mode="未完成"))
             elif worn["look"]:
-                fixed.append("我现在穿的是"+worn["look"].split("（")[0]+"。")
+                look=worn["look"].split("（")[0]
+                fixed.append(fact("当前穿着",look,look,mode="已确认"))
             else:
-                fixed.append("我还没确认换好了。")
+                fixed.append(fact("换装","完成情况未知",mode="未核实"))
         elif (f.get("intent") or f.get("resume") or (f.get("pending") or {}).get("stage") in ("waiting","changing","sending")) and PHOTO_DONE.search(spoken) and not re.search(r"还没|没能|等|如果",spoken) and not (
                 (event.get_extra("dafeiyu_image_result") or {}).get("delivery")=="sent" or offer.get("stage")=="sent"):
-            fixed.append("这张照片还没确认发出去。")
+            fixed.append(fact("照片发送","缺少发送确认",mode="未核实"))
         else:
             fixed.append(part)
     if f.get("save_failed") and (LATER.search(text) or AFTER_MEAL.search(text)):
-        return "这次稍后拍照的安排还没确认下来。"
+        return fact("拍照预约","未确认后续安排",mode="未核实")
     return "".join(dict.fromkeys(fixed))

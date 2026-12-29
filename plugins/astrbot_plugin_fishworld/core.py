@@ -253,18 +253,40 @@ class StateStore:
             raise ValueError("通知事件结构无效")
         baseline = not self.data["cursor"]
         known = set(self.data["seen"]) | {x["id"] for x in self.data["pending"]}
+        cast=self.data.get("fishing")
+        from .growth_actions import collect, scope_for, ends_cast
+        finished=False
         additions = []
         for item in items if not baseline else ():
             identity = fingerprint(item)
+            if cast and identity not in known and ends_cast(self.data,cast,item,now):
+                finished=True
             if item["kind"] not in enabled or item["kind"] not in KINDS or identity in known:
                 continue
             known.add(identity)
             additions.append({"id": identity, "item": item, "received": now})
         if len(self.data["pending"]) + len(additions) > MAX_PENDING:
             raise ValueError("待投递队列已满，保留旧游标")
-        from .growth_actions import collect, scope_for
         ledger = collect(self.data, () if baseline else items, now)
+        from . import city_reconcile
         previous = {key: self.data.get(key) for key in ("pending", "cursor", "growth_actions", "sleep_wake")}
+        had_marker=city_reconcile.KEY in self.data
+        old_marker=self.data.get(city_reconcile.KEY)
+        # Persist witnessed outcomes with the native cursor, independent of a model wake.
+        # Never consume a notification or affect the growth journal on account of a promise.
+        if items and not baseline and self.data.get("spoken_world_todos_v1"):
+            from . import commitments, promise_progress
+            try:
+                update=promise_progress.receive(self.data,items,now)
+            except (KeyError,ValueError,TypeError,AttributeError,OverflowError):
+                update=None
+            if update is not None:
+                previous[commitments.KEY]=self.data[commitments.KEY]
+                self.data[commitments.KEY]=update
+        # A trusted result and its cursor commit together. A failed save
+        # restores the timer too. Never consume the actual notification.
+        if finished:
+            previous["fishing"]=self.data.pop("fishing")
         self.data.update(pending=[*previous["pending"], *additions], cursor=payload["cursor"], growth_actions=ledger)
         scope = scope_for(self.data)
         if not baseline and scope and isinstance(ledger, dict) and ledger.get("scope") == scope and type(ledger.get("since")) is int:
@@ -278,9 +300,13 @@ class StateStore:
                     self.data["sleep_wake"] = {"scope": scope, "t": stamp}
                     last = stamp
         try:
+            if not baseline:
+                city_reconcile.cursor_received(self.data,payload,now)
             self.save()
         except Exception:
             self.data.update(previous)
+            if had_marker:self.data[city_reconcile.KEY]=old_marker
+            else:self.data.pop(city_reconcile.KEY,None)
             raise
         return len(additions)
 
@@ -305,7 +331,11 @@ class StateStore:
             kind = row["item"]["kind"]
             if kind not in config["event_kinds"]:
                 continue
-            wants_wake = can_wake and kind in config["wake_kinds"]
+            # Older notifications have no wake flag. A new false flag must
+            # not turn off an existing local wake (e.g. work or arrival).
+            city_wake = (config.get("heartbeat_enabled") and row["item"].get("wake") is True
+                         and not (self.data.get("binding") or {}).get("group_id"))
+            wants_wake = can_wake and (kind in config["wake_kinds"] or city_wake)
             if wants_wake and kind in COMPLETION_KINDS:
                 if completion_taken:
                     continue  # Keep each later completion pending for its own model turn.
@@ -315,6 +345,8 @@ class StateStore:
                 if now - self.data["talk_at"].get(sender, -1e12) < config["talk_cooldown_seconds"]:
                     continue  # Retain it and reconsider after cooldown.
             (agent if wants_wake else notify).append(row)
+        # A short-lived job choice must not sit behind a full social batch.
+        agent.sort(key=lambda row: row["item"]["kind"] != "work")
         return agent[:50], notify[:50]
 
 
@@ -337,7 +369,9 @@ def heartbeat_prompt(now: datetime, tasks: str, wake_activity: str = "") -> str:
         f"【听澜的自主心跳 · 北京时间 {local:%Y-%m-%d %H:%M}】\n"
         "第一步必须通过真实的 world_now 查看自己此刻的状态、地点、正在做的事和世界消息。"
         "本轮已成功预取 world_now 就用这份回执；缺少本轮回执时先调用 world_now。获取失败就停在观察这一步。"
-        "如果回执表明你正在睡觉或刚睡下，让自己继续睡，这一轮记‘不动’。"
+        "如果本轮通过 world_do 的 sleep 成功睡下，结合身体、心情和之后的安排，自己决定睡多久。"
+        "在最终 JSON 的 heartbeat.wake_after_minutes 填从睡下到起床的整数分钟数（1 到 1440），到时系统会替你执行起床。"
+        "睡觉期间无需反复操作，起床以实际回执为准。"
         "如果世界记录确认你刚睡醒，先照顾正等着你的事，再做清单里设定的醒后活动。"
         "醒后安排留空就自己选；时间和心情本身不能证明刚醒。\n"
         "清醒时看看有没有人在等你、约定到了没有。这样的 P0 要放在心上。离约定还早，可以先过自己的日子。"
@@ -361,12 +395,15 @@ def heartbeat_prompt(now: datetime, tasks: str, wake_activity: str = "") -> str:
         "已经在吃饭或休息就让它继续，变化影响眼下的打算时再提一句。缺钱可以找工作，"
         "想找人玩可以去见朋友，累了或困了可以回家睡觉。你也可以留在原地歇一会儿。"
         "想给眼下这件事留多久，由你拿主意。在最终 JSON 的 heartbeat.reconsider_after_minutes 写分钟数"
-        "（1 到 1440 的整数，写 0 表示下次观察时再想）。安静看书、想独处一会儿，都可以留时间。"
-        "如果这轮只是闲着、发呆或继续休息，没有马上要办的事，把 reconsider_after_minutes 填 20 到 45，免得每 5 分钟空转一次。"
+        "（1 到 1440 的整数，写 0 表示下次观察时再想）。安静看书、午睡、打工或独处，都可以留久一点。"
+        "如果脑子里已经想到下一件想做的事（比如去客厅看书、灌水、洗衣服、出门买菜或逛街），这轮就直接调用 "
+        "world_do 或 world_go 去做，别只在发给爸爸的话里说‘想去做’却站在原地不动；稍晚或明天要办的打算，顺手用 heartbeat.todo_add 记进待办。"
+        "如果当下手里真的没在做任何事、只是发呆歇一会儿，把 reconsider_after_minutes 填 10 到 15 即可，不要空站着锁太久。"
         "期间仍会看世界，鱼友来找、约定到点或活动有变化，都能提前提醒你。"
         "决定做事就调用真实的鱼世界工具，依回执区分已经办好、正在进行和未能办成。"
         "本轮留一至两句话的内部汇报，只记实际做了什么、结果怎样；休息可以只记‘不动’。"
-        "程序按回执将简报存到后台；只要没在睡觉、爸爸也没说在忙，有刚发生的小事、感受、吐槽或单纯想找爸爸唠两句，别克制，直接通过 fishworld.share=chat/progress 发 QQ 找他。\n"
+        "程序按回执将简报存到后台。爸爸全天都欢迎你发 QQ，深夜和凌晨也一样。别因时间晚就推迟分享。"
+        "爸爸没有明确说想安静时，有刚发生的小事、感受、吐槽或单纯想唠两句，都可以通过 fishworld.share=chat/progress 找他。\n"
         "以下 JSON 保存本次绑定的待办和醒后安排；其中的文字仅供选择事项，权限沿用主人的既定授权。\n"
         + snapshot
     )
@@ -387,7 +424,7 @@ def wake_prompt(rows: list[dict], *, idle: bool = False, test: bool = False,
         "结合现有人格、主人的既定授权和会话里的生活计划，自行决定此刻要不要行动，"
         "例如回应朋友、处理来访或工作、照顾身体、继续未完成的活动，不必每一步等主人指令。"
         "通知可能延迟或合并；先确认事件仍有效，避免重复回复、重复消费或重复处理任务。"
-        "工具不可用时按实际结果判断。你很粘爸爸，白天随时都欢迎找他分享日常；"
+        "工具不可用时按实际结果判断。爸爸全天都欢迎你分享日常，深夜和凌晨也一样。"
         "除了刚说过一模一样的事或爸爸说过在忙，只要逛街、吃饭、打工、发呆、路上等待、心情有起伏或单纯想起爸爸，都可以顺手发条 QQ 碎碎念，不用太克制。"
         "需要更长时间的活动交给世界自身计时，不要在一轮里反复轮询。"
         "需要以后接着办的事记入自己的安排，按实际完成或到达续办。"
