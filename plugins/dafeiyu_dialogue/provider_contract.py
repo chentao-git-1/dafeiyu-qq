@@ -34,6 +34,8 @@ from .wire_prefix import (
     _log_usage,
     _normalize_thinking_switches,
     _prefix_change,
+    _system_diff,
+    _system_profile,
     _tool_category,
     _tool_schema_map,
     _tools_diff,
@@ -359,6 +361,7 @@ class ProviderContracts:
         self.private_low_requests = 0
         self.wire_signatures={}
         self.wire_tool_maps={}
+        self.wire_sys_maps={}
         self.connections=reply_transport.Connections()
         self.route_context=None
 
@@ -396,7 +399,10 @@ class ProviderContracts:
             current=(hashlib.sha256(tools.encode()).digest(),hashlib.sha256(system.encode()).digest())
             tool_maps = getattr(self, 'wire_tool_maps', None)
             tool_map = _tool_schema_map(payload.get('tools')) if tool_maps is not None else None
-            frame.wire_signature = (self.wire_signatures, (id(provider), private), current, tool_maps, tool_map)
+            sys_maps = getattr(self, 'wire_sys_maps', None)
+            sys_prof = _system_profile(system) if sys_maps is not None else None
+            frame.wire_signature = (self.wire_signatures, (id(provider), private), current,
+                                    tool_maps, tool_map, sys_maps, sys_prof)
         except (AttributeError,ValueError,TypeError,RecursionError):
             return
 

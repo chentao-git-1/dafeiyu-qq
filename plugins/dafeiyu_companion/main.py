@@ -57,7 +57,7 @@ def social_can_notify(uid):
         return True
 
 
-@register('dafeiyu_companion','Local','QQ提醒、约定回访与有分寸的主动陪伴','0.10.30')
+@register('dafeiyu_companion','Local','QQ提醒、约定回访与有分寸的主动陪伴','0.10.31')
 class Companion(Star):
     family=FAMILY
     def __init__(self,context:Context,config=None):
@@ -226,7 +226,7 @@ class Companion(Star):
         jobs=await self.context.cron_manager.list_jobs()
         ours=[j for j in jobs if (j.payload or {}).get('dafeiyu_companion')]
         reviewer = self.initiative_engine.review_provider
-        return json_response({**(await asyncio.to_thread(self.initiative.status)),'version':'0.10.30','spontaneous_owner_only':False,
+        return json_response({**(await asyncio.to_thread(self.initiative.status)),'version':'0.10.31','spontaneous_owner_only':False,
             'initiative_session_fallback':True,
             'shared_owner_receipts':True,'alternate_topic_in_one_call':True,
             'general_initiative_owner_only':True,
@@ -464,7 +464,9 @@ class Companion(Star):
         if ((available or wallet) and event.get_extra('dafeiyu_generation_contract') and self.owner_message(event)
                 and not any(event.get_extra(k) for k in meal_intent.BLOCK)):
             event.set_extra(meal_intent.READY,available)
-            req.system_prompt += meal_intent.hint(available,wallet)
+            hint_text = meal_intent.hint(available,wallet)
+            if hint_text:
+                req.system_prompt += '\n<!-- BEGIN_DAFEIYU_MEAL_INTENT -->\n' + hint_text.lstrip('\n') + '\n<!-- END_DAFEIYU_MEAL_INTENT -->'
         if event.get_platform_name()=='aiocqhttp' and event.is_private_chat():
             clock = ('本轮北京时间：' + datetime.datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S %A')
                      + '。提醒和回访的相对日期以此为准。')

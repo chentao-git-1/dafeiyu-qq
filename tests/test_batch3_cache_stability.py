@@ -462,6 +462,94 @@ class AutoWakeSystemPrefixTests(unittest.TestCase):
         self.assertIn('<!-- END_DAFEIYU_AVATAR_POLICY -->', liv_req.system_prompt)
         self.assertIn('手记头像', page)
 
+    def test_meal_intent_and_fishing_wait_relocate_without_mutating_system_prompt(self):
+        meal = (
+            '\n<!-- BEGIN_DAFEIYU_MEAL_INTENT -->\n'
+            '【给爸爸的现实点餐】麦当劳（麦乐送到家）。\n'
+            '【你的私人零花钱】余额100.00元。\n'
+            '<!-- END_DAFEIYU_MEAL_INTENT -->'
+        )
+        fish_wait = (
+            '\n<!-- BEGIN_FISHWORLD_FISHING_WAIT -->\n'
+            '这竿还没有结束通知，系统四分钟后自动看鱼情。收到本竿结果就可以自行决定下一步。等待时可以照常聊天。\n'
+            '<!-- END_FISHWORLD_FISHING_WAIT -->'
+        )
+        baseline = self._project_wake('')
+        for extra in (meal, fish_wait, meal + fish_wait):
+            rows = self._project_wake(extra)
+            self.assertEqual(rows[0]['content'], baseline[0]['content'])
+        full = self._project_wake(meal + fish_wait)
+        self.assertIn('【给爸爸的现实点餐】', full[3]['content'])
+        self.assertIn('这竿还没有结束通知', full[3]['content'])
+
+        # Private chat with cache_window also relocates DAFEIU_MEAL_INTENT cleanly.
+        nonce = 'f' * 32
+        packet = dict(identity={'actor': '11'}, character={'name': '合成'},
+                      current_human_source={'text': '今天吃什么'}, memory=[])
+        base = '固定角色' + (
+            f'\n<!-- BEGIN_DAFEIYU_DIALOGUE_V2 -->\n{DATA_POLICY}{cache.DIALOGUE_DATA}'
+            f'{json.dumps(packet, ensure_ascii=False)}\n<!-- END_DAFEIYU_DIALOGUE_V2 -->'
+        )
+        sys_plain = request_contract(base, {}, True, nonce, owner_bubbles=True) + '\n固定规则'
+        sys_meal = request_contract(base, {}, True, nonce, owner_bubbles=True) + meal + '\n固定规则'
+        m_plain = [dict(role='system', content=sys_plain), dict(role='user', content='今天吃什么')]
+        m_meal = [dict(role='system', content=sys_meal), dict(role='user', content='今天吃什么')]
+        cache.project_turn_data(m_plain, pc.MARKER, private_chat=True, private_input=('今天吃什么', None), cache_window=True)
+        cache.project_turn_data(m_meal, pc.MARKER, private_chat=True, private_input=('今天吃什么', None), cache_window=True)
+        self.assertEqual(m_plain[0]['content'], m_meal[0]['content'])
+        self.assertIn('【你的私人零花钱】', m_meal[1]['content'])
+
+    def test_sanitized_system_diff_reports_section_and_offset_without_leaking_text(self):
+        secret = '绝密私聊原话123456'
+        s1 = 'A' * 2048 + '\n<!-- BEGIN_DAFEIYU_LIFE_OVERVIEW -->\n头\n<!-- END_DAFEIYU_LIFE_OVERVIEW -->'
+        s2 = s1 + f'\n<!-- BEGIN_FISHWORLD_SPOKEN_TODOS -->\n{secret}\n<!-- END_FISHWORLD_SPOKEN_TODOS -->'
+        s3 = 'A' * 2048 + f'\n{secret}\n' + s1[2048:]
+        p1, p2, p3 = wire_prefix._system_profile(s1), wire_prefix._system_profile(s2), wire_prefix._system_profile(s3)
+        diff_sec = wire_prefix._system_diff(p2, p1)
+        self.assertIn('sec:+FISHWORLD_SPOKEN_TODOS', diff_sec)
+        self.assertIn('at:2k/', diff_sec)
+        self.assertNotIn(secret, diff_sec)
+        diff_bare = wire_prefix._system_diff(p3, p1)
+        self.assertIn('bare', diff_bare)
+        self.assertIn('at:2k/', diff_bare)
+        self.assertNotIn(secret, diff_bare)
+
+
+class WakeIsolationHookTests(unittest.IsolatedAsyncioTestCase):
+    async def test_draw_and_own_space_skip_user_intent_on_world_wake(self):
+        from data.plugins.astrbot_plugin_dafeiyu_draw import main as draw_mod
+        from data.plugins.astrbot_plugin_qzone.core.own_space import OwnSpace
+
+        # DafeiyuDraw.prepare_drawing skips TECHNICAL_ERROR_QUERY and _intent on world wakes.
+        drawer = draw_mod.DafeiyuDraw.__new__(draw_mod.DafeiyuDraw)
+        drawer._allowed = lambda _e: True
+        drawer.works = None
+        called_intent = []
+        drawer._intent = lambda _e: called_intent.append(True) or {'mode': 'new'}
+        drawer._error_context = lambda: NS(get=lambda _e: {'status': 500})
+        extra = {'fishworld_wake_id': 'wake-1'}
+        ev = NS(
+            unified_msg_origin=ORIGIN,
+            message_str='给我拍一张自拍，刚才画图报错怎么回事',
+            get_sender_id=lambda: '11',
+            get_messages=lambda: [],
+            get_extra=extra.get,
+            set_extra=extra.__setitem__,
+        )
+        req = NS(system_prompt='base', func_tool=ToolSet(tools=[]))
+        await drawer.prepare_drawing(ev, req)
+        self.assertEqual(called_intent, [])
+        self.assertIn('【由AI判断是否生图】', req.system_prompt)
+        self.assertNotIn('【可能的生图表达】', req.system_prompt)
+        self.assertNotIn('最近一次画图错误', req.system_prompt)
+
+        # OwnSpace.prepare skips world wakes cleanly without checking/reading Qzone.
+        space = OwnSpace.__new__(OwnSpace)
+        space.allowed = lambda _e: (_ for _ in ()).throw(AssertionError('should not run on wake'))
+        space_req = NS(system_prompt='base')
+        await space.prepare(ev, space_req)
+        self.assertEqual(space_req.system_prompt, 'base')
+
 
 if __name__ == '__main__':
     unittest.main()

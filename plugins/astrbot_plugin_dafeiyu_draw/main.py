@@ -394,7 +394,7 @@ class DafeiyuDraw(Star):
         event.set_extra('dafeiyu_image_catalog',catalog)
         request.system_prompt+='\n【本会话可用图片】'+json.dumps(catalog,ensure_ascii=False).replace('<','\\u003c')
         request.system_prompt+='\n再发、补发同一图片用dafeiyu_draw的action=resend和已有图片编号，不重新生成。基于原图或保持同一人物修改时用reference传真实图片编号；可用当前附件、引用图片、已有作品或已保存参考。本人明确认可图片作为后续参照时用dafeiyu_image_reference保存，单纯看图不用保存。二次元风格与story_photo照片叙事可以同时成立。'
-        if TECHNICAL_ERROR_QUERY.search(event.message_str or ''):
+        if not event.get_extra("fishworld_wake_id") and TECHNICAL_ERROR_QUERY.search(event.message_str or ''):
             error=self._error_context().get(event)
             if error:
                 request.system_prompt+='\n【本会话最近一次画图错误的安全详情】'+json.dumps(error,ensure_ascii=False)+'。这是此前错误的状态码和阶段，不是当前新请求的结果；上游具体原因未知就说未知。技术追问不等于重新画图，不因此重试。'
@@ -414,6 +414,8 @@ class DafeiyuDraw(Star):
                 "不再调用、不说工具没响应，也不承诺等下自动重画；新的重画要等用户新要求。"
                 "只有图片真实发送成功才说已发图。"+PHOTO_POLICY
             )
+        if event.get_extra("fishworld_wake_id"):
+            return
         intent = self._intent(event)
         if intent["mode"] not in ("new", "continue"):
             return

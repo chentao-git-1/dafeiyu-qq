@@ -75,6 +75,54 @@ def _tools_diff(current, previous):
     return ','.join(parts)
 
 
+_SYS_SECTION_RE = re.compile(r'<!-- BEGIN_([A-Z0-9_]{2,40}) -->(.*?)<!-- END_\1 -->', re.S)
+_MEME_SECTION_RE = re.compile(r'<!-- meme_manager_prompt:start -->(.*?)<!-- meme_manager_prompt:end -->', re.S)
+
+
+def _system_profile(system):
+    """Sanitized structural digest of system_prompt (length, 1KB chunk hashes, marker tag hashes).
+
+    Never retains raw prompt text, chat content, or identifiers outside uppercase marker tags.
+    """
+    if not isinstance(system, str):
+        return None
+    chunks = tuple(hashlib.sha256(system[i:i + 1024].encode()).digest()
+                   for i in range(0, len(system), 1024))
+    sections = {}
+    for m in _SYS_SECTION_RE.finditer(system):
+        name = m.group(1)
+        sections[name] = hashlib.sha256(m.group(0).encode()).digest()
+    meme = _MEME_SECTION_RE.search(system)
+    if meme:
+        sections['MEME_MENU'] = hashlib.sha256(meme.group(0).encode()).digest()
+    return (len(system), chunks, sections)
+
+
+def _system_diff(current, previous):
+    """Format a privacy-safe structural diff between two _system_profile snapshots."""
+    if not current or not previous:
+        return ''
+    cur_len, cur_chunks, cur_sec = current
+    prev_len, prev_chunks, prev_sec = previous
+    delta = cur_len - prev_len
+    first_kb = next((i for i, (a, b) in enumerate(zip(cur_chunks, prev_chunks)) if a != b),
+                    min(len(cur_chunks), len(prev_chunks)))
+    total_kb = max(1, (max(cur_len, prev_len) + 1023) // 1024)
+    parts = [f'd:{delta:+d}', f'at:{first_kb}k/{total_kb}k']
+    added = sorted(cur_sec.keys() - prev_sec.keys())
+    removed = sorted(prev_sec.keys() - cur_sec.keys())
+    modified = sorted(k for k in (cur_sec.keys() & prev_sec.keys()) if cur_sec[k] != prev_sec[k])
+    sec_tags = [*('+' + k for k in added), *('-' + k for k in removed), *('~' + k for k in modified)]
+    if sec_tags:
+        shown = sec_tags[:4]
+        if len(sec_tags) > 4:
+            shown.append(f'+{len(sec_tags) - 4}more')
+        parts.append('sec:' + ','.join(shown))
+    else:
+        parts.append('bare')
+    return ';'.join(parts)
+
+
 def _log_usage(result, nonce, started, scope, *, repair=False, window=None, prefix=None):
     usage = getattr(result, 'usage', None)
     if not nonce or not usage or usage.input <= 0:
@@ -127,8 +175,11 @@ def _log_usage(result, nonce, started, scope, *, repair=False, window=None, pref
         signatures, lane, current = stamp[:3]
         tool_maps = stamp[3] if len(stamp) > 3 else None
         cur_tools = stamp[4] if len(stamp) > 4 else None
+        sys_maps = stamp[5] if len(stamp) > 5 else None
+        cur_sys = stamp[6] if len(stamp) > 6 else None
         previous = getattr(window, '_last_wire_signature', None)
         prev_tools = getattr(window, '_last_wire_tools', None)
+        prev_sys = getattr(window, '_last_wire_sys', None)
         if previous is not None:
             change = 'route' if previous[0] != lane else _prefix_change(current, previous[1])
             counts += ' step_change=' + change
@@ -136,6 +187,10 @@ def _log_usage(result, nonce, started, scope, *, repair=False, window=None, pref
                 diff = _tools_diff(cur_tools, prev_tools)
                 if diff:
                     counts += ' tools_diff=' + diff
+            if change in ('system', 'both') and cur_sys is not None and prev_sys is not None:
+                sdiff = _system_diff(cur_sys, prev_sys)
+                if sdiff:
+                    counts += ' sys_diff=' + sdiff
         elif not (prefix.repair or prefix.closing):
             change = _prefix_change(current, signatures.get(lane))
             counts += ' prefix_change=' + change
@@ -143,12 +198,20 @@ def _log_usage(result, nonce, started, scope, *, repair=False, window=None, pref
                 diff = _tools_diff(cur_tools, tool_maps.get(lane))
                 if diff:
                     counts += ' tools_diff=' + diff
+            if change in ('system', 'both') and sys_maps is not None and cur_sys is not None:
+                sdiff = _system_diff(cur_sys, sys_maps.get(lane))
+                if sdiff:
+                    counts += ' sys_diff=' + sdiff
             signatures[lane] = current
             if tool_maps is not None and cur_tools is not None:
                 tool_maps[lane] = cur_tools
+            if sys_maps is not None and cur_sys is not None:
+                sys_maps[lane] = cur_sys
         window._last_wire_signature = (lane, current)
         if cur_tools is not None:
             window._last_wire_tools = cur_tools
+        if cur_sys is not None:
+            window._last_wire_sys = cur_sys
     logger.info(
         '[cache-round] turn=%s input=%d hit=%d miss=%d elapsed_ms=%d tool_calls=%d scope=%s repair=%d%s',
         hashlib.sha256(nonce.encode()).hexdigest()[:12],

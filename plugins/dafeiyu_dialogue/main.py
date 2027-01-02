@@ -67,7 +67,7 @@ from . import owner_context
 from dafeiyu.initiative import continuity
 
 
-@register('dafeiyu_dialogue', 'Local', '自主表达、真实相处记忆与送达后学习', '0.11.105')
+@register('dafeiyu_dialogue', 'Local', '自主表达、真实相处记忆与送达后学习', '0.11.106')
 class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicSharing, RelationshipContext, Star):
     optional_world_share=True
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -1257,4 +1257,4 @@ class Dialogue(GrowthLifecycle, EvidenceContext, GenerationWorkflow, PublicShari
         return await dialogue_tools.personality(self, event, action=action)
 
     async def status(self):
-        return await dialogue_tools.status(self, version='0.11.105')
+        return await dialogue_tools.status(self, version='0.11.106')

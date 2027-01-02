@@ -293,7 +293,7 @@ class MemorySystemPlugin(Star):
                 if pack:
                     req.system_prompt = f"{req.system_prompt}\n\n{pack}".strip()
                     logger.debug("[记忆系统] 已注入记忆包 (%d chars)", len(pack))
-            if event.get_platform_name() == 'aiocqhttp' and event.is_private_chat():
+            if event.get_platform_name() == 'aiocqhttp' and event.is_private_chat() and not event.get_extra('fishworld_wake_id'):
                 pending = await self.db.pending_conflicts(user_id, notify=True)
                 if pending:
                     old = await self.db.get(pending[0]['old_id'])

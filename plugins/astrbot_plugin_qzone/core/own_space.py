@@ -192,6 +192,7 @@ class OwnSpace:
         else:parts.append('这只是能确认的部分，不能当成完整的叔叔阿姨名单。')
         result.chain=[Plain(''.join(parts))]+[p for p in result.chain if not isinstance(p,Plain)]
     async def prepare(self,event,req):
+        if event.get_extra('fishworld_wake_id'):return
         try:self.allowed(event)
         except ValueError:return
         text=str(event.message_str or '')

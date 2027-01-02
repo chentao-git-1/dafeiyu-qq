@@ -150,7 +150,11 @@ class Fishing:
         now = time.time()
         cast = current(state, scope, now)
         if cast and now < cast["at"] + LIMIT:
-            hint = "\n这竿还没有结束通知，系统四分钟后自动看鱼情。收到本竿结果就可以自行决定下一步。等待时可以照常聊天。"
+            hint = (
+                "\n<!-- BEGIN_FISHWORLD_FISHING_WAIT -->\n"
+                "这竿还没有结束通知，系统四分钟后自动看鱼情。收到本竿结果就可以自行决定下一步。等待时可以照常聊天。"
+                "\n<!-- END_FISHWORLD_FISHING_WAIT -->"
+            )
         else:
             try:
                 hint = self._reference(event,state,scope,now)
