@@ -3,9 +3,11 @@ import hashlib
 import re
 from pathlib import Path
 
+from dafeiyu.life.peer_looks import GARMENT
 from dafeiyu.media.drawing import framing
 from dafeiyu.media.drawing.canvas import LANDSCAPE, PORTRAIT, SQUARE, _preferences, output_size
 from dafeiyu.media.drawing.drawing import DrawingError
+from dafeiyu.media.drawing.intent import latest_brief
 
 
 FACE_SHEET = "tinglan-face.jpg"
@@ -53,7 +55,7 @@ BOILERPLATE_PALETTE = re.compile(r"蓝白配色(?:、|的)?|、蓝白配色")
 FULL_BODY_CUE = re.compile(r"全身|从头到脚|腿和脚|鞋底|短靴|站姿全身|全身照|双腿|鲸尾|尾巴")
 GROUP_SHOT_CUE = re.compile(r"合影|合照|双人|两人|两位|一起走|并肩|同框")
 VIEW_PATTERNS = (
-    ("wink", re.compile(r"眨眼|单眼眨|俏皮眨|wink", re.I)),
+    ("wink", re.compile(r"眨(?:个|一下)?眼|单眼眨|俏皮眨|wink", re.I)),
     ("profile", re.compile(r"侧脸|侧颜|侧影|侧过脸")),
     ("smile", re.compile(r"微笑|眉眼弯弯|笑着看|对着镜头笑|笑意|灿烂.{0,3}笑|歪头.{0,4}笑|松快笑")),
     ("front", re.compile(r"正脸|正面照|证件照|正对着镜头|头像")),
@@ -102,6 +104,140 @@ PHOTO_ONLY = re.compile(r"(?:(?:我想|想|让我|给我|我|请|再|也|就|来
                         r"(?:看(?:看|一下|一眼)(?:你|听澜)?(?:那边|现在的样子|的样子|在干嘛|在做什么)?|"
                         r"(?:发|拍|来)(?:一)?张(?:你的|听澜的)?(?:照片|图|生活照))"
                         r"[吧呀啊哦呢嘛呗啦哈~～\s]*")
+OPEN_ANGLE = re.compile(r"(?:再?换(?:一?[个种下])?|另(?:一?[个种])?|不同的?)(?:角度|机位|视角|构图)")
+SAME_SHOT = re.compile(r"原样复刻|照(?:着)?上一张|其[他余]不变|(?:沿用|保持|保留|同一)(?:原来[的]?|上一张的?|原图的?)?(?:背景|场景|地点|构图)")
+CAMERA_ONLY = re.compile(r"(?:陈?听澜|我自己|你)(?:本人)?(?:只负责拍|负责拍摄|掌镜|在镜头[后外]|不[出入]镜)")
+SELF_IN_FRAME = re.compile(
+    r"(?:陈?听澜|我自己|你)(?:本人)?(?:也|一起|同时)?(?:和|与|跟|出镜|入镜|同框|[坐站躺睡蜷靠倚]|穿着|的?背影|的?倒影|"
+    r"在(?:画面|镜头前|镜中|镜子里|[他她]?身[边旁]|一旁|旁边|左边|右边))"
+    r"|(?:和|与|跟)(?:陈?听澜|我自己|你)(?!的?家)|你们(?:俩|两人)|自拍"
+    r"|(?:陈?听澜|我自己|你)(?:自己|本人)?的?(?:单人照|独照)|只[拍画](?:陈?听澜|你)(?:自己|本人)?$"
+    r"|(?:镜中|镜子里|镜面上|倒影里|画面[中里])(?:也|还|清楚地?)?(?:有|映出|出现|能看到|能看见|照出)?(?:陈?听澜|我自己|你)")
+_SITTER = r"([\w·/-]{1,12}?(?:#\d{1,12})?)"
+_SOLO = re.compile(
+    rf"(?:(?:陈?听澜|你)?(?:给|为|帮|替){_SITTER}拍(?:一?张|个)?(?:单人照|独照|单人肖像|肖像)"
+    rf"|(?:[拍画](?:一?张)?)?{_SITTER}的?(?:单人照|独照|单人肖像|单人中景))(?:吧|呀)?$"
+    rf"|{_SITTER}(?:一个人|独自)(?!的)")
+# Stop before the wearing action, but not in “只拍小湾试穿的衣服” (an object).
+_ONLY = re.compile(rf"(?:只|单独|单)[拍画]{_SITTER}"
+                   r"(?=的|今天|现在|此刻|一个人|独自|站在|坐在|穿着|穿的|(?P<try_on>[试借]穿)(?!过?的)|$)")
+_PERSON = re.compile(r"(?:(?:鱼友|同伴|朋友|居民)[\w·/-]{1,12}|[小阿老][\u3400-\u9fff])(?:吧|呀)?")
+_SINGLE_FRAME = re.compile(r"^\s*单人(?:中景|近景|远景|特写|镜头|构图|入镜|出镜|$)")
+_SOLE_ACTOR = re.compile(rf"{_SITTER}(?=在|正|坐|站|躺|睡|蜷|靠|走|看|读|穿)")
+_NOT_SITTER = re.compile(r"听澜|自己|[你我]|^[他她它]|^在|自拍|背影|侧脸|正脸|正面|全身|半身|特写|近景|远景|"
+                         r"衣服|穿搭|手[部上里套]|腿|脚|一张|照片|风景|空镜|不要|别|不用|取消|避免")
+_OLD_PHOTO = re.compile(r"墙上|相框|相册|照片里|挂着|挂在|(?:拿着|捧着|翻看|展示).*(?:独照|单人照|肖像)")
+_NOT_SOLO = re.compile(r"(?:不要|不想|别|不用|不必|避免|取消|不是|不再|不(?![出入]镜|露脸))"
+                       r"(?:只[拍画]|单独[拍画]|[^，。；！？\n]{0,20}(?:独照|单人照|掌镜))")
+RESTYLED = re.compile(r"假发|染发|染成|换发色|改发色|改变发色|换发型|变装|扮演|变身|想象|梦里|回忆|复刻|原图造型")
+CHANGE_EXPRESSION = re.compile(r"(?:换(?:一?[个种])?|另一?[个种])(?:表情|神态)")
+EXPRESSIONS = (
+    ("wink", re.compile(r"俏皮地?眨(?:个|一下)?眼|眨(?:个|一下)?眼|wink", re.I)),
+    ("smile", re.compile(r"微笑|轻笑|笑一下|笑一笑|笑起来|笑容|笑(?=了?$)")),
+)
+DECLINE_EXPRESSION = re.compile(r"(?:别|不要|不想|不用|不必|避免|收起|不)(?:再|一直|继续|总是)?(?:对着镜头|看镜头)?$")
+
+
+def keep_previous_scene(request):
+    return specifically_requested(request, SAME_SHOT)
+
+
+def shot_subject(description):
+    """The automatic wardrobe header describes the camera owner even if she is off screen."""
+    brief = current_frame(description)
+    if brief.startswith("陈听澜此刻的生活照。"):
+        return brief.partition("动作与场景：")[2]
+    return brief
+
+
+def requested_group_frame(draft, request):
+    """A direct group request overrides a stale stand-alone solo direction, not a framed photo."""
+    if not specifically_requested(request, GROUP_SHOT_CUE):
+        return draft
+
+    def align(match):
+        clause = match[1].strip()
+        solo = _SOLO.fullmatch(clause)
+        if not solo or _OLD_PHOTO.search(clause) or _NOT_SOLO.search(clause):
+            return match[0]
+        sitter = solo[1] or solo[2]
+        if not sitter or _NOT_SITTER.search(sitter):
+            return match[0]
+        return sitter + "参与合影" + match[2]
+
+    return SHOT_CLAUSE.sub(align, draft)
+
+
+def photographer_only(description, request=""):
+    """A named sitter can be the sole subject. A hidden face alone is insufficient."""
+    sources = (shot_subject(description), request or "")
+    if any(_NOT_SOLO.search(text) or specifically_requested(text, SELF_IN_FRAME) for text in sources):
+        return False
+    if any(specifically_requested(text, CAMERA_ONLY) for text in sources):
+        return True
+    if any(specifically_requested(text, GROUP_SHOT_CUE) for text in sources):
+        return False
+    single = any(specifically_requested(text, _SINGLE_FRAME) for text in sources)
+    for text in sources:
+        for clause, _ in SHOT_CLAUSE.findall(text):
+            if _OLD_PHOTO.search(clause):
+                continue
+            clause = clause.strip().removeprefix("请")
+            match = (single and _SOLE_ACTOR.match(clause)) or _SOLO.match(clause)
+            if match:
+                sitter = next(value for value in match.groups() if value)
+                if not _NOT_SITTER.search(sitter):
+                    return True
+            # “只拍” also introduces objects. Require a tag, a personal address or
+            # evidence of a sitter in the brief before dropping the owner's look.
+            if only := _ONLY.match(clause):
+                name = only[1]
+                if _NOT_SITTER.search(name) or ("#" not in name and GARMENT.search(name)):
+                    continue
+                if ("#" in name or _PERSON.fullmatch(name)
+                        or re.search(re.escape(name) + r"(?:#\d|本人|一个人|正穿|坐|站|睡|蜷|入镜|出镜)", sources[0])
+                        or (only["try_on"] and re.search(re.escape(name) + r"(?:穿着|穿上|[试借]穿)", sources[0]))):
+                    return True
+    return False
+
+
+def usual_identity(request, subject):
+    """Use the same character notes as the renderer, unless the scene calls for a different look."""
+    return not (RESTYLED.search(request + "\n" + subject) or specifically_requested(request, OTHER_STYLE))
+
+
+def expression_choices(request):
+    """Only explicit directions about the two available expression references."""
+    choices = {}
+    for clause, _ in SHOT_CLAUSE.findall(request):
+        for name, pattern in EXPRESSIONS:
+            for match in pattern.finditer(clause):
+                rejected = bool(DECLINE_EXPRESSION.search(clause[:match.start()]))
+                if rejected or match[0] != "笑":
+                    choices[name] = not rejected
+    return choices
+
+
+def proposed_expressions(description):
+    brief = current_frame(description)
+    if GROUP_SHOT_CUE.search(brief) or photographer_only(brief):
+        return ()
+    return tuple(name for name, selected in expression_choices(brief).items() if selected)
+
+
+def expression_frame(description, request, previous=()):
+    """Drop a conflicting stock expression, not the action or another person's expression."""
+    prior, marker, current = description.rpartition("\n本轮完整画面描述：")
+    if GROUP_SHOT_CUE.search(current) or GROUP_SHOT_CUE.search(request):
+        return description
+    choices = expression_choices(request)
+    vary = specifically_requested(request, CHANGE_EXPRESSION)
+    for name, pattern in EXPRESSIONS:
+        if choices.get(name) is False or (vary and name not in choices and name in previous):
+            stock = re.compile(r"(?:(?:陈)?听澜|她)?(?:正|在|轻轻|对着镜头|看向镜头|向镜头)?(?:"
+                               + pattern.pattern + r")", pattern.flags)
+            current = SHOT_CLAUSE.sub(lambda m: "" if stock.fullmatch(m[1].strip()) else m[0], current)
+    return prior + marker + current if current.strip() else description
 
 
 def framing_line(presentation, size, visible, view, scene):
@@ -178,10 +314,10 @@ def choose_view(previous: str, scene: str) -> str:
 
 
 def free_view(scene: str, request: str, pose: str) -> bool:
-    if requested_direction(request, pose) or SHOT_REQUEST.search(request):
+    if requested_direction(request, pose) or SHOT_REQUEST.search(OPEN_ANGLE.sub("", request)) or keep_previous_scene(request):
         return False
-    current = scene.rpartition("\n本轮完整画面描述：")[-1]
-    if current != scene and not re.search(r"再拍|再来一张|换.{0,3}(?:角度|机位)", request):
+    current = current_frame(scene)
+    if current != scene and not (re.search(r"再拍|再来一张", request) or OPEN_ANGLE.search(request)):
         return False
     # A generic camera greeting removed from the actual shot cannot dictate its framing.
     current = re.sub(r"(?:真实感|日常|随手)自拍|(?:側|侧)身举着手机自拍", "", current)
@@ -249,7 +385,7 @@ def requested_direction(request: str, quote: str) -> str:
     quote = quote.strip() if isinstance(quote, str) else ""
     parts = [words.strip() for words, _ in SHOT_CLAUSE.findall(quote)]
     if (len(quote) > 160 or quote not in request or
-            all(PHOTO_ONLY.fullmatch(words) or words in {"没事", "没事儿", "嗯", "好呀"} for words in parts)):
+            all(PHOTO_ONLY.fullmatch(words) or OPEN_ANGLE.fullmatch(words) or words in {"没事", "没事儿", "嗯", "好呀"} for words in parts)):
         quote = ""
     for words, _ in SHOT_CLAUSE.findall(request):
         words = words.strip()
@@ -264,7 +400,7 @@ def requested_direction(request: str, quote: str) -> str:
 def candid_scene(description: str, request: str, selfie: bool) -> str:
     """Remove stand-alone camera greetings added by the planner, preserving the actual scene."""
     prior, marker, current = description.rpartition("\n本轮完整画面描述：")
-    has_verified_outfit = "听澜的实际穿着是" in description
+    has_verified_outfit = "听澜的实际穿着是" in current
     remove_phone = not PHONE_IN_FRAME.search(request) and (
         any(
             SELFIE_ACTION.fullmatch(words.strip())
@@ -327,38 +463,55 @@ def candid_scene(description: str, request: str, selfie: bool) -> str:
     return prior + marker + SHOT_CLAUSE.sub(keep_scene, current).rstrip("，, ")
 
 
-def select_view_reference(face_sheet: Path, description: str, request: str = "") -> Path | None:
+def select_view_reference(face_sheet: Path, description: str, request: str = "", view: str = "") -> Path | None:
     """Pick a close-up view reference only when expression/angle explicitly matches."""
     views_dir = face_sheet.parent / "views"
     if not views_dir.is_dir():
         return None
-    combined = f"{request}\n{current_frame(description)}"
-    if FULL_BODY_CUE.search(combined) or GROUP_SHOT_CUE.search(combined):
+    brief = current_frame(description)
+    if any(specifically_requested(text, pattern) for text in (request, brief)
+           for pattern in (FULL_BODY_CUE, GROUP_SHOT_CUE)):
         return None
+    # A directed angle beats an incidental expression. A rejected pose cannot come back from the draft.
+    directed = []
+    inferred = []
+    expressions = expression_choices(request)
     for name, pattern in VIEW_PATTERNS:
-        if pattern.search(combined):
-            candidate = views_dir / f"{name}.jpg"
-            if candidate.is_file():
-                return candidate
+        if name in expressions:
+            if expressions[name]:
+                directed.append(name)
+            continue
+        if pattern.search(request):
+            if specifically_requested(request, pattern):
+                directed.append(name)
+        elif specifically_requested(brief, pattern):
+            inferred.append(name)
+    if view == VIEWS[1] and not inferred and not re.search(r"侧脸|侧颜|侧面|正脸|正面", request):
+        inferred.insert(0, "profile")
+    for name in directed or inferred:
+        candidate = views_dir / f"{name}.jpg"
+        if candidate.is_file():
+            return candidate
     return None
 
 
 def current_frame(description: str) -> str:
-    brief = description.partition("以这些听澜自己的作品为灵感：")[0]
-    for marker in ("\n爸爸指定的画面要求：", "\n本轮完整画面描述："):
-        _, found, current = brief.rpartition(marker)
-        if found and current.strip():
-            brief = current
-    return brief
+    brief = latest_brief(description).partition("以这些听澜自己的作品为灵感：")[0]
+    _, marker, current = brief.rpartition("\n爸爸指定的画面要求：")
+    return current if marker and current.strip() else brief
 
 
 def face_in_frame(description: str, shows_face: bool | None, portrait: bool, request: str, *, private_photo=False) -> bool:
     if private_photo and shows_face is not False:
         brief = current_frame(description)
+        if photographer_only(brief, request):
+            return False
         if specifically_requested(request, SCENE_ONLY) or re.search(r"(?:别拍|不要拍)(?:你|听澜)的脸", request):
             return False
+        if specifically_requested(brief, OWN_REFLECTION):
+            return True
         if specifically_requested(brief, OWN_BACK):
-            return specifically_requested(brief, OWN_REFLECTION)
+            return False
         if re.search(r"听澜(?:本人)?(?:不[出入]镜|在镜头外)|只拍(?:听澜的)?背影|画面(?:里|中)?无人|纯风景|空镜头", brief):
             return False
     if type(shows_face) is bool:
@@ -375,7 +528,7 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
                shows_face: bool | None = None, portrait: bool = False, chat_request: str | None = None,
                requested_pose: str = "", reference_request: str = "",
                use_character_reference: bool = False, use_view_references: bool = False,
-               collage: bool = False) -> tuple[str, Path | None]:
+               collage: bool = False, selected_reference: bytes | None = None, view: str = "") -> tuple[str, Path | bytes | None]:
     """Attach an identity image only to a picture that includes Tinglan's face."""
     framing.image_facts(presentation)
     source = chat_request if chat_request is not None else reference_request
@@ -407,7 +560,7 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
         description += "\n本张取景：" + direction
 
     if presentation == "artwork" and not shows_face:
-        return description, None
+        return description, selected_reference
     style = ""
     scenery = None
     if presentation == "story_photo":
@@ -421,14 +574,19 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
             current = description.rpartition("\n本轮完整画面描述：")[-1]
             if SEATED_WINDOW.search(current) and not SPECIAL_SEAT.search(current + source):
                 style += PASSENGER_SEAT
-        elif reference_choice is not False and not custom_style:
+        elif selected_reference is None and reference_choice is not False and not custom_style:
             guide = face_sheet.parent / "film" / "scenery.jpg"
             if guide.is_file():
                 scenery = guide
                 style += FILM_SCENERY
+    if selected_reference is not None:
+        if presentation == "artwork":
+            return description, selected_reference
+        return (style + "本次指定的参考图按要求用于对应人物或景物。各人保留自己的特征，"
+                "未指定沿用的衣饰、地点与动作按本次画面。\n本次画面要求：" + description), selected_reference
     if shows_face:
         if match_face or prefer_reference or (presentation == "artwork" and not use_character_reference and reference_choice is None):
-            view_ref = select_view_reference(face_sheet, description, source) if use_view_references else None
+            view_ref = select_view_reference(face_sheet, description, source, view) if use_view_references else None
             reference = view_ref or (face_sheet if face_sheet.is_file() else None)
             if reference is None and use_character_reference and framing.STORY_REFERENCE and framing.STORY_REFERENCE.is_file():
                 reference = framing.STORY_REFERENCE
@@ -449,7 +607,7 @@ def photo_input(description: str, presentation: str, face_sheet: Path, *,
                                 "合影中只有听澜使用这组五官。"
                                 "只在听澜露脸的画面使用这些特征。其他人物保留各自的外貌，空镜与背影按场景要求。"
                                 "让本次画面决定姿势、视线、表情、服装、光照、背景与构图。")
-                if "衣着细节留在画面外" in description:
+                if "衣着细节留在画面外" in current_frame(description):
                     # No wardrobe evidence. Do not invite a wide shot or copy clothing from the guide.
                     identity = re.sub(r"全身入镜时[^。]*。", "", identity)
                     identity += "只取面部与发丝的细节，取景下沿避开衣领。"

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 
 DEFAULT = {
@@ -96,7 +97,7 @@ class InteractionStore:
 
     @contextmanager
     def connect(self):
-        db = sqlite3.connect(str(self.path), timeout=3)
+        db = _connect_db(str(self.path), timeout=3)
         db.row_factory = sqlite3.Row
         try:
             with db:
@@ -145,6 +146,11 @@ class InteractionStore:
         if not message_id or not text or len(text) > 600 or SENSITIVE.search(text) or '```' in text:
             return
         with self.connect() as db:
+            if observed_at is not None:
+                # Reserve the writer before rechecking, or the UPSERT itself could wait.
+                db.execute('BEGIN IMMEDIATE')
+                if observed_at < privacy_time(self.path, origin):
+                    return
             db.execute('INSERT INTO replies(qq,origin,message_id,body,at) VALUES (?,?,?,?,?) ON CONFLICT(qq,origin,message_id) DO UPDATE SET body=excluded.body',
                        (str(qq), str(origin), str(message_id), text, self.clock()))
             db.execute('DELETE FROM replies WHERE at<?', (self.clock() - 7*86400,))

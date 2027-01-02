@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import threading
 import time
 
@@ -183,7 +184,7 @@ class AlbumStore:
     @contextmanager
     def db(self,write=False):
         if not self.path.is_file() or self.path.resolve()!=self.path:raise ValueError('album missing')
-        with closing(sqlite3.connect(self.path.as_uri()+('?mode=rw' if write else '?mode=ro'),uri=True,timeout=1.5))as db:
+        with closing(_connect_db(self.path.as_uri()+('?mode=rw' if write else '?mode=ro'),uri=True,timeout=1.5))as db:
             db.row_factory=sqlite3.Row
             with db:
                 if write:db.execute('BEGIN IMMEDIATE')

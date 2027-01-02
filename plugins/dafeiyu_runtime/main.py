@@ -4,6 +4,7 @@ import datetime
 import hashlib
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import sys
 import time
 from pathlib import Path
@@ -132,6 +133,8 @@ class DafeiyuRuntime(Star):
                     pacing.captured(event, result)
                 if result and getattr(result,'ticket',None) is not None:
                     try:
+                        if getattr(self,'inbox',None):
+                            self.inbox.captured(event,result)
                         if human_dm(event) and not result.ticket.resolved.is_set():
                             meta=self.context.get_registered_star('dafeiyu_dialogue')
                             warm=getattr(getattr(meta,'star_cls',None),'warm_private_followup',None)
@@ -225,6 +228,8 @@ class DafeiyuRuntime(Star):
                 None,
                 "message",
             ):
+                if raw.get("notice_type") == "friend_recall":
+                    self.inbox.withdrawn_message(raw)
                 return await original_execute(scheduler, event)
             if not prepare_voice_event(self.context, event):
                 event.cleanup_temporary_local_files()
@@ -355,7 +360,7 @@ class DafeiyuRuntime(Star):
         summary = {"unconfirmed_actions": 0, "next_runs": []}
         if not path.exists():
             return summary
-        with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        with contextlib.closing(_connect_db(path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
             tables = {
                 row[0]
                 for row in connection.execute(
@@ -400,7 +405,7 @@ class DafeiyuRuntime(Star):
                 "progress_after_seconds": self.replies.progress_after,
                 "send_timeout_seconds": self.replies.send_timeout,
                 "progress_notice_cooldown_seconds": self.replies.progress_cooldown,
-                "version": "0.4.18",
+                "version": "0.4.23",
                 "contract_outgoing_context": "chronological_history_only",
                 "outbound_history": self.outbound.status(),
                 "session_wait_diagnostics": session_lock_manager.acquire_lock is getattr(self, 'session_lock_wrapper', None),
@@ -484,7 +489,11 @@ class DafeiyuRuntime(Star):
                   'memory':'片段回忆', 'schedule':'日程', 'first_response':'首个完整响应（含工具往返）',
                   'history_bind':'历史校验', 'catalog':'记忆目录', 'index':'记忆索引',
                   'agent':'整轮处理', 'model':'模型调用', 'tools':'工具', 'vision':'图片识别',
-                  'tts':'语音合成', 'send':'发送', 'bubble_gap':'文字分段等待'}
+                  'tts':'语音合成', 'send':'发送', 'bubble_gap':'文字分段等待',
+                  'first_model':'首轮模型','next_model':'追加模型','http_headers':'等待响应头',
+                  'model_primary':'主线路','model_backup':'备用线路','status_wait':'等候状态资料',
+                  'review':'回复核验总计','grounding':'事实核对','expression':'措辞润色',
+                  'first_interim':'自主接话送达','picture_handoff':'绘图交接'}
         times = row['phases_ms']
         lines.append('、'.join('{}{:.2f}秒'.format(label, times[k] / 1000) for k, label in labels.items() if k in times))
         if row['calls'].get('model'):
@@ -625,6 +634,7 @@ class DafeiyuRuntime(Star):
         # There is no next fragment to collect. Retain observation/epoch and
         # continuation checks for this event, and ordinary QQ burst timing.
         pause = 0.0 if world_wake and world_session(event, event.unified_msg_origin) else None
+        preview = None
         if (private and not voice and event.unified_msg_origin.startswith('dafeiyu-qq:FriendMessage:')
                 and all(isinstance(part, Plain) for part in event.get_messages())):
             segments = raw.get("message")
@@ -633,8 +643,25 @@ class DafeiyuRuntime(Star):
                 if pause is not None and pause>0:
                     # Preserve unfinished sentences and the full multi-message merge window.
                     pause=min(pause,.16 if pause<=.30 else .28)
-        with phase('merge_wait', event):
-            combined = await self.flow.collect(burst_key, event, text, pause=pause)
+                # Only use an existing long merge wait. The latest arrival owns
+                # the burst. It still passes the normal conversation/ACL checks.
+                try:
+                    prior = self.flow.buckets.get(burst_key, {}).get('events', ())
+                    if pause is None or prior:
+                        meta = self.context.get_registered_star('dafeiyu_dialogue')
+                        warm = getattr(getattr(meta, 'star_cls', None), 'warm_private_merge', None)
+                        if getattr(meta, 'activated', False) and callable(warm):
+                            query = '\n'.join([*(body for body, _ in prior), text])
+                            preview = warm(event, query)
+                except Exception as error:
+                    logger.debug('Optional merge preview skipped: %s', type(error).__name__)
+        combined = None
+        try:
+            with phase('merge_wait', event):
+                combined = await self.flow.collect(burst_key, event, text, pause=pause)
+        finally:
+            if combined is None and isinstance(preview, asyncio.Task) and not preview.done():
+                preview.cancel()
         if combined is None:
             event.stop_event()
             return
@@ -681,6 +708,8 @@ class DafeiyuRuntime(Star):
             attach_action_facts(event, request)
             request._dafeiyu_voice_tones = event.get_extra(VOICE_TONES, ())
             self.replies.expect(event)
+            if getattr(self,'inbox',None):
+                self.inbox.prepare_followups(event,request)
             request_metrics(request, event)
 
     @filter.on_llm_request(priority=-1000035)

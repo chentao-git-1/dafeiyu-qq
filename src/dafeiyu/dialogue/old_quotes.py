@@ -2,9 +2,11 @@
 from contextlib import closing
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 
 from dafeiyu.memory.exchanges import SPECIAL, terms
 from dafeiyu.memory.interaction import SENSITIVE, privacy_time
+from dafeiyu.memory.quote_evidence import checked_quotes
 from dafeiyu.memory.retrieval import FILLER, TZ, rank
 from datetime import datetime
 
@@ -60,12 +62,13 @@ def private_rows(root, actor, origin, now, cutoff=0, *, verified_history=False):
         return []
     cutoff = max(cutoff, privacy_time(path, origin))
     if not verified_history:cutoff=max(now-30*86400,cutoff)
-    with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=2)) as db:
+    with closing(_connect_db(path.as_uri()+"?mode=ro",uri=True,timeout=2)) as db:
         db.row_factory = sqlite3.Row
         rows = db.execute("SELECT id,message_id,human,reply,at FROM exchanges WHERE qq=? AND origin=? "
                           "AND confirmed=1 AND message_id NOT GLOB 'fishworld_*' "
                           "AND at>? AND at<=? ORDER BY at DESC,id DESC LIMIT 500",
                           (actor, origin, cutoff, now)).fetchall()
+    rows = checked_quotes(path, rows, origin, actor=actor)
     if verified_history:
         from dafeiyu.memory.qq_transcript import archive_rows
         rows=archive_rows(path,actor,origin,rows)

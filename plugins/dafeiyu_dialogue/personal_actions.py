@@ -1,6 +1,7 @@
 """Ground private outfit and sleep decisions in the bound fish's native receipts."""
 import copy
 from dafeiyu.dialogue.free_expression import fact
+from dafeiyu.world.wardrobe import worn_item
 from datetime import datetime, timedelta
 import re
 
@@ -30,8 +31,7 @@ CHECK_PREFIX = re.compile(r"(?:(?:对了|那|听澜|你|这次|这回|那一觉|
 CLOCK = r"(?:[01]?\d|2[0-3]):[0-5]\d"
 HISTORY = re.compile(r"^(?P<clock>" + CLOCK + r")\s+(?:(?P<start>开始)[：:]\s*睡觉(?=$|[（(，,。\s])|"
                      r"(?P<end>完成|结束)[：:]\s*睡觉(?=$|[：:（(，,。\s])|(?P<wake>睡觉[：:]\s*睡了一觉))")
-OUTFIT_RECEIPT = re.compile(r"(?:好的[，,]\s*)?(?:你)?(?:(?P<changing>开始换上)|(?P<worn>换上了))"
-                            r"(?P<name>[\w·]{1,40})(?:[，,]\s*\d+\s*分钟后换好)?[。！!]?$")
+OUTFIT_START = re.compile(r"(?:好的[，,]\s*)?你?开始换上(?P<name>[\w·]{1,40})(?:[，,]\s*\d+\s*分钟后换好)?[。！!]?$")
 WORN = re.compile(r"换(?:好|完|上|过)(?:了|啦|咯)?|换了|穿上了|已经穿|穿着|穿好了|衣服换了")
 CHANGING = re.compile(r"开始换(?:上)?|正(?:在)?换|(?:已经|我|还)在换|换到一半")
 SLEEPING = re.compile(r"睡着|睡了|睡过|入睡|在睡|开始睡|(?:钻进|躺进|裹进)(?:了)?被(?:窝|子)|躺下(?:了|啦|睡)|上床(?:了|啦)")
@@ -255,12 +255,11 @@ def observe(action, name, args, report):
     if action["kind"] == "sleep" and name == "world_do" and args.get("id") == "sleep" and NATIVE_SLEEP_START.fullmatch(head):
         action.update(sleeping=True, started_now=True, wake=None)
     if action["kind"] == "outfit" and name == "world_update" and args.get("outfit"):
-        receipt = OUTFIT_RECEIPT.fullmatch(head)
-        if receipt and matches_outfit(action["target"], receipt["name"]):
-            if receipt["changing"]:
-                action["changing"] = receipt["name"]
-            else:
-                action.update(changed=receipt["name"], worn=receipt["name"], changing="")
+        start = OUTFIT_START.fullmatch(head)
+        if start and matches_outfit(action["target"], start["name"]):
+            action["changing"] = start["name"]
+        elif (worn := worn_item(head)) and matches_outfit(action["target"], worn):
+            action.update(changed=worn, worn=worn, changing="")
     elif action["kind"] == "outfit" and name == "world_now" and WORLD_TIME.fullmatch(head.partition(" · ")[0]):
         facts = now_facts(report)
         worn = facts["wardrobe"].get(facts.get("worn_id")) or facts.get("穿着")

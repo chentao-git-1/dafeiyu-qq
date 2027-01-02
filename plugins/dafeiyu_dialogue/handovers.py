@@ -9,13 +9,14 @@ from datetime import datetime
 from pathlib import Path
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 
 from astrbot.api import logger
 from dafeiyu.memory.interaction import SENSITIVE, privacy_time
-from dafeiyu.life.friends import ACTIVITY
+from dafeiyu.life.friends import ACTIVITY, peer_key
 from dafeiyu.life.personal import SAY_RECEIPT, peer_clock, peer_recipient
-from . import dinner_guests, meeting_memory as meetings, old_quotes, peer_dialogue, peer_history, peer_turns, photo_threads as photos
+from . import dinner_guests, meeting_memory as meetings, old_quotes, peer_dialogue, peer_followup, peer_history, peer_turns, photo_threads as photos
 from .meeting_terms import Places
 from .world_activity import add_packet
 from .world_observation import SHANGHAI, binding_scope
@@ -48,7 +49,7 @@ SAY_CLOCK=re.compile(r"^—— 现在 (\d\d:\d\d) · 在([^·\n]{1,45})",re.M)
 def connection(root, ctx):
     path=root/FILE
     path.parent.mkdir(parents=True,exist_ok=True)
-    with closing(sqlite3.connect(str(path),timeout=2)) as db:
+    with closing(_connect_db(str(path),timeout=2)) as db:
         db.row_factory=sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reminders'").fetchone():
@@ -62,6 +63,7 @@ def connection(root, ctx):
                        "peer TEXT,name TEXT,at REAL,own INTEGER,words TEXT,channel TEXT,place TEXT,native_order INTEGER,"
                        "UNIQUE(scope,peer,at,own,words))")
             db.execute(peer_dialogue.SCHEMA)
+            db.execute(peer_followup.SCHEMA)
             db.execute(ACTIVITY)
             db.execute("CREATE TABLE IF NOT EXISTS meeting_map(id INTEGER PRIMARY KEY,places TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS meeting_visits(scope TEXT REFERENCES scopes ON DELETE CASCADE,"
@@ -345,6 +347,11 @@ async def observe(plugin,event,tool,args,raw):
     if not ctx or getattr(tool,"mcp_server_name",None)!="fish-world" or not isinstance(raw,str) or not raw:return
     args=args if isinstance(args,dict) else {}
     if tool.name!="world_now":await observe_mail(plugin,event,ctx)
+    if (tool.name=="world_go" and ctx["auto"] and ctx["epoch"] is not None
+            and not event.get_extra("fishworld_manual_wake") and not event.get_extra("fishworld_manual_test")):
+        at=peer_followup.immediate_home(args,raw,time.time())
+        if at is not None:
+            await local(plugin,event,ctx,lambda db:peer_followup.record_home(db,ctx,at),False)
     if tool.name=="world_profile" and args.get("fish"):
         from . import portraits
         portraits.observe(plugin,event,args,raw)
@@ -421,11 +428,42 @@ def photo_packet(root,ctx,db=None):
     return found or {"待澄清":"照片回执未匹配，缺少拍摄对象或批次"}
 
 
+def gift_evidence(root,ctx):
+    """A scoped receipt establishes one handoff, never its contents or every promise."""
+    if ctx.get("epoch") is None or not ctx.get("binding"):return
+    targets={peer_key(row["鱼友"][1:]):row for row in ctx.get("social_threads",()) if row.get("涉及物品")}
+    if not targets:return
+    path=(root/FILE).with_name("living.db")
+    try:
+        if not path.is_file() or path.resolve()!=path:return
+        with closing(_connect_db(path.as_uri()+"?mode=ro",uri=True,timeout=.05)) as book:
+            for peer,at in book.execute(
+                    "SELECT r.peer,MAX(r.at) FROM peer_receipts r JOIN moments m ON m.source=r.source "
+                    "AND m.kind=r.kind AND m.place=r.peer AND m.at=r.at WHERE r.scope=? AND m.origin=? "
+                    "AND r.kind='peer_gift' AND r.own=1 AND r.recorded_at BETWEEN ? AND ? "
+                    "AND r.at BETWEEN ? AND ? GROUP BY r.peer",
+                    (ctx["scope"],ctx["origin"],ctx["cutoff"],ctx["now"]+1,
+                     max(ctx["cutoff"],ctx["now"]-3*3600),ctx["now"]+1)):
+                if peer in targets:
+                    stamp=datetime.fromtimestamp(at,SHANGHAI).strftime("%m-%d %H:%M")
+                    targets[peer]["赠礼回执"]=stamp+" 向这位送出过礼物，具体是哪件要另核对"
+    except (OSError,sqlite3.Error):
+        return
+
+
 def read_for_turn(root,ctx,db):
     if db is not None:meetings.use_places(db,ctx,write=True)
     if ctx["auto"]:
+        ctx.pop("social_threads",None)
+        ctx.pop("recent_rhythm",None)
+        ctx.pop("peer_callbacks",None)
         items=meetings.all_items(db,ctx) if db is not None else []
-        ctx["peer_dialogues"]=peer_turns.for_turn(db,ctx,ctx.get("speakers",()),items) if db is not None else {}
+        ctx["peer_dialogues"]=peer_turns.for_turn(db,ctx,ctx.get("speakers",()),items,
+                                                  book_path=(root/FILE).with_name("living.db")) if db is not None else {}
+        if db is not None:
+            gift_evidence(root,ctx)
+            ctx["peer_callbacks"]=peer_followup.project(db,ctx,max(ctx["cutoff"],ctx["now"]-peer_dialogue.HORIZON),
+                                                       peer_dialogue.in_scene(ctx))
         peers=ctx.get("mood_peer_ids",set())
         ctx["mood_meetings"]=[item for item in items if item["peer"] in peers and item["status"]==meetings.ACTIVE
                              and (not item["due"] or item["due"]>=ctx["now"]-600)]
@@ -463,6 +501,11 @@ async def prepare(plugin,event,req,source):
             name.rpartition("#")[2] for name in (ctx.get("mood_scene") or {}).get("nearby",{})
         }
     memory=getattr(plugin,"world_action_memory",None)
+    ctx.pop("callback_facts",None)
+    if (ctx["auto"] and ctx["epoch"] is not None and not event.get_extra("fishworld_manual_wake")
+            and not event.get_extra("fishworld_manual_test")
+            and str(getattr(getattr(event,"message_obj",None),"message_id","")).startswith("fishworld_")):
+        ctx["callback_facts"]=peer_followup.evidence(event,ctx,memory)
     catalog=getattr(memory,"public_map",None)
     if catalog and getattr(memory,"identity",())[0]==ctx["binding"]:
         if ctx["auto"] and getattr(memory,"scene",None) and memory.scene[0]==memory.revision:
@@ -619,7 +662,7 @@ def forget(plugin,turn):
     if turn.is_group or not isinstance(getattr(plugin,"root",None),Path):return
     path=plugin.root/FILE
     if not path.is_file():return
-    with closing(sqlite3.connect(str(path),timeout=3)) as db, db:
+    with closing(_connect_db(str(path),timeout=3)) as db, db:
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA secure_delete=ON")
         db.execute("DELETE FROM scopes WHERE actor=? AND origin=?",(turn.actor,turn.origin))

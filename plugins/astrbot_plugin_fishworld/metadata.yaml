@@ -1,7 +1,7 @@
 name: astrbot_plugin_fishworld
 display_name: 鱼的世界事件接收与自主唤醒
 desc: 接收城市通知与鱼友消息，按世界进度、自主心跳和独立计时处理事件。
-version: v0.2.19
+version: v0.2.26
 author: Fishworld AstrBot Contributors
 repo: https://github.com/MagicYiMoon/astrbot_plugin_fishworld
 support_platforms:

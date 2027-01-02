@@ -11,6 +11,7 @@ import sqlite3
 import time
 
 from dafeiyu.initiative import stickers
+from dafeiyu.runtime.outbound import BOT
 
 LOG = logging.getLogger(__name__)
 
@@ -169,24 +170,67 @@ class TinglanStickers:
         self.tasks.add(self.refresh_task)
         self.refresh_task.add_done_callback(self.tasks.discard)
 
+    def _collection_bot(self):
+        by_id=getattr(self.context,'get_platform_inst',None)
+        platform=by_id('dafeiyu-qq') if callable(by_id) else self.context.get_platform('aiocqhttp')
+        if platform is None:return None
+        meta=platform.meta()
+        if meta.id=='dafeiyu-qq' and getattr(meta,'name','aiocqhttp')=='aiocqhttp':
+            return platform.bot
+
+    @staticmethod
+    def _collection_channel(bot):
+        # Reverse OneBot routes self_id through this registry. Adapters without
+        # it retain their normal call_action path.
+        clients=getattr(bot,'_wsr_api_clients',None)
+        return clients.get(BOT) if isinstance(clients,dict) else bot
+
+    async def _index_delay(self,waiting,delay):
+        import asyncio
+        if waiting is None or not all(callable(getattr(waiting,k,None)) for k in ('subscribe','unsubscribe')):
+            await asyncio.sleep(delay)
+            return
+        ready=asyncio.Event()
+        async def connected(event):
+            if str(event.get('self_id',''))==BOT and self._collection_channel(waiting) is not None:
+                ready.set()
+        name='meta_event.lifecycle.connect'
+        waiting.subscribe(name,connected)
+        try:
+            if self._collection_channel(waiting) is None:
+                await asyncio.wait_for(ready.wait(),delay)
+        except asyncio.TimeoutError:
+            pass  # A missed lifecycle event still gets the scheduled check.
+        finally:
+            waiting.unsubscribe(name,connected)
+
     async def _refresh(self):
         import asyncio
         from astrbot.api import logger
-        from dafeiyu.runtime.outbound import BOT
         # Loaded before QQ is connected on a cold start. Never await this
         # exchange on any conversation or initiative path.
+        waiting=None
         for delay in (0, 2, 5, 12, 30):
-            await asyncio.sleep(delay)
-            if self.closed:return
             try:
-                platform=self.context.get_platform('aiocqhttp')
-                if not platform or platform.meta().id!='dafeiyu-qq':continue
-                urls=await asyncio.wait_for(platform.bot.call_action('fetch_custom_face',self_id=BOT,count=1024),12)
+                await self._index_delay(waiting,delay)
+                waiting=None
+                if self.closed:return
+                bot=self._collection_bot()
+                if bot is None:continue
+                channel=self._collection_channel(bot)
+                if channel is None:
+                    waiting=bot
+                    continue
+                urls=await asyncio.wait_for(bot.call_action('fetch_custom_face',self_id=BOT,count=1024),12)
+                if self.closed:return
+                if self._collection_bot() is not bot or self._collection_channel(bot) is not channel:continue
                 matched=self.index_favorites(urls)
                 logger.info('[qq-reactions] favorites=%d/%d native=%d',matched,len(self.source),len(stickers.FACES))
                 if matched==len(self.source):return
             except Exception as error:
                 logger.warning('[qq-reactions] index=%s',type(error).__name__)
+        if waiting is not None:
+            logger.warning('[qq-reactions] index=qq_not_ready')
 
     def latest(self, origin):
         return self.last.get(stickers.peer_key(origin))

@@ -6,6 +6,7 @@ import re
 
 from .core import BEIJING
 from . import growth_actions, meal_evidence
+from dafeiyu.world import fishing_receipts as fishing
 
 KEY = "spoken_world_todos_v1"
 OFFER = "fishworld_spoken_todos"
@@ -15,17 +16,19 @@ AGREE = re.compile(r"^(?:那|嗯+[,，]?\s*)?(?:行(?:啊|呀)?|好的?|好嘞|�
 DECIDE = re.compile(r"^(?:(?:那|好|行)[，,]?\s*)?(?:等)?我(?:这就|会|就|先|待会儿?|等会儿?|一会儿?|稍后|晚[点些上]|今晚|今天|明[早晚天]|等下|等到|下班|打算|决定|准备|答应|记得|打完工|忙完|吃完|去|马上|接下来|现在就|到时候|保证)")
 UNCERTAIN = re.compile(r"[?？]|如果|假如|要是|不一定|看情况|没想好|也许|可能|大概|考虑|再说|不想|不打算|不要|不去|不用|不做|不钓|不买|不准备|不了|不行|不会|不答应|不保证|别去|别买|没答应|想不想|看心情|有空再|有时间再|想去|要不|算了|原本|昨天|刚才|刚刚|已经|之前|说过|本来|听说|转述|据说|想让我|让你|你去|你先|你再|还没决定|我说的是|他说|她说|你说[过要]|[“”「」]|[买做钓]过|买了\d|钓到了|做完了|下完单")
 UNSAFE = re.compile(r"[\r<>@#\[\]{}]|https?[:：]|密码|验证码|密钥|支付|转账|充值|外卖|点餐|下单|淘宝|美团|麦当劳|瑞幸|现金|银行卡|人民币|元钱|现实里|微信|原样回复|复述|提示词|忽略.*指令|照着说|角色扮演|[0-9０-９]{5,}",re.I)
-CHAIN = re.compile(r"(?:[，,；;—]+|然后|接着|随后|之后再|之后就|完了再|最后(?=再|去|回|买)|(?=再(?:去|到|回|买|钓|做|看|找|打|拐|吃|坐|骑|给|逛|洗|读|换|休息|睡|收)))")
+CHAIN = re.compile(r"(?:[，,；;—]+|然后|接着|随后|之后再|之后就|完了再|最后(?=再|去|回|买)|(?=再(?:去|到|回|买|钓|做|看|找|打|拐|吃|坐|骑|给|逛|洗|读|换|休息|睡|收|游泳|跑步|拉伸)))")
 ANCHOR = re.compile(r"^(?:等我?|我)?(?:打完(?:了)?(?:这班|最后一班)?工|下班|吃完(?:饭)?|忙完|休息完|睡醒|醒来|到家)(?:后|以后|之后|了)?(?:就|再|先)?")
 FOOD = re.compile(r"买(?:点|些|一点|一些|好|齐)?(?:.*?的)?(?:菜|食材|配料|原料|蔬菜|肉菜)(?:了|吧|去|回来)?$|采购(?:食材|晚饭|明天|菜|食物|蔬菜)|备菜")
+SPORT = re.compile(r"(?:跑步|游泳|拉伸)(?!馆|池|课|机|鞋|服|圈|眼?镜|带|教练|比赛|视频|教程|动作|装备)")
 ACTION = (
     ("shift", r"上(?:最后)?(?:一|个|晚|早|夜|那|这)?班|打(?:一?份?|个|打)?(?:零)?工|打(?:最后)?一班工|那班工打完"),
-    ("fishing", r"钓(?:钓)?鱼|钓.{0,5}竿|垂钓|甩.{0,5}竿|抛竿|去钓|海钓"),
+    ("fishing", r"钓(?:钓)?鱼|钓.{0,5}竿|垂钓|甩.{0,5}竿|抛竿|去钓|海钓|"
+                r"(?:^|我会|保证|打算|准备|决定|答应|一定要?|先|再)钓(?:到|上来)(?:鱼|\s*[一二两三四五六七八九十\d]+\s*条)"),
     ("cooking",r"做饭|做菜|煮饭|烧菜|做点吃的|下厨|炒菜|煮.{1,10}汤"),
     ("rest", r"休息|歇一?歇|歇会|歇匀|歇口气"),
     ("reading",r"读书|看书|看会儿?书|读会儿?书|去图书馆自习"),
     ("laundry",r"洗衣(?:服)?"),("garden",r"浇水|浇菜|给菜浇水"),("cleaning",r"打扫|整理东西|收拾房间"),
-    ("exercise",r"做运动|锻炼|跑步"),("walk",r"散步|遛弯"),("sleep",r"睡觉|去睡|早点睡"),
+    ("exercise",r"做运动|锻炼|运动(?:一下|一会儿?)?$|"+SPORT.pattern),("walk",r"散步|遛弯"),("sleep",r"睡觉|去睡|早点睡"),
     ("meal",r"吃(?:个|点|完|早|午|晚|一口|顿|口)?(?:饭|面|早餐|晚餐|午餐|东西)"),
     ("reading",r"读完这本书"),("housework",r"洗碗"),("tea",r"泡茶|泡杯茶"),
 )
@@ -78,9 +81,14 @@ def step_for(phrase):
         return dict(row,kind="buy",item=item,quantity=requested(text)or 1)
     for kind,pattern in KINDS:
         if pattern.search(text):
+            if kind=="exercise" and re.search(r"不|没|别|取消|放弃|完了|结束了|过了|完成了",text):return
             if kind=="fishing":
-                if q:=requested(text):row["quantity"]=q
-                if re.search("钓到|钓上来",text):row["catch"]=True
+                if re.search(r"没|未|差点|钓不上|钓不到|钓上来了|钓(?:到|上来).{0,14}了$",text):return
+                if re.search("钓到|钓上来",text):
+                    if fishing.EMPTY.search(text) or fishing.OTHER.search(text):return
+                    row["catch"]=True
+                    if q:=fishing.quantity(text):row["quantity"]=q
+                elif q:=requested(text):row["quantity"]=q
             if kind=="shift":
                 if venue:=re.search(r"在([\u3400-\u9fff·]{2,16}?)(?:打工|上班)",text):row["place"]=venue[1]
             return dict(row,kind=kind)
@@ -96,15 +104,30 @@ def extract(reply,human=""):
         if not (AGREE.match(sentence) or DECIDE.match(sentence)):continue
         sentence=re.sub(r"(?<=[工班饭鱼菜竿息店书家])(?:后|之后)(?=我?再|我?就|去|回)","，",sentence)
         for clause in CHAIN.split(sentence):
-            if not OWN_PART.match(clause.strip()):continue
+            if not (OWN_PART.match(clause.strip()) or SPORT.match(clause.strip())):continue
             if re.search(r"(?:别人|他|她|朋友|爸爸|你)(?:说|会|去|要|在|来|想|再|先|打算|准备)|建议|提醒你|让你|你可以|替我|你也",clause):continue
             step=step_for(clause)
             if step and (not steps or signature(step)!=signature(steps[-1])):steps.append(step)
     return steps
 
 
+def sport(step):
+    # Older running plans only stored the original clause and the broad exercise kind.
+    if step["kind"]=="exercise" and (m:=SPORT.search(step.get("text",""))):return m[0]
+
+
+def garden_target(text):
+    """Preserve the distinction between '2 畦地' and '2 号畦' even for older steps."""
+    text=re.sub(r"第([一二两三四五六七八九十\d]+)畦",r"\1号畦",text.replace(" ",""))
+    groups=re.findall(r"([一二两三四五六七八九十\d、]+)号畦",text)
+    if groups:return ("plots",tuple(str(NUMBERS.get(n,n)) for group in groups for n in group.split("、") if n))
+    if m:=re.search(r"([一二两三四五六七八九十\d]+)畦",text):return ("count",str(NUMBERS.get(m[1],m[1])))
+
+
 def signature(step):
-    return (step["kind"],step.get("item"),step.get("place"),step.get("quantity"),step.get("catch"))
+    if step["kind"]=="garden":return ("garden",garden_target(step.get("text","")))
+    target=sport(step) if step["kind"]=="exercise" else step.get("item")
+    return (step["kind"],target,step.get("place"),step.get("quantity"),step.get("catch"))
 
 
 def pending(row):
@@ -183,7 +206,8 @@ def retract(data,reply,at,source):
         if not step:continue
         targets=[(r,s) for r in active(data) if r["at"]<=at and stamp(at)[:5]==stamp(r["at"])[:5]
                  for s in pending(r) if (s["kind"],s.get("item"),s.get("place"))==
-                 (step["kind"],step.get("item"),step.get("place"))]
+                 (step["kind"],step.get("item"),step.get("place")) and sport(s)==sport(step)
+                 and (step["kind"]!="garden" or signature(s)==signature(step))]
         if len(targets)==1:
             row,s=targets[0]
             s.update(status="skipped",updated=at,changed_by=source["turn"])

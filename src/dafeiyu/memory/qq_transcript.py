@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 
 PREFIX = 'dafeiyu-qq:FriendMessage:'
@@ -102,7 +103,7 @@ def store_recovery(path,item):
     """Only a delivered, still-present turn may gain an additional history version."""
     path=Path(path)
     if not path.is_file() or path.resolve()!=path or item.before==item.after:return False
-    with closing(sqlite3.connect(path.as_uri()+'?mode=rw',uri=True,timeout=.5)) as db:
+    with closing(_connect_db(path.as_uri()+'?mode=rw',uri=True,timeout=.5)) as db:
         attach(db,path)
         with db:
             db.execute('BEGIN IMMEDIATE')
@@ -117,7 +118,7 @@ def archive_rows(path,owner,origin,rows):
     path=Path(path)
     if not path.is_file() or path.resolve()!=path:return original
     try:
-        with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.35)) as db:
+        with closing(_connect_db(path.as_uri()+'?mode=ro',uri=True,timeout=.35)) as db:
             db.execute('PRAGMA query_only=ON')
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='qq_transcripts'").fetchone():
                 return original

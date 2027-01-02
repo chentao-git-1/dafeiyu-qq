@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 
 OWNER='7000000001'
@@ -20,7 +21,7 @@ def verified_names(data_path, allowed=None, *, actor=None, origin=None):
     path=Path(data_path)/'plugin_data/astrbot_plugin_memory_system/memory_system.db'
     if path.exists():
         try:
-            with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+            with closing(_connect_db(path.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
                 clause,params='',()
                 if actor is not None:
                     from dafeiyu.dialogue.contracts import long_term_filter

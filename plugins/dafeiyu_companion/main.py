@@ -57,7 +57,7 @@ def social_can_notify(uid):
         return True
 
 
-@register('dafeiyu_companion','Local','QQ提醒、约定回访与有分寸的主动陪伴','0.10.27')
+@register('dafeiyu_companion','Local','QQ提醒、约定回访与有分寸的主动陪伴','0.10.30')
 class Companion(Star):
     family=FAMILY
     def __init__(self,context:Context,config=None):
@@ -146,12 +146,17 @@ class Companion(Star):
     @filter.after_message_sent()
     async def initiative_outgoing(self,event):
         rows = confirmed_receipts(event)
+        wake = event.get_extra('fishworld_wake_id')
+        if rows and wake and (store := event.get_extra('dafeiyu_contact_store')):
+            rows = [row for row in rows if row.get('kind') == 'reply' and row.get('message_id')]
+            mids = {str(row['message_id']) for row in rows}
+            accepted = await asyncio.to_thread(store.world_reply_ids, 'world:'+str(wake), mids)
+            rows = [row for row in rows if str(row['message_id']) in accepted]
         peer=self.social_engine.trusted_peer(event) if getattr(self,'social_engine',None) else None
         if peer and rows:await asyncio.to_thread(self.social_engine.store.outgoing, peer)
         if not rows or not self.owner_message(event):
             return
         epoch = event.get_extra('dafeiyu_reply_wait_epoch')
-        wake = event.get_extra('fishworld_wake_id')
         plan = event.get_extra(meal_intent.CHOICE)
         if (plan and not event.get_extra(meal_intent.QUEUED) and event.get_extra('dafeiyu_generation_valid')
                 and not any(event.get_extra(k) for k in meal_intent.BLOCK)
@@ -221,7 +226,7 @@ class Companion(Star):
         jobs=await self.context.cron_manager.list_jobs()
         ours=[j for j in jobs if (j.payload or {}).get('dafeiyu_companion')]
         reviewer = self.initiative_engine.review_provider
-        return json_response({**(await asyncio.to_thread(self.initiative.status)),'version':'0.10.27','spontaneous_owner_only':False,
+        return json_response({**(await asyncio.to_thread(self.initiative.status)),'version':'0.10.30','spontaneous_owner_only':False,
             'initiative_session_fallback':True,
             'shared_owner_receipts':True,'alternate_topic_in_one_call':True,
             'general_initiative_owner_only':True,

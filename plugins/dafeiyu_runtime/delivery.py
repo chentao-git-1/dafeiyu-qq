@@ -39,6 +39,23 @@ def owner_delivery_source(event, media=()):
         return "owner_reply"
 
 
+def _confirm_world(store, key, peer, mid, first, sent_at):
+    from dafeiyu.initiative import continuity
+    # The dispatch ledger owns one ID per wake. Only the wire ledger can identify
+    # a later bubble that belongs to another wake on the same account.
+    root = continuity.root_for(store)
+    conflict = root and continuity._read(root / 'plugin_data/dafeiyu_runtime/outgoing.db',
+        'SELECT 1 FROM wire_share_receipts WHERE qq=? AND message_id=? AND tag<>?', (peer, mid, key))
+    if not conflict:
+        source = store.confirm_dispatch(key, mid, sent_at)
+        # Reconciliation may already have confirmed this ID before send returned.
+        if source or mid in store.world_reply_ids(key, {first, mid}):
+            return source, mid
+    if not first:
+        store.unconfirmed_share(key)
+    return None, None
+
+
 async def send_world(event, source, send):
     key = 'world:' + str(event.get_extra('fishworld_wake_id'))
     store = event.get_extra('dafeiyu_contact_store')
@@ -62,7 +79,15 @@ async def send_world(event, source, send):
             result = None
     mid = attempt.message_id or message_id(result)
     if mid:
-        confirmed = await asyncio.to_thread(store.confirm_dispatch, key, mid, store.clock()) if store else source
+        confirmed = source
+        if store:
+            first = event.get_extra('dafeiyu_world_first_mid')
+            confirmed, mid = await asyncio.to_thread(_confirm_world, store, key, attempt.peer,
+                                                     str(mid), first, store.clock())
+            if not mid:
+                return result, None
+            if not first:
+                event.set_extra('dafeiyu_world_first_mid', mid)
         if confirmed and not event.get_extra('dafeiyu_owner_delivery_logged'):
             logger.info('[owner-delivery] source=%s %s', confirmed, build())
         event.set_extra('dafeiyu_owner_delivery_logged', True)

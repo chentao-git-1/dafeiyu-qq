@@ -5,6 +5,7 @@ import re
 
 from dafeiyu.world.action_checks import Options, wallet
 from dafeiyu.world.current_activity import ActivityView
+from dafeiyu.world.expenses import TAKEAWAY
 from dafeiyu.world.home_storage import inventory, Home
 from dafeiyu.world.shared_actions import GOODS as BOUGHT, BALANCE
 
@@ -21,7 +22,9 @@ FIND = re.compile(rf"· ({NAME}) ({CODE})（[^）]*）(.*)")
 HOURS = re.compile(r"([0-2]\d:[0-5]\d)[–—-]([0-2]\d:[0-5]\d)")
 CONDIMENTS = re.compile("食用油|酱油|淀粉|白糖|胡椒粉|葱|姜|蒜|醋|盐|糖|油")
 UNITS = {"袋","瓶","罐","头","块","把","颗","包"}
-NO_CREDIT = re.compile(r"不新鲜|坏了|变质|腐烂|馊了|过期|不能吃|已经吃完")
+URGENT = re.compile(r"(?:快要?|即将|马上要|快要到)(?:不新鲜|坏|过期|到期|变质|放坏|馊)|放不了多久")
+NO_CREDIT = re.compile(r"不新鲜|坏了|变质|腐烂|馊了|过期|不能吃|已(?:经)?吃完|没吃完|吃剩")
+RETRIEVED = re.compile(r"^(?:好的[，。]\s*)?你(?:把[^，。\n]{1,40}从冰箱(?:里)?(?:取|拿)出来了|从冰箱(?:里)?(?:取|拿)出了[^，。\n]+)[，。！]?")
 
 
 def scope(state,epoch):
@@ -153,7 +156,7 @@ def recipes(book,text,at):
             elif re.fullmatch(NAME,field) and "".join(CONDIMENTS.findall(field))==field:
                 row["season"]=[{"油":"食用油","白糖":"糖"}.get(v,v) for v in CONDIMENTS.findall(field)]
         if at>=known.get(name,{}).get("at",0) and len(row)>2:known[name]=row
-    if availability and at>=book.get("available",{}).get("at",0):
+    if (availability or "你的食材（" in text) and at>=book.get("available",{}).get("at",0):
         book["available"]={"at":at,"items":availability}
 
 
@@ -162,16 +165,75 @@ def package_size(book,name):
     return seen.pop() if len(seen)==1 else None
 
 
+def invalidate(book,at):
+    if at>=book.get("pantry",{}).get("at",0):
+        book["dirty"]=max(at,book.get("dirty",0))
+
+
+def current_pantry(book,now):
+    """The existing five-minute observation window is not a shelf-life estimate."""
+    data=book.get("pantry",{})
+    at=data.get("at")
+    if (type(at) not in (int,float) or book.get("dirty") or not isinstance(data.get("stock"),dict)
+            or not 0<=now-at<300 or datetime.fromtimestamp(at,ZONE).date()!=datetime.fromtimestamp(now,ZONE).date()):
+        return {}
+    return data
+
+
+def current_shortages(book,needs,now):
+    """Only positive deficits supported by a current total. No result does not prove enough stock."""
+    data=current_pantry(book,now)
+    if not data:return {}
+    return {name:n-data["stock"].get(name,0) for name,n in needs.items()
+            if name not in data.get("unknown",()) and n>data["stock"].get(name,0)}
+
+
+def current_menu(book,now):
+    """A city limit and usable ingredients must refer to the same kitchen view."""
+    stock=current_pantry(book,now)
+    menu=book.get("available",{})
+    if not stock or menu.get("at")!=stock["at"]:return {}
+    rows={}
+    for name,row in menu.get("items",{}).items():
+        if "can" not in row:
+            rows[name]=row
+            continue
+        needs=book.get("recipes",{}).get(name,{}).get("needs",{})
+        if not needs or any(item in stock.get("unknown",()) for item in needs):continue
+        limit=min(stock["stock"].get(item,0)//qty for item,qty in needs.items())
+        rows[name]={"can":min(limit,row["can"])}
+    return rows
+
+
+def usable_plates(home):
+    """One serving per edible dish ID, checked against its storage labels."""
+    counts={}
+    urgent=set()
+    for dish in home.plates.values():
+        notes=" ".join(rows[dish.code].notes for rows in (home.plates,home.cold,home.owned)
+                       if rows and dish.code in rows)
+        if NO_CREDIT.search(URGENT.sub("",notes)) or home.stale_count(dish)!=0:continue
+        counts[dish.name]=counts.get(dish.name,0)+1
+        if URGENT.search(notes):urgent.add(dish.name)
+    return counts,urgent
+
+
 def pantry(book,text,place,at):
     """One authoritative total. Fridge, bag and cupboard are not additional copies."""
     lines=text.splitlines()
     menus=[s for s in lines if s.startswith("你的食材（") and "）：" in s]
-    if len(menus)!=1 or book.get("pantry",{}).get("at",0)>at:return
+    if book.get("pantry",{}).get("at",0)>at or book.get("dirty",0)>=at:return
+    if len(menus)!=1:
+        if menus or place=="家 · 厨房":invalidate(book,at)
+        return
     stock=inventory(menus[0].partition("）：")[2])
-    if stock is None:return
+    if stock is None:
+        invalidate(book,at)
+        return
     home=Home.read(text,place)
     goods={}
     doubtful=[]
+    urgent=set()
     for item in stock.values():
         stale=home.stale_count(item) if home else item.stale()
         if stale<0 or item.name in goods:
@@ -195,25 +257,33 @@ def pantry(book,text,place,at):
             continue
         else:amount=usable*(pack or 1)
         goods[item.name]=amount
+        if amount and not stale:
+            notes=[item.notes]
+            if home:
+                notes.extend(rows[item.code].notes for rows in (home.owned,home.cold,home.cabinet,home.edibles)
+                             if rows and item.code in rows)
+            if any(URGENT.search(note) for note in notes):urgent.add(item.name)
     for name in doubtful:goods.pop(name,None)
-    plates={}
+    urgent.intersection_update(goods)
     if home:
-        for dish in home.plates.values():
-            if not NO_CREDIT.search(dish.notes) and home.stale_count(dish)==0:
-                plates[dish.name]=plates.get(dish.name,0)+1
+        plates,urgent_plates=usable_plates(home)
     else:
+        plates={}
+        urgent_plates=set()
         active=False
         seen=set()
         for line in lines:
             if line.startswith("能吃的（world_do"):active=True
             elif not line.startswith("· "):active=False
-            elif active and not NO_CREDIT.search(line):
+            elif active and not NO_CREDIT.search(URGENT.sub("",line)):
                 plate=re.fullmatch(rf"· ({NAME})(?:（[^）]*）)? (eat-dish-\d+(?:、eat-dish-\d+)*) —— .+",line)
                 if plate:
                     ids=set(plate[2].split("、"))-seen
                     seen.update(ids)
                     plates[plate[1]]=plates.get(plate[1],0)+len(ids)
-    journal=dict(at=at,stock=goods,plates=plates,unknown=doubtful)
+                    if ids and URGENT.search(line):urgent_plates.add(plate[1])
+    journal=dict(at=at,stock=goods,plates=plates,unknown=doubtful,
+                 urgent=sorted(urgent),urgent_plates=sorted(urgent_plates))
     old=book.get("pantry",{})
     if old and old.get("stock")==goods and old.get("unknown")==doubtful:
         # Identical views, including replays, don't erase or repeat an arrival.
@@ -224,7 +294,7 @@ def pantry(book,text,place,at):
               if name not in old.get("unknown",()) and n>old["stock"].get(name,0)}
         if diff:journal.update(increase=diff,increased_at=at)
     book["pantry"]=journal
-    if book.get("dirty",0)<=at:book.pop("dirty",None)
+    book.pop("dirty",None)
 
 
 def capture(book,raw,at):
@@ -255,12 +325,14 @@ def receipt_delta(book,kind,args,raw,now):
     store=market_name(match[1].strip()) if match else ""
     if BOUGHT.match(first):
         if store:receipt(book,store,first,now)
-        book["spent"]=now
+        book["spent"]=max(now,book.get("spent",0))
         if (balance:=BALANCE.search(first)) and now>=book.get("wallet",{}).get("at",0):
             book["wallet"]={"amount":int(balance[1]),"at":now}
+    elif str(args.get("id","")).startswith("take-"):
+        if not (TAKEAWAY.fullmatch(first) or RETRIEVED.fullmatch(first)):return False
     elif not (re.match(r"^(?:好的[。，]\s*)?(?:你(?:正在|开始|已经|把|吃|做|收|买|送|拿)|开始做饭|已(?:经|送|完成))",first)
               and (str(args.get("id","")).startswith(("eat-","cook-","give-","throw-","pick-","sell-"))
                    or re.search("做饭|吃了一|食材|放进了冰箱",first))):
         return False
-    book["dirty"]=now
+    invalidate(book,now)
     return True

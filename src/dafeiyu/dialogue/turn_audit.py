@@ -77,12 +77,16 @@ def expect(event, name, data):
                 turn.mood_mode = "scalar"
 
 
+def active_turn(nonce):
+    """Resolve an armed automatic wake without starting a provider attempt."""
+    turn = _turns.get(nonce) if isinstance(nonce, str) else None
+    return turn if turn and not turn.finished else None
+
+
 @contextmanager
 def provider_attempt(nonce):
     """A nested auxiliary request must never inherit its parent's primary-turn audit."""
-    turn = _turns.get(nonce)
-    if turn and turn.finished:
-        turn = None
+    turn = active_turn(nonce)
     first = turn is not None and turn.payloads == 0
     token = _attempt.set(turn)
     try:

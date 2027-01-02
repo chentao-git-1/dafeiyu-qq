@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 
 from . import meal_setup, meal_gateway as gateway, pocket
@@ -18,7 +19,7 @@ class Store:
 
     @contextmanager
     def db(self):
-        with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
+        with closing(_connect_db(self.path, timeout=3)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute('BEGIN IMMEDIATE')
             yield db

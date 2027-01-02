@@ -84,13 +84,10 @@ def servings(m,people):
 
 
 def demands(book,portions,now=None):
+    if now is None:now=datetime.now(evidence.ZONE).timestamp()
     stock=book.get("pantry",{})
-    held=stock.get("stock",{})
-    available=book.get("available",{})
-    kitchen=available.get("items",{})
-    fresh=not book.get("dirty") and bool(stock)
-    prior_day=bool(fresh and now and local(now).date()!=local(stock["at"]).date())
-    shopping={}
+    kitchen=evidence.current_menu(book,now)
+    fresh=bool(evidence.current_pantry(book,now))
     needs={}
     partial={}
     pending={}
@@ -100,11 +97,11 @@ def demands(book,portions,now=None):
     remaining={}
     for name,num in portions.items():
         if not num:continue
-        count=max(0,num-(stock.get("plates",{}).get(name,0) if fresh and not prior_day else 0))
+        count=max(0,num-(stock.get("plates",{}).get(name,0) if fresh else 0))
         if count==0:continue
         remaining[name]=count
         recipe=book.get("recipes",{}).get(name,{})
-        constraints=kitchen.get(name,{}) if not book.get("dirty") and available.get("at",0)>=stock.get("at",0) else {}
+        constraints=kitchen.get(name,{})
         if "tool" in constraints:vessels[name]=constraints["tool"]
         if "can" in constraints:known[name]=constraints["can"]
         for item in constraints.get("missing",()):partial.setdefault(item,[]).append(name)
@@ -114,21 +111,23 @@ def demands(book,portions,now=None):
         for item,qty in recipe["needs"].items():
             needs[item]=needs.get(item,0)+qty*count
         seasoning.update(recipe.get("season",()))
-    unknown=set(stock.get("unknown",()))
-    for item,qty in needs.items():
-        if fresh and item not in unknown:
-            diff=qty-held.get(item,0)
-            if diff>0:shopping[item]=diff
+    unknown=set(stock.get("unknown",())) if fresh else set()
+    shopping=evidence.current_shortages(book,needs,now)
     report={}
     if stock:report["上次厨房核对"]=clock(stock["at"])
     if fresh:
         report["抵扣过的现成菜"]={k:portions[k]-remaining.get(k,0) for k in portions
                                      if portions[k]>remaining.get(k,0)}
-        if prior_day:report["跨日复核"]="食材按上次记录试算，现成菜未抵扣；当天再看数量和新鲜度"
+        urgent=set(stock.get("urgent",())).intersection(needs)
+        urgent.update(set(stock.get("urgent_plates",())).intersection(report["抵扣过的现成菜"]))
+        if urgent:report["有临期标记，开饭前再核对"]=sorted(urgent)
         if stock.get("increase"):
             report["库存已增加（已计入，不另加）"]=stock["increase"]
             report["增量核实时间"]=clock(stock.get("increased_at",stock["at"]))
-    else:report["库存状态"]="库存未核实或已变化，先复核再购买"
+    else:
+        report["库存状态"]="库存未核实或已变化，先复核再购买"
+        if stock and local(now).date()!=local(stock["at"]).date():
+            report["跨日复核"]="未抵扣上次的食材和现成菜，当天再看数量和新鲜度"
     if needs:report["已知菜谱合计用量"]=needs
     if shopping:report["按库存尚缺（食材份数）"]=shopping
     if pending:report["每份用量待查的菜"]=pending
@@ -336,7 +335,7 @@ def signature(note):
 def brief(note):
     result={k:note[k] for k in ("份量核对","自定份数","倒推准备参考","重新考虑","本餐清单已有付款（件数，已从拟购量扣除）") if k in note}
     for section,keys in (("采购比较",("已核价部分合计","按现有钱包扣除已核价部分后","尚无单价","缺口贝")),
-                         ("用料核对",("按库存尚缺（食材份数）","跨日复核","库存状态")),
+                         ("用料核对",("按库存尚缺（食材份数）","跨日复核","库存状态","有临期标记，开饭前再核对")),
                          ("分锅参考",("已知批次估时分钟",))):
         data={k:v for k,v in note.get(section,{}).items() if k in keys}
         if data:result[section]=data

@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 
 SCHEMA=(
     """CREATE TABLE IF NOT EXISTS peer_history_receipts(
@@ -37,7 +38,7 @@ def fingerprint(row):
 
 def load(path,scope,actor,origin,cutoff,now):
     if not path.is_file() or path.resolve()!=path:return [],{}
-    with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.35)) as db:
+    with closing(_connect_db(path.as_uri()+'?mode=ro',uri=True,timeout=.35)) as db:
         db.execute("PRAGMA query_only=ON")
         tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {'scopes','peer_history_receipts','peer_history_links'}<=tables:return [],{}

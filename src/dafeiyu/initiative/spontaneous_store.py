@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 from . import contact_budget
 from dafeiyu.runtime.outbound import message_id
@@ -118,7 +119,7 @@ class InitiativeStore:
         self.path.chmod(0o600)
     @contextmanager
     def connect(self):
-        db=sqlite3.connect(str(self.path),timeout=3);db.row_factory=sqlite3.Row
+        db=_connect_db(str(self.path),timeout=3);db.row_factory=sqlite3.Row
         try:
             with db:yield db
         finally:db.close()
@@ -328,18 +329,35 @@ class InitiativeStore:
                 if status in ('selected', 'no_action', 'filtered'):
                     self.set(db, 'last_model_reconsider_minutes', reconsider_after_minutes)
 
-    def timing_context(self, *, after=0):
+    def timing_context(self, *, after=0, sharing_again=None):
         now=self.clock()
         with self.connect() as db:
+            db.execute('BEGIN')
             owner = self.get(db, 'reply_last_incoming') or {}
             stamp = owner.get('stamp')
             known = type(stamp) in (int, float) and max(after, now-30*86400, 0) < stamp <= now
-            return {'beijing_now':dt.datetime.fromtimestamp(now,TZ).isoformat(),**contact_budget.facts(db,now,self.config),
+            last = self.get(db, 'last_push')
+            # The replay guard includes unresolved attempts. Only project a different
+            # history when the ledger identifies one, leaving legacy gates intact.
+            if last and db.execute("""SELECT 1 FROM share_dispatches WHERE day IS NOT NULL
+                    AND started=? AND outcome IN ('pending','waiting_receipt','failed') AND mid IS NULL""",
+                    (last,)).fetchone():
+                prior = db.execute("""SELECT started,epoch FROM share_dispatches
+                    WHERE day IS NOT NULL AND outcome='delivered' AND mid IS NOT NULL AND started>? AND started<=?
+                    ORDER BY started DESC LIMIT 1""", (after, last)).fetchone()
+                last = prior['started'] if prior else 0
+                if sharing_again:
+                    sharing_again = bool(self._has_reply_wait(db) or (
+                        prior and prior['epoch'] is not None and prior['epoch'] >= owner.get('epoch', 0)))
+            timing = {'beijing_now':dt.datetime.fromtimestamp(now,TZ).isoformat(),**contact_budget.facts(db,now,self.config),
                 'last_owner_message':{'beijing':dt.datetime.fromtimestamp(stamp,TZ).isoformat(timespec='minutes'),
                                       'minutes_ago':int((now-stamp)//60)} if known else None,
                 'recent_request_for_space_at':stamp if known and owner.get('needs_space') else None,
                 'seconds_since_last_activity':max(0,now-self.get(db,'last_activity')),
-                'last_initiative_at':self.get(db,'last_push'),'next_consideration_at':self.get(db,'next_evaluation_at')}
+                'last_initiative_at':last,'next_consideration_at':self.get(db,'next_evaluation_at')}
+            if sharing_again is not None:
+                timing['sharing_again_without_reply'] = sharing_again
+            return timing
 
     def recent_sent(self):
         with self.connect() as db:
@@ -412,6 +430,19 @@ class InitiativeStore:
         with self.connect() as db:
             return bool(db.execute('INSERT OR IGNORE INTO share_dispatches(key,source,started,budgeted) VALUES(?,?,?,?)',
                                    (key, source, self.clock(), int(budgeted))).rowcount)
+
+    def world_reply_ids(self, key, mids):
+        """The ledger stores one ID per wake. Keep later bubbles unless claimed by another send."""
+        mids = {mid for mid in mids if message_id({'message_id':mid})}
+        if not mids:
+            return set()
+        slots = ','.join('?' for _ in mids)
+        with self.connect() as db:
+            owners = dict(db.execute("SELECT mid,key FROM share_dispatches WHERE outcome='delivered' "
+                                     f"AND mid IN ({slots})", tuple(mids)))
+        if key not in owners.values():
+            return set()
+        return {mid for mid in mids if owners.get(mid, key) == key}
 
     def unconfirmed_share(self, key, *, failed=False):
         with self.connect() as db:

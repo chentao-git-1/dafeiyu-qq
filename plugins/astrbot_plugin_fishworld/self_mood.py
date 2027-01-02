@@ -3,6 +3,8 @@ import hashlib
 import math
 import re
 
+from dafeiyu.world.wardrobe import ACK, worn_item
+
 
 BASELINE = 50
 HALF_LIFE = 6 * 3600
@@ -14,7 +16,7 @@ HALF_LIVES = {"短": 2 * 3600, "中": HALF_LIFE, "长": 12 * 3600}
 MARK = re.compile(r"[0-9a-f]{24}")
 SHORT_TONES = ("得意", "害羞", "别扭", "扫兴")
 TONES = frozenset("平静 开心 愉快 轻快 期待 好奇 安心 放松 感动 惊喜 满足 惦记 担心 紧张 低落 失落 委屈 烦躁 生气 复杂".split()).union(SHORT_TONES)
-WORLD_CAUSES = {"event", "world_do", "world_go", "world_say"}
+WORLD_CAUSES = {"event", "world_do", "world_go", "world_say", "world_update"}
 
 
 def audience(origin):
@@ -38,7 +40,9 @@ def valid_cause(cause):
                 and marked(cause["digest"]))
     return (set(cause) == {"kind", "text"} and isinstance(cause["kind"], str)
             and cause["kind"] in WORLD_CAUSES and isinstance(cause["text"], str)
-            and 2 <= len(cause["text"]) <= 64 and cause["text"].isprintable())
+            and 2 <= len(cause["text"]) <= 64 and cause["text"].isprintable()
+            and (cause["kind"] != "world_update" or
+                 bool(worn_item(cause["text"]) and ACK.fullmatch(cause["text"].rstrip("。！!")))))
 
 
 def valid_feeling(item):

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 
 from .learning import digest
 from dafeiyu.memory.continuity import BOT, OWNER
@@ -54,6 +55,28 @@ def eligible(source):
                 and re.fullmatch(r'-?[1-9][0-9]{0,23}',str(source.get("mid",""))))
 
 
+# Check the passage in context, not just an isolated first-person substring.
+_QUOTED=re.compile(r'“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"]*"|(?m:^[ \t]*>[^\n]*)')
+_RELAY=re.compile(r'转述|聊天记录|原话|引用|台词|举例|假如|假设|如果|要是|听说|据说|'
+                  r'(?:[他她]|别人|朋友|同事|同学|有人|网友)(?:刚刚?|当时|之前|也|还)?(?:跟我|对我|向我)?(?:告诉我|发来|说|讲|写道)|'
+                  r'(?:(?:小|老|阿)[\u3400-\u9fff]{1,3}(?:跟我|对我)?说[，,]|说自己|告诉我[，,:：]|发来一[句条]|说[：:]|写道[，,:：])')
+_OTHER_STATE=re.compile(r'(?:^|[，, ])(?:我(?:的)?(?:朋友|同事|同学)|他|她|别人|对方|朋友|同学|同事)'
+                        r'(?:现在|今天|最近|刚才|这会儿|一直|好像|觉得|心里|有点|挺|很|特别|不太|太)*'
+                        r'(?:生气|低落|委屈|难过|失落|烦躁|紧张|开心|不开心|伤心|担心|害怕|不安|难受|失望)')
+
+
+def direct_evidence(human,evidence):
+    """Reject indirect attribution without discarding independent later statements."""
+    if not isinstance(human,str) or not isinstance(evidence,str) or not evidence.strip():return False
+    masked=_QUOTED.sub("\0",human)
+    def original(sentence):
+        text=sentence[0]
+        if _RELAY.search(text) or re.search(r'[「」“”『』‘’"]',text):return "\0"
+        return re.sub(r"[^，,]+",lambda m:"\0" if _OTHER_STATE.search(m[0]) else m[0],text)
+    masked=re.sub(r"[^。！？!?；;\n]+",original,masked)
+    return "\0" not in evidence and evidence in masked
+
+
 def proposed(value,human,owner):
     """Only the model chooses changes. Its evidence is checked but never copied."""
     from dafeiyu.memory.interaction import SENSITIVE
@@ -66,8 +89,7 @@ def proposed(value,human,owner):
             or not isinstance(why,str) or not 2<=len(why.strip())<=48 or SENSITIVE.search(why)
             or re.search(r'[\r\n<>#「」“”{}]|https?://|[0-9]{5}|(?:微信|QQ)号|验证码|密码',why,re.I)):
         return None
-    own=re.sub(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|(?:^|\n)>[^\n]*','',human)
-    if evidence not in own or re.search(r'(?:他|她|别人|有人|网友)说[，：:]',human):return None
+    if not direct_evidence(human,evidence):return None
     changes=[0]*5
     for k,v in value.items():
         if k in ('依据','原因'):continue
@@ -134,7 +156,7 @@ def exchanges(store,source=None,*,verify_content=False):
     if source:
         sql+=" AND qq=? AND origin=? AND message_id=?"
         params=(source["owner"],source["origin"],source["mid"])
-    with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.6))as conn:
+    with closing(_connect_db(path.as_uri()+'?mode=ro',uri=True,timeout=.6))as conn:
         conn.row_factory=sqlite3.Row
         return conn.execute(sql,params).fetchall()
 

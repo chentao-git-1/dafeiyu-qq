@@ -1,4 +1,5 @@
 """Reserve one shop purchase before the native call, including an uncertain delivery."""
+import asyncio
 from contextlib import closing
 from datetime import datetime, timedelta
 import re
@@ -6,6 +7,7 @@ import sqlite3
 import time
 
 from astrbot.api import logger
+from dafeiyu.storage import connect as connect_db
 
 from .world_observation import SHANGHAI
 from .world_activity import raw_text
@@ -54,9 +56,13 @@ async def purchase(plugin, event, turn, tool, context, args):
                for row in ledger.expense_day(plugin.context, event, day, now))
     mem.db.parent.mkdir(parents=True, exist_ok=True)
     additional = not turn["auto"] and ADDITIONAL.search(turn["human"]) and not NOT_ORDER.search(turn["human"])
+
+    def _reserve():
+        with closing(connect_db(mem.db, timeout=2)) as db, db:
+            return reserve(db, mem.scope_id, code, mid, day, additional, paid)
+
     try:
-        with closing(sqlite3.connect(mem.db, timeout=2)) as db, db:
-            note = reserve(db, mem.scope_id, code, mid, day, additional, paid)
+        note = await asyncio.to_thread(_reserve)
     except sqlite3.Error as error:
         logger.warning("[shop] Could not reserve purchase (%s)", type(error).__name__)
         return local_note("这次没能记好订单，还没付款。")
@@ -72,14 +78,18 @@ async def purchase(plugin, event, turn, tool, context, args):
         return local_note("购物期间绑定已变化，这笔交易的结果待核。")
     raw = raw_text(result)
     payment = read("world_do", args, raw, now) if not failed(result) and PURCHASE.match(raw) else []
-    try:
-        with closing(sqlite3.connect(mem.db, timeout=2)) as db, db:
+
+    def _settle():
+        with closing(connect_db(mem.db, timeout=2)) as db, db:
             key = (mem.scope_id, code, mid)
             if payment:
                 db.execute("UPDATE garment_orders SET confirmed=1 WHERE scope=? AND code=? AND occasion=?", key)
             elif definitive_rejection(raw) or re.match(r"^\[E_(?:FUNDS|NOT_FOUND|BUSY)\]", raw) or (
                     "还在进行" in raw.partition("\n")[0] and "interrupt_activity" in raw.partition("\n")[0]):
                 db.execute("DELETE FROM garment_orders WHERE scope=? AND code=? AND occasion=?", key)
+
+    try:
+        await asyncio.to_thread(_settle)
     except sqlite3.Error as error:
         # The receipt still belongs to this turn even if updating the local journal fails.
         logger.warning("[shop] Could not settle purchase reservation (%s)", type(error).__name__)

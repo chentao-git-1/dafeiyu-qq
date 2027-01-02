@@ -3,6 +3,7 @@ import hashlib
 import re
 from contextlib import closing
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 
 from dafeiyu.dialogue.old_quotes import private_rows
 from dafeiyu.world.observation import SHANGHAI
@@ -185,7 +186,7 @@ def tag(db,ctx,prompt,shows_face):
 def receipts(root,ctx,job,imports=()):
     path=root/"plugin_data/astrbot_plugin_dafeiyu_draw/works.db"
     if not path.is_file():return []
-    with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=2)) as db:
+    with closing(_connect_db(path.as_uri()+"?mode=ro",uri=True,timeout=2)) as db:
         rows=db.execute("SELECT artifact,completed FROM works WHERE actor=? AND origin=? AND artifact GLOB ? "
                         "AND completed BETWEEN ? AND ? ORDER BY completed",
                         (ctx["actor"],ctx["origin"],"*hm-"+job+"-*",ctx["cutoff"],ctx["now"]+60)).fetchall()
@@ -226,7 +227,7 @@ def legacy(root,ctx,question,previous):
     end=next((r["at"] for r in requests if r["at"]>anchor["at"]),ctx["now"]+1)
     path=root/"plugin_data/astrbot_plugin_dafeiyu_draw/works.db"
     if not path.is_file():return None
-    with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=2)) as db:
+    with closing(_connect_db(path.as_uri()+"?mode=ro",uri=True,timeout=2)) as db:
         if "presentation" not in {r[1] for r in db.execute("PRAGMA table_info(works)")}:return None
         rs=db.execute("SELECT id,completed,description FROM works WHERE actor=? AND origin=? AND presentation='story_photo' "
                       "AND completed>=? AND completed<? AND artifact NOT GLOB '*-hm-*' ORDER BY completed",

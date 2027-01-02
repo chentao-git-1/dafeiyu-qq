@@ -147,9 +147,13 @@ def observed(raw,now):
     if home:
         stocks={}
         for code,item in home.foods().items():
+            if code.startswith("dish-"):continue
             stale=home.stale_count(item)
             if stale<0:continue
             stocks[item.name]=str(max(0,item.count-stale))+item.unit
+        plates,_=meal_evidence.usable_plates(home)
+        for dish,count in plates.items():
+            stocks[dish+"（现成）" if dish in stocks else dish]=f"{count}盘"
         if stocks:facts["已见食材及食物（剔除明确不新鲜部分）"]=stocks
         if home.cold is not None:facts["冰箱内（数量不叠加）"]=[v.name for v in home.cold.values()]
     return facts
@@ -216,7 +220,8 @@ def context(state, now, rosters, raw, auto, work=False, *, epoch=None):
         book=rosters.get(p["opened"])
         mark=None
         if not auto and book is None:continue
-        row={"id":p["id"],"约定开饭":stamp(p["opened"]),"来客":book if book else "待核对，别按发出邀请数算"}
+        guests={k:v for k,v in book.items() if k!="_accepted"} if book else None
+        row={"id":p["id"],"约定开饭":stamp(p["opened"]),"来客":guests or "待核对，别按发出邀请数算"}
         if m.get("menu"):row["自拟菜单"]=m["menu"]
         paid=meal_planner.purchases(reference,m)
         remaining=m

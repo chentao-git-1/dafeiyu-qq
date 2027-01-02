@@ -1,11 +1,44 @@
-"""Recover the existing FishWorld MCP transport from the poller's idle ticks."""
+"""Recover only the configured FishWorld MCP transport from the poller's idle ticks."""
 import asyncio
+import json
 import time
 from contextlib import suppress
 from email.utils import parsedate_to_datetime
 from functools import wraps
 
 from astrbot.api import logger
+
+
+def _missing_manager(context):
+    getter = getattr(context, "get_llm_tool_manager", None)
+    manager = getter() if getter else None
+    runtimes = getattr(manager, "mcp_server_runtime_view", None)
+    if (runtimes is None or "fish-world" in runtimes
+            or "fish-world" in getattr(manager, "_mcp_starting", ())
+            or not callable(getattr(manager, "enable_mcp_server", None))):
+        return None
+    # init_mcp_clients can remove failed entries after waiting for *other*
+    # servers. Do not race its final pass, or a provider that is shutting down.
+    provider = getattr(context, "provider_manager", None)
+    if hasattr(provider, "_mcp_init_task"):
+        init = provider._mcp_init_task
+        if init is None or not init.done() or init.cancelled():
+            return None
+    return manager
+
+
+def _configured_server(manager):
+    # load_mcp_config() creates a default file on a miss. Recovery is read-only.
+    try:
+        with open(manager.mcp_config_path, encoding="utf-8") as stream:
+            data = json.load(stream)
+    except FileNotFoundError:
+        return None
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    cfg = servers.get("fish-world") if isinstance(servers, dict) else None
+    if isinstance(cfg, dict) and cfg.get("active", True) is True and (cfg.get("url") or cfg.get("command")):
+        return cfg
+    return None
 
 
 def _registered_client(context):
@@ -127,13 +160,18 @@ class FishWorldMCPRecovery:
     def _ready(self, client):
         return _connected(client) and client.session is not self.failed_session
 
-    def tick(self, context, binding):
+    def tick(self, context, binding, *, current=None):
         if self.closed:
             return
-        client = _registered_client(context) if binding else None
+        # The manager publishes the runtime before discovery finishes. Let the
+        # task that started it verify the result before adopting that client.
+        starting = self.task is not None and not self.task.done() and self.client is None
+        if starting and binding == self.binding:
+            return
+        client = _registered_client(context) if binding and not starting else None
         if client is not self.client or binding != self.binding:
             was_bound=bool(binding and binding==self.binding and (self.client is not None or self.interrupted))
-            if self.task is not None and not self.task.done():
+            if self.task is not None and not self.task.done() and not self.task.cancelling():
                 self.task.cancel()
             if self.restore:
                 self.restore()
@@ -144,7 +182,13 @@ class FishWorldMCPRecovery:
             self.failures = 0
             self.retry_at = 0.0
             self.failed_session = None
-        if client is None or (self.task is not None and not self.task.done()):
+        if self.task is not None and not self.task.done():
+            return
+        if client is None:
+            if binding and time.monotonic() >= self.retry_at and (manager := _missing_manager(context)):
+                self.task = asyncio.create_task(self._start(context, manager, binding, current),
+                                                name="fishworld-mcp-start")
+                self.task.add_done_callback(_finished)
             return
         if not self._ready(client):
             self.interrupted = True
@@ -160,6 +204,73 @@ class FishWorldMCPRecovery:
         if time.monotonic() >= self.retry_at:
             self.task = asyncio.create_task(self._recover(context, client), name="fishworld-mcp-reconnect")
             self.task.add_done_callback(_finished)
+
+    def _backoff(self, error):
+        self.failures += 1
+        delay = retry_delay(error, self.failures)
+        self.retry_at = time.monotonic() + delay
+        logger.warning("[鱼世界] MCP 重新连接失败（%s），%d 秒后再试", type(error).__name__, delay)
+
+    async def _start(self, context, manager, binding, current):
+        """Use AstrBot's single-server lifecycle, never its bulk initializer."""
+        stop = asyncio.Event()
+        restore = None
+        adopted = False
+
+        def bound():
+            return (not self.closed and binding == self.binding and (current is None or current())
+                    and context.get_llm_tool_manager() is manager)
+
+        def owned():
+            runtime = manager.mcp_server_runtime_view.get("fish-world")
+            return runtime if runtime and runtime.shutdown_event is stop else None
+
+        def observe():
+            nonlocal restore
+            if runtime := owned():
+                restore = _observe_owner(runtime.client)
+
+        try:
+            if not bound():
+                return
+            cfg = await asyncio.to_thread(_configured_server, manager)
+            if not bound() or _missing_manager(context) is not manager:
+                return
+            if not cfg:
+                self.retry_at = time.monotonic() + 30
+                return
+            # Observe only our connection owner, even if its first dial fails.
+            hook = asyncio.get_running_loop().call_soon(observe)
+            try:
+                await manager.enable_mcp_server("fish-world", cfg, shutdown_event=stop, timeout=30)
+            finally:
+                hook.cancel()
+            if not bound() or not owned() or await asyncio.to_thread(_configured_server, manager) != cfg:
+                return
+            runtime = owned()
+            if not bound() or not runtime or stop.is_set():
+                return
+            client = _registered_client(context)
+            tool = manager.get_func("world_now")
+            if (client is not runtime.client or not _connected(client)
+                    or getattr(tool, "mcp_client", None) is not client or not tool.active):
+                raise ConnectionError("FishWorld MCP discovery incomplete")
+            self.client = client
+            self.restore = restore or _observe_owner(client)
+            adopted = True
+            self.recovered()
+        except Exception as error:
+            if bound():
+                self._backoff(error)
+        finally:
+            if not adopted:
+                if restore:
+                    restore()
+                # Never stop a concurrent admin's replacement. The framework's
+                # lifecycle task owns cleanup and removal of its tools.
+                if runtime := owned():
+                    stop.set()
+                    await asyncio.gather(runtime.lifecycle_task, return_exceptions=True)
 
     async def _recover(self, context, client):
         # Recheck after scheduling, before entering the framework's own lock:
@@ -179,10 +290,7 @@ class FishWorldMCPRecovery:
             # list_tools can fail after initialize succeeds. Keep retrying this
             # session, but yield to a new healthy one restored by AstrBot itself.
             self.failed_session = client.session
-            self.failures += 1
-            delay = retry_delay(error,self.failures)
-            self.retry_at = time.monotonic() + delay
-            logger.warning("[鱼世界] MCP 重新连接失败（%s），%d 秒后再试", type(error).__name__, delay)
+            self._backoff(error)
         else:
             if not self.closed and client is self.client:
                 self.recovered()
@@ -193,6 +301,7 @@ class FishWorldMCPRecovery:
             self.restore()
             self.restore=None
         if self.task is not None:
-            self.task.cancel()
+            if not self.task.done() and not self.task.cancelling():
+                self.task.cancel()
             with suppress(asyncio.CancelledError):
                 await self.task

@@ -9,7 +9,8 @@ import time
 from astrbot.api import logger
 from astrbot.core.agent.mcp_client import MCPTool
 
-from . import heartbeat_activity
+from dafeiyu.world.observation import personal_fields
+from . import commitments, fishing_history, heartbeat_activity
 from .core import BEIJING
 from .heartbeat_travel import notice
 from .heartbeat_world import overview_minute, overview_text
@@ -17,8 +18,25 @@ from .heartbeat_world import overview_minute, overview_text
 
 WAIT = 4 * 60
 LIMIT = 5 * 60
-CAST = re.compile(r"^好的[，。]\s*你[^\n。]{0,50}甩出了一竿[（(，,。]")
-FISHING = re.compile(r"(?:在做|同时)：\s*(?:正在)?(?:坐着|站着)?钓鱼")
+CAST = re.compile(r"^好的[，。]\s*你([^\n。]{0,50}?)甩出了一竿[（(，,。]")
+FISHING = re.compile(r"(?:正在)?(?:坐着|站着)?钓鱼(?:中)?")
+DETAIL = re.compile(r"（[^（）]*）|\([^()]*\)|《[^《》]*》|「[^「」]*」|“[^“”]*”")
+
+
+def own_cast(receipt):
+    """Quoted and reported casts cannot start a wait, even inside a successful action."""
+    match = CAST.match(receipt)
+    return bool(match and not re.search(r'说|朋友|听见|如果|上次|昨天|[「“『"]', match[1]))
+
+
+def _epoch(event):
+    if not any(event.get_extra(k) for k in ("fishworld_manual_test","fishworld_manual_wake",
+            "dafeiyu_semantic_forgetting","dafeiyu_public_privacy","cron_job","cron_payload")):
+        value = event.get_extra("dafeiyu_context_epoch")
+        if value is None:
+            return fishing_history.NATIVE_ONLY
+        if type(value) is int and value >= 0:
+            return value
 
 
 def current(state, scope, now):
@@ -42,10 +60,14 @@ def due(cast, now):
 
 def still_fishing(raw):
     for line in raw.splitlines()[1:32]:
-        if not line or line.startswith(("· ", "> ")) or line.endswith(("：", ":")):
+        if not line or line.startswith(("·", ">", "——")) or line.endswith(("：", ":")):
             break
-        if FISHING.match(line):
-            return True
+        field, _, value = line.partition("：")
+        if field in ("在做", "同时"):
+            # A list separator inside a title or a parenthesis does not start an activity.
+            labels = DETAIL.sub("", value)
+            if any(FISHING.fullmatch(part.strip()) for part in labels.split("、")):
+                return True
     return False
 
 
@@ -73,6 +95,39 @@ class Fishing:
     def __init__(self, plugin):
         self.plugin = plugin
         self.lock = asyncio.Lock()
+        self.last_departure = 0
+
+    def _overview(self, event, scope, now):
+        snapshot = event.get_extra("fishworld_heartbeat_snapshot")
+        current_snapshot = getattr(self.plugin,"_heartbeat_current",None)
+        if (not isinstance(snapshot,dict) or snapshot.get("scope")!=scope
+                or type(snapshot.get("at")) not in (int,float) or not 0<=now-snapshot["at"]<=90
+                or snapshot["at"]<=self.last_departure or not current_snapshot or not current_snapshot(event,snapshot)):
+            return ""
+        raw = overview_text(snapshot.get("result"))
+        if overview_minute(raw,datetime.fromtimestamp(now,BEIJING)):
+            return raw
+        return ""
+
+    def _reference(self, event, state, scope, now):
+        epoch = _epoch(event)
+        ledger = state.get("growth_actions")
+        if (epoch is None or event.get_extra("fishworld_due_p0") or event.get_extra("fishworld_peer_notifications")
+                or not isinstance(ledger,dict) or not ledger.get(fishing_history.KEY)):
+            return ""
+        raw = self._overview(event,scope,now)
+        if not raw or event.get_extra("fishworld_heartbeat_snapshot").get("work_notice"):
+            return ""
+        turn = self.plugin._heartbeat_turn(event)
+        if not turn or not turn.free_to_browse:
+            return ""
+        here = fishing_history.site(personal_fields(raw).get("你在"))
+        if not here:
+            data = commitments.scoped(state,epoch) if epoch!=fishing_history.NATIVE_ONLY else None
+            spoken = data and any(s["kind"]=="fishing" for plan in commitments.active(data) for s in commitments.pending(plan))
+            if not spoken and not any(s["kind"]=="fishing" for t in turn.tasks.values() for s in commitments.note_steps(t)):
+                return ""
+        return fishing_history.reference(state,epoch,now,here)
 
     def attach(self, event, request):
         tools = getattr(request, "func_tool", None)
@@ -92,11 +147,21 @@ class Fishing:
             clones[id(tool)] = wrapped
         request.func_tool = copy.copy(tools)
         request.func_tool.tools = [clones.get(id(t), t) for t in tools.tools]
-        cast = current(state, scope, time.time())
-        if cast and time.time() < cast["at"] + LIMIT:
+        now = time.time()
+        cast = current(state, scope, now)
+        if cast and now < cast["at"] + LIMIT:
             hint = "\n这竿还没有结束通知，系统四分钟后自动看鱼情。收到本竿结果就可以自行决定下一步。等待时可以照常聊天。"
-            if hint not in (request.system_prompt or ""):
-                request.system_prompt = (request.system_prompt or "") + hint
+        else:
+            try:
+                hint = self._reference(event,state,scope,now)
+                if hint:
+                    hint = ("\n<!-- BEGIN_FISHWORLD_FISHING_HISTORY -->\n"
+                            + hint.removeprefix("\n") + "\n<!-- END_FISHWORLD_FISHING_HISTORY -->")
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                # Optional notes must never prevent a real heartbeat or an action.
+                hint = ""
+        if hint and hint not in (request.system_prompt or ""):
+            request.system_prompt = (request.system_prompt or "") + hint
 
     async def call(self, tool, event, scope, binding, context, /, **args):
         from .heartbeat_scheduler import native_receipt_text
@@ -118,16 +183,26 @@ class Fishing:
                 check = cast["at"] + WAIT
                 until = datetime.fromtimestamp(check if now < check else cast["at"] + LIMIT, BEIJING)
                 return notice(f"上一竿已经抛出，先等到 {until:%H:%M:%S} 看鱼情。这个动作没执行，不要重复抛竿或提前离开。")
+            if tool.name == "world_go":
+                self.last_departure = now
             result = await tool.call(context, **args)
             found = event.get_extra("dafeiyu_observed_cast")
             recovered = bool(found and found[0] is result and found[1] == scope)
             if recovered:
                 event.set_extra("dafeiyu_observed_cast", None)
-            if tool.name == "world_do" and (recovered or CAST.match(native_receipt_text(tool, result))):
+            receipt = native_receipt_text(tool,result) if tool.name=="world_do" and not recovered else ""
+            if tool.name == "world_do" and (recovered or own_cast(receipt)):
                 at = time.time()
                 async with self.plugin.lock:
                     if bound():
-                        self.plugin.store.data["fishing"] = {"scope": list(scope), "at": at, "check": at + WAIT}
+                        timer = {"scope": list(scope), "at": at, "check": at + WAIT}
+                        # A recovered observation protects the rod but cannot prove when or how it was cast.
+                        if receipt and (epoch:=_epoch(event)) is not None:
+                            place = personal_fields(self._overview(event,scope,at)).get("你在")
+                            facts = fishing_history.conditions(self.plugin.store.data,epoch,receipt,place,at)
+                            if facts:
+                                timer["conditions"] = facts
+                        self.plugin.store.data["fishing"] = timer
                         try:
                             await self.plugin._save_async()
                         except RuntimeError:

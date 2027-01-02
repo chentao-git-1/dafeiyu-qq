@@ -5,7 +5,9 @@ import sys
 import time
 from datetime import datetime
 
+from dafeiyu.world import garden
 from dafeiyu.world.action_checks import Options
+from dafeiyu.world import exercise_receipts as exercise
 from dafeiyu.world.observation import SHANGHAI
 from .current_activity import ActivityView
 from .world_choices import NativeMenu
@@ -457,6 +459,26 @@ async def recipient(plugin,event,turn,args):
     return ""
 
 
+def exercise_choice(event,turn,now):
+    from .action_continuity import current_menu, current_overview, raw_text, recent_activity
+    if (not turn.get("auto") or event.get_extra("fishworld_manual_test")
+            or event.get_extra("fishworld_manual_wake") or event.get_extra("dafeiyu_semantic_forgetting")):
+        return True,{}
+    mem=turn["memory"]
+    if mem.revision!=turn.get("revision"):return False,{}
+    raw=current_overview(event,turn)
+    snapshot=event.get_extra("fishworld_heartbeat_snapshot")
+    observed=(turn.get("menu") or (None,None))[1]
+    if snapshot:
+        if (tuple(snapshot.get("scope") or ())!=mem.identity[0]
+                or snapshot.get("wake_id")!=event.get_extra("fishworld_wake_id")):
+            return False,{}
+        # Receiving a queued heartbeat again is not a new body observation.
+        if raw==raw_text(snapshot.get("result")):observed=snapshot.get("at")
+    return exercise.choices(raw,mem.view,current_menu(turn,now),recent_activity.genuine_signals(event),
+                            observed,now,mem.recent_activity.step)
+
+
 def live_hint(plugin,event,turn):
     """Current turn only. A later tool footer can supersede the wake's packet."""
     from . import action_continuity as actions
@@ -470,6 +492,11 @@ def live_hint(plugin,event,turn):
     guard=event.get_extra("fishworld_heartbeat_travel_guard")
     snapshot=event.get_extra("fishworld_heartbeat_snapshot")
     hints=[shared] if shared else []
+    current,choice=exercise_choice(event,turn,now)
+    if choice:
+        hints.append("运动与休息："+"，".join(k+"="+("、".join(v) if isinstance(v,list) else v) for k,v in choice.items()))
+    elif not current and turn.get("exercise_observed"):
+        hints.append("先前体感只代表观察当时，当前精力和恢复情况未核实。")
     if receipt:=event.get_extra("fishworld_practice_outcome"):
         hints.append("最近一次城市操作核对："+receipt+"。开始或预计结束不等于做完。")
     if (snapshot and guard and getattr(guard,"snapshot",None) is snapshot
@@ -488,11 +515,44 @@ def live_hint(plugin,event,turn):
     return "本轮活动提示（仅供选择，仍可聊天或另作安排）："+" ".join(hints)
 
 
+def _garden_needs(event,fish,now):
+    """Use only the bound kitchen's current menu estimate. Never load or refresh its cache."""
+    kitchen=getattr(fish,"kitchen",None)
+    cache=getattr(kitchen,"cache",None)
+    if not cache or kitchen.closed or kitchen.pending_at or (kitchen.job and not kitchen.job.done()):return {}
+    module=sys.modules.get(type(kitchen).__module__)
+    if not callable(getattr(module,"eligible",None)) or not module.eligible(fish,event):return {}
+    epoch=event.get_extra("dafeiyu_context_epoch")
+    token,home=cache
+    if token!=module.evidence.scope(fish.store.data,epoch) or home.get("epoch")!=epoch:return {}
+    book=home.get("book",{})
+    pantry=module.evidence.current_pantry(book,now)
+    estimate=home.get("estimate") or {}
+    if not pantry or not home.get("menu") or not pantry["at"]<=estimate.get("at",0)<=now:return {}
+    needs=estimate.get("need",{})
+    shortages=module.evidence.current_shortages(book,needs,now)
+    result={}
+    for name,total in needs.items():
+        if name in pantry.get("unknown",()) or name in estimate.get("unverified",()):continue
+        missing=shortages.get(name)
+        if type(total)is not int or total<=0 or estimate.get("missing",{}).get(name)!=missing:continue
+        # An empty shortage result alone does not establish that the pantry covers the dish.
+        held=pantry["stock"].get(name,0)
+        if type(held)is not int or held<0:continue
+        if type(missing)is int and missing>0:result[name]=missing
+        elif held>=total:result[name]=0
+    return result
+
+
 def decision_hints(event,turn,menu,fish,now):
     """Display current constraints before action selection, without filtering tools."""
     mem=turn["memory"]
     from dafeiyu.world.availability import evidence
     out=evidence(mem).hints(now)
+    current_energy,choice=exercise_choice(event,turn,now)
+    if choice:
+        out["运动与休息"]=choice
+        turn["exercise_observed"]=True
     guard=event.get_extra("fishworld_heartbeat_travel_guard")
     snapshot=event.get_extra("fishworld_heartbeat_snapshot")
     def clock(t):return datetime.fromtimestamp(t,SHANGHAI).strftime("%H:%M:%S")
@@ -549,8 +609,14 @@ def decision_hints(event,turn,menu,fish,now):
         out["途中改道"]=dict(当前方式=route.mode,预计到达=clock(route.eta),走法="途中换目的地沿用当前方式")
     if menu and menu.garden:
         out["地里的活"]=dict(几畦一起=menu.garden,虫害={True:"有虫",False:"明确无虫",None:"未见明确标记"}[menu.pests])
-        out["地里的活"]["成熟依据"]={n:("已熟" if ready else "未熟" if ready is False else "只有长势，成熟未知")
-                                   for n,ready in menu.options.plots.items()}
+        if getattr(menu,"field_rows",None):
+            seen=(turn.get("menu") or (None,now))[1]
+            try:
+                needs=_garden_needs(event,fish,now) if turn.get("auto") else {}
+            except (AttributeError,TypeError,KeyError,ValueError,OverflowError):
+                # Optional kitchen evidence must not make the native menu unusable.
+                needs={}
+            out["地里的活"].update(garden.summary(menu.field_rows,seen,now,needs))
         out["地里的活"]["杂草"]={True:"有草",False:"明确无草",None:"未见明确标记"}[menu.options.weeds]
         amount=menu.options.manure
         bag=mem.checks.bag
@@ -575,7 +641,10 @@ def decision_hints(event,turn,menu,fish,now):
         view=personal_fields(current_overview(event,turn)) if 0<=now-stamp<=90 else {}
         if view:
             facts={"核对时间":clock(stamp),"位置":view["你在"]}
-            if view.get("身体"):facts["身体"]=view["身体"]
+            body=view.get("身体","")
+            if body and not current_energy:
+                body=" · ".join(p.strip() for p in body.split("·") if not exercise.energy(p.strip()))
+            if body:facts["身体"]=body
             funds=mem.checks.funds
             if funds and 0<=now-funds[1]<90:facts["钱包贝"]=funds[0]
             bag=mem.checks.bag

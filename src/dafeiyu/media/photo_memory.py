@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 
 from PIL import Image,ImageOps
@@ -74,7 +75,7 @@ class PhotoMemoryStore:
 
     @contextmanager
     def connect(self):
-        db=sqlite3.connect(str(self.path),timeout=3);db.row_factory=sqlite3.Row
+        db=_connect_db(str(self.path),timeout=3);db.row_factory=sqlite3.Row
         try:
             with db:yield db
         finally:db.close()

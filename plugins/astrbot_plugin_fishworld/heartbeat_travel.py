@@ -10,7 +10,7 @@ import aiohttp
 from astrbot.core.agent.mcp_client import MCPTool
 from mcp.types import CallToolResult, TextContent
 
-from . import heartbeat_activity
+from . import heartbeat_activity, wardrobe_choices
 from .core import BEIJING
 from .heartbeat_world import CLOCK, overview_text
 
@@ -53,34 +53,27 @@ def notice(text):
 
 def cold_departure(raw, now):
     """The weather in the heading is outdoors; the body may still be warm indoors."""
-    lines = raw.partition("\n\n")[0].splitlines()
-    if not lines:
+    home = wardrobe_choices.home_outfit(raw, now)
+    if not home or home[0] > 10:
         return False
-    header, _, weather = lines[0].partition(" · ")
-    at = datetime.fromtimestamp(now, BEIJING)
-    stamp = CLOCK.fullmatch(header)
-    if not stamp or not any((t.strftime("%m-%d"), t.strftime("%H:%M")) == stamp.groups()
-                            for t in (at - timedelta(minutes=1), at, at + timedelta(minutes=1))):
+    outfit = home[1]
+    if re.search(r"厚外套|大衣|棉服|棉袄|羽绒|保暖外套|加绒|加厚|[（(，、]厚[，、）)]", outfit):
         return False
-    temp = re.search(r"(-?\d+(?:\.\d+)?)\s*(?:°C|℃)", weather)
-    fields = {}
-    for line in lines[1:32]:
-        if line.startswith(("·", ">")) or line.endswith(("：", ":")):
-            break
-        key, _, value = line.partition("：")
-        fields.setdefault(key, value.strip())
-    return bool(temp and float(temp[1]) <= 10 and re.fullmatch(r"(?:在)?(?:自己)?家(?:里|中)?(?:（[^（）]{1,24}）)?", fields.get("你在", ""))
-                and re.search(r"睡衣|居家|拖鞋", fields.get("穿着", ""))
-                and not re.search(r"厚外套|棉服|羽绒|保暖外套", fields["穿着"]))
+    return bool(re.search(r"睡衣|居家|拖鞋|短袖|短裤|夏装|单衣|轻薄|薄(?:款|衬衫|长袖|外套|毛衣|卫衣|针织衫|T恤)|[（(，、]薄[，、）)]", outfit))
 
 
 def attach_departure_check(plugin, event, request):
+    wardrobe_choices.clear(request)
     original = getattr(request, "func_tool", None)
     move = original.get_tool("world_go") if original else None
     read = original.get_tool("world_now") if original else None
     if not all(isinstance(t, MCPTool) and t.mcp_server_name == "fish-world" and t.active for t in (move, read)):
         return
     scope = plugin.follow_scope(event)
+    update = original.get_tool("world_update")
+    can_choose = (isinstance(update, MCPTool) and update.mcp_server_name == "fish-world" and update.active
+                  and update.mcp_tool.name == "world_update" and "outfit" in update.parameters.get("properties", {}))
+    wardrobe_choices.attach(plugin, event, request, scope if can_choose else None)
     if not scope or getattr(move, "_departure_event", None) is event:
         return
 
@@ -94,7 +87,7 @@ def attach_departure_check(plugin, event, request):
         keep_outfit = not event.get_extra("fishworld_wake_id") and re.search(
             r"(?:别|不用|无需)换衣|就穿(?:这身|睡衣)(?:出去|出门)", event.message_str or "")
         if (args.get("by") in ("walk", "bike", "ebike", "bus", "subway", "taxi") and not keep_outfit
-                and args.get("place") not in (None, "home", "家")
+                and isinstance(args.get("place"), str) and args["place"].strip() not in ("", "home", "家")
                 and not event.get_extra("fishworld_clothing_considered")):
             snapshot = event.get_extra("fishworld_heartbeat_snapshot")
             observed = event.get_extra("fishworld_departure_overview")
@@ -114,7 +107,11 @@ def attach_departure_check(plugin, event, request):
                 return notice("本次出行的会话绑定已经变化。")
             if cold_departure(raw, time.time()):
                 event.set_extra("fishworld_clothing_considered", True)
-                return notice("还在家，外头冷，身上是居家穿着，这次没有出发。先看自己的衣柜，"
+                option = ""
+                if (can_choose and snapshot and snapshot.get("scope") == scope and plugin._heartbeat_current(event, snapshot)
+                        and not event.get_extra("dafeiyu_public_privacy") and plugin.watch_key_matches()):
+                    option = wardrobe_choices.departure_option(raw, args["place"], time.time())
+                return notice(f"还在家，外头冷，这身出门可能偏薄，这次没有出发。{option}可以看看自己的衣柜，"
                               "想换就用 world_update 的真实 outfit 并确认穿好。若决定照旧出门，可以再次选这趟行程。")
         return await move.call(context, **args)
 
@@ -130,10 +127,23 @@ class TravelGuard:
         self.event = event
         self.snapshot = snapshot
         self.trip = trip_from(snapshot["result"], snapshot["at"])
-        self.activity, self.compatible = heartbeat_activity.from_overview(overview_text(snapshot["result"]), snapshot["at"])
-        self.conflict = None
+        self.minute, self.activity, self.compatible = heartbeat_activity.dated_overview(
+            overview_text(snapshot["result"]), snapshot["at"])
+        self._conflicts = set()
         self.lock = asyncio.Lock()
         self.names = None
+
+    @property
+    def conflict(self):
+        return self.activity if self._conflicts else None
+
+    def accept_minute(self, stamp):
+        # A prior minute can still be within clock tolerance. A fresh idle
+        # observation may release the guard, an older or unreadable one may not.
+        if stamp is None or self.minute is not None and stamp < self.minute:
+            return False
+        self.minute = stamp
+        return True
 
     def bound(self, context):
         return (getattr(context.context, "event", self.event) is self.event
@@ -182,8 +192,14 @@ class TravelGuard:
                     and heartbeat_activity.interrupts(original.name, args, self.compatible)):
                 label, end = self.activity
                 until = datetime.fromtimestamp(end, BEIJING).strftime("%H:%M")
-                retry = self.conflict == self.activity
-                self.conflict = self.activity
+                # Different alternatives can compete with the same foreground
+                # activity. Tokens and free-form reasons do not change the action.
+                if original.name == "world_go":
+                    choice = ("world_go", str(args.get("place")), str(args.get("by")), args.get("alone") is True)
+                else:
+                    choice = ("world_do", args["id"], str(args.get("count", 1)))
+                retry = choice in self._conflicts
+                self._conflicts.add(choice)
                 status = "进度未变，相同请求不会加快结束。" if retry else "这次没发出新动作，以免提前结束当前活动。"
                 return notice(f"「{label}」还在进行，预计 {until} 结束。{status}"
                               f"可先聊聊天或结束本轮，等完成后再决定。想现在改做别的，填 interrupt_activity 为「{label}」。")
@@ -196,18 +212,24 @@ class TravelGuard:
             result = await original.call(context, **args)
             if (getattr(result, "meta", None) or {}).get("dafeiyu_local_action_notice"):
                 return result
-            if original.name == "world_now" and overview_text(result):
-                self.trip = trip_from(result, time.time())
-                self.activity, self.compatible = heartbeat_activity.from_overview(overview_text(result), time.time())
+            previous = self.activity
+            if original.name == "world_now":
+                read_at = time.time()
+                stamp, activity, compatible = heartbeat_activity.dated_overview(overview_text(result), read_at)
+                if self.accept_minute(stamp):
+                    self.trip = trip_from(result, read_at)
+                    self.activity, self.compatible = activity, compatible
+                    self._conflicts = {key for key in self._conflicts
+                                       if key[0] != "world_do" or key[1] not in self.compatible}
             if original.name in ("world_do", "world_go"):
                 from .heartbeat_scheduler import native_receipt_text
-                updated, activity = heartbeat_activity.from_footer(native_receipt_text(original, result), time.time())
-                if updated:
+                stamp, activity = heartbeat_activity.dated_footer(native_receipt_text(original, result), time.time())
+                if self.accept_minute(stamp):
                     self.activity = activity
                     if original.name == "world_go":
                         self.compatible.clear()
-            if self.activity != self.conflict:
-                self.conflict = None
+            if self.activity != previous:
+                self._conflicts.clear()
             if original.name == "world_go" and args.get("by") and not getattr(result, "isError", False):
                 meta = getattr(result, "meta", None) or {}
                 text = next((p.text for p in getattr(result, "content", ()) if getattr(p, "type", None) == "text"), "")

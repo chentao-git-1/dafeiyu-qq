@@ -6,17 +6,19 @@ import asyncio
 from collections import Counter
 from contextlib import closing
 import copy
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import json
 import logging
 import math
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 
 from . import meal_evidence as evidence, meal_planner as planner
 from dafeiyu.world.home_storage import Home
+from dafeiyu.world import fishing_receipts, meal_receipts
 
 LOG = logging.getLogger(__name__)
 ZONE = evidence.ZONE
@@ -35,7 +37,8 @@ MOVE = re.compile(r"^你把\s*[「“]?(?:(\d+)\s*([^\d\s]))?\s*("+NAME+r")(?:�
 SELL = re.compile(r"^(?:你(?:在[^，。#\n]{1,38})?|在海鲜排档)(?:卖了|卖掉了|卖出了)\s*"
                   r"((?:[1-9]\d*\s*条"+NAME+r")(?:、\s*[1-9]\d*\s*条"+NAME+r")*)[，,]\s*"
                   r"(?:共)?(?:换得|得到|得了|收入|赚了|收到|卖得|拿到|获得)了?\s*([1-9]\d*)\s*贝")
-PEER = re.compile(r"^([\u3400-\u9fffA-Za-z·]{1,18})#(\d{1,12})（(?:消息|当面|留言)[，,]\s*(?:今天|昨天|前天|(?:\d{4}-)?\d\d-\d\d)\s+\d\d:\d\d[^（）]*）[：:]$")
+PEER = re.compile(r"^([\u3400-\u9fffA-Za-z·]{1,18})#(\d{1,12})（(?:消息|当面|留言)[，,]\s*"
+                  r"(今天|昨天|前天|(?:\d{4}-)?\d\d-\d\d)\s+(\d\d:\d\d)(?:[，,][^（）]*)?）[：:]$")
 # These ingredients came from recorded city lessons. Never infer a recipe
 # from its name. Only enrich dishes independently present in this kitchen.
 LESSONS = {
@@ -126,15 +129,34 @@ def learn(home,text,at):
                 entry.setdefault("learned",at)
 
 
-def observe_people(home,raw,at):
+def spoken_at(day,clock,at):
+    today=datetime.fromtimestamp(at,ZONE).date()
+    try:
+        if day in ("今天","昨天","前天"):
+            day=(today-timedelta(days=("今天","昨天","前天").index(day))).isoformat()
+        elif len(day)==5:
+            year=today.year-int(day>today.strftime("%m-%d"))
+            day=f"{year}-{day}"
+        return datetime.fromisoformat(day+"T"+clock).replace(tzinfo=ZONE).timestamp()
+    except (ValueError,OverflowError):
+        return 0
+
+
+def observe_people(home,raw,at,cutoff=0):
     lines=raw.splitlines()
     for first,quote in zip(lines,lines[1:]):
         who=PEER.fullmatch(first)
         if not who or not quote.startswith("> "):continue
         match=re.fullmatch(r"我(?:最|很|挺)?(喜欢|爱|不喜欢|不爱)吃("+NAME+r")[。！!~～]?",quote[2:].strip())
         if not match or match[2] not in dishes(home):continue
+        said=spoken_at(who[3],who[4],at)
+        if not cutoff<said<=at:continue
         label=who[1]+"#"+who[2]
-        home["guests"].setdefault(label,{})[match[2]]=["不爱吃" if match[1].startswith("不") else "喜欢吃",at]
+        taste="不爱吃" if match[1].startswith("不") else "喜欢吃"
+        prior=home["guests"].setdefault(label,{}).get(match[2])
+        if prior and prior[1]>said:continue
+        if prior and prior[1]==said and prior[0]!=taste:taste="待核实"
+        home["guests"][label][match[2]]=[taste,said]
 
 
 def layout(home,raw,at):
@@ -145,7 +167,7 @@ def layout(home,raw,at):
         stale=h.stale_count(item)
         notes=" ".join(d[code].notes for d in (h.owned,h.ingredients,h.cold,h.cabinet,h.plates) if d and code in d)
         status=("待核实" if stale<0 else f"{stale}{item.unit}不新鲜" if stale else
-                "快不新鲜" if re.search("快要?(?:不新鲜|坏|过期)|即将到期|放不了多久",notes) else
+                "快不新鲜" if evidence.URGENT.search(notes) else
                 "已标新鲜" if re.search("还很新鲜|刚买|仍新鲜|新鲜的",notes) else "未标")
         places={}
         for label,items in (("冰箱",h.cold),("储物柜",h.cabinet)):
@@ -178,16 +200,18 @@ def native_event(text,home):
     if not text or text.startswith((">","[")):return
     line=re.sub(r"^好的[，。]\s*","",text.splitlines()[0]).strip()
     if m:=COOK.match(line):
+        if meal_receipts.DISPUTED_COOK.search(line):return
         name=m[1]
         rating="特别好吃" if "做得特别好吃" in line else "好吃" if "做得好吃" in line else ""
         milestone=re.search(r"做了\s*(\d+)\s*锅，"+re.escape(name)+r"算(拿手|熟手)了",line)
         return "出锅",name,int(m[2]or 1),"份",None,dict(rating=rating,skill=milestone[2]if milestone else "",total=int(milestone[1])if milestone else 0)
-    if line.startswith("钓鱼：") and (m:=CATCH.search(line)) and not re.search("脱钩|没钓到|空空",line):
+    if line.startswith("钓鱼：") and (m:=CATCH.search(line)) and fishing_receipts.possible(line):
         return "钓获",m[2],int(m[1]),"条",None,{}
-    if m:=re.match(r"^吃(?:一[个份碗盘杯])?("+NAME+r")结束了(?:[。，！\s]|$)",line):
-        return "吃过",m[1],1,"次",None,{}
-    if (m:=re.match(r"^吃(?:一[个份碗盘杯])?("+NAME+r")[：:]",line)) and re.search("吃完了|吃好了|吃光了|吃饱了",line):
-        return "吃过",m[1],1,"次",None,{}
+    if line.startswith("吃"):
+        # Keep kitchen-specific completion variants, but never infer a meal from fullness.
+        result=meal_receipts.outcome(re.sub(r"吃(?:好|光)了(?=[，,。！!]|$)","吃完了",line))
+        if result and result[0]=="meal_finished":
+            return "吃过",re.sub(r"^一[个份碗盘杯]","",result[1]),1,"次",None,{}
     if (m:=BUY.match(line)) and food(m[3],home):
         return "买菜",m[3],int(m[1]),m[2],int(m[4]),{}
     if sale:=sales(line):return sale[0]
@@ -202,6 +226,8 @@ def record(db,token,home,ts,entry,source):
     if not entry:return False
     kind,name,n,unit,amount,detail=entry
     if not n or n<0 or not re.fullmatch(NAME,name):return False
+    if kind=="吃过" and db.execute("SELECT 1 FROM kitchen_events WHERE scope=? AND at=? AND kind=? AND name=?",
+                                  (token,ts,kind,name)).fetchone():return False
     identity=hashlib.sha256(repr((source,ts,kind,name,n,amount)).encode()).hexdigest()
     if not db.execute("INSERT OR IGNORE INTO kitchen_events VALUES(?,?,?,?,?,?,?,?,?)",
                 (token,identity,ts,kind,name,n,unit,amount,json.dumps(detail,ensure_ascii=False))).rowcount:return False
@@ -245,8 +271,7 @@ def record(db,token,home,ts,entry,source):
         if desired and (kind=="丢弃" or desired=={"入菜":"做菜","送出":"送人","卖鱼":"卖掉","冷藏":"冷藏"}.get(kind)):
             home["fish"].pop(name)
             home["choice_at"]["fish"]=ts
-    if ts>home["book"].get("pantry",{}).get("at",0):
-        home["book"]["dirty"]=max(home["book"].get("dirty",0),ts)
+    evidence.invalidate(home["book"],ts)
     return True
 
 
@@ -275,7 +300,7 @@ def warm_start(db,token,home,root,binding,key,epoch,cutoff):
     if prices.is_file() and prices.resolve()==prices:
         purchases=Counter()
         try:
-            with closing(sqlite3.connect(prices.as_uri()+"?mode=ro",uri=True,timeout=.8))as c:
+            with closing(_connect_db(prices.as_uri()+"?mode=ro",uri=True,timeout=.8))as c:
                 rows=c.execute("SELECT occurred,amount,note FROM expenses WHERE scope=? ORDER BY occurred",(token,))
                 for when,amount,line in rows:
                     entry=native_event(line,home)
@@ -361,11 +386,26 @@ def apply_choice(home,choice,at):
         home["choice_at"][k]=at
 
 
+def menu_needs(book,menu,now):
+    needs=Counter()
+    unverified=[]
+    spices=set()
+    for name,qty in Counter(menu).items():
+        recipe=book["recipes"].get(name,{})
+        if not recipe.get("needs"):unverified.append(name)
+        for item,count in recipe.get("needs",{}).items():needs[item]+=count*qty
+        spices.update(recipe.get("season",()))
+    current=evidence.current_pantry(book,now)
+    unverified.extend(item for item in needs if item in current.get("unknown",()))
+    return dict(need=dict(needs),missing=evidence.current_shortages(book,needs,now),
+                unverified=unverified,spices=sorted(spices),at=now)
+
+
 def prepare(home,now):
     """Run away from the QQ request. Values in the preview never execute a purchase."""
     enrich(home)
     book=home["book"]
-    current=book.get("pantry",{})
+    current=evidence.current_pantry(book,now)
     stock=current.get("stock",{})
     available=book.get("available",{}).get("items",{})
     recipes=book["recipes"]
@@ -383,56 +423,104 @@ def prepare(home,now):
         for item,price in items.items():
             if item in seen or item in stock or item in home["buy"]:
                 home["offers"].setdefault(item,{})[shop]=price
-    menu=Counter(home["menu"])
     # Advice only. A bought package isn't credited until observed in the total.
-    needs=Counter()
-    unverified=[]
-    spices=set()
-    unknown=current.get("unknown",[])
-    for name,qty in menu.items():
-        r=recipes.get(name,{})
-        if not r.get("needs"):unverified.append(name)
-        for item,count in r.get("needs",{}).items():needs[item]+=count*qty
-        spices.update(r.get("season",()))
-    lacking={}
-    if current and not book.get("dirty"):
-        for item,qty in needs.items():
-            have=stock.get(item,current.get("plates",{}).get(item,0))
-            if item in unknown:unverified.append(item)
-            elif qty>have:lacking[item]=qty-have
-    comparison=planner.compare(book,{"list":[f"{k}×{n}" for k,n in home["buy"].items()]},
-                               lacking,{},now,now+1,book.get("wallet",{}).get("amount"))
-    home["estimate"]=dict(need=dict(needs),missing=lacking,unverified=unverified,
-                          spices=sorted(spices),comparison=comparison,at=now)
-    home["ready"]=[k for k,v in available.items() if v.get("can",0)>0]
-    home["urgent"]=[r["name"]for r in home.get("storage",{}).get("rows",[])if r["status"]=="快不新鲜"]
+    estimate=home["estimate"]=menu_needs(book,home["menu"],now)
+    estimate["comparison"]=planner.compare(book,{"list":[f"{k}×{n}" for k,n in home["buy"].items()]},
+                                            estimate["missing"],{},now,now+1,book.get("wallet",{}).get("amount"))
+    home["ready"]=[k for k,v in evidence.current_menu(book,now).items() if v.get("can",0)>0]
+    home["urgent"]=sorted(set(current.get("urgent",()))|set(current.get("urgent_plates",())))
     home["recent"]=sorted(home["eaten"],key=lambda k:-home["eaten"][k][1])[:4]
     home["familiar"]=sorted(home["cooked"],key=lambda k:-home["cooked"][k]["runs"])[:5]
 
 
-def suggestion(home,raw,text,auto,now):
+def table_tastes(home,rosters,offer,options):
+    """Match only accepted IDs at the active meal time. Never join on a nickname."""
+    result={}
+    for plan in offer.get("plans",()):
+        if plan.get("id") not in offer.get("hosting",{}):continue
+        when=plan["opened"]
+        roster=rosters.get(when,{})
+        people=roster.get("_accepted",{})
+        if not people or len(people)!=roster.get("已答应人数"):continue
+        table={}
+        for peer,name in people.items():
+            latest={}
+            for label,tastes in home["guests"].items():
+                if label.rpartition("#")[2]!=peer:continue
+                for dish,(taste,at) in tastes.items():
+                    old=latest.get(dish)
+                    if not old or at>old[1]:latest[dish]=(taste,at)
+                    elif at==old[1] and taste!=old[0]:latest[dish]=("待核实",at)
+            if not latest:continue
+            known={dish:row[0] for dish,row in latest.items()}
+            liked=sorted(d for d,t in known.items() if t=="喜欢吃" and d in options)
+            person={"曾明确说过":known}
+            if liked:person["喜欢且本次可做或有现成"]=liked
+            table[name+"#"+peer]=person
+        if table:result[plan["id"]]={"约定开饭":date(when),"已答应":table}
+    return result
+
+
+def dish_options(home,book,pan,menu):
+    """Show the evidence for each option, without choosing or allocating shared stock."""
+    plates=pan.get("plates",{})
+    urgent=set(pan.get("urgent",()))
+    result={}
+    for name in sorted(set(plates)|set(menu)):
+        count=menu.get(name,{}).get("can",0)
+        if not count and not plates.get(name):continue
+        row={}
+        if count:
+            row["单独最多可做"]=count
+            expiring=urgent.intersection(book["recipes"][name]["needs"])
+            if expiring:row["用到临期食材"]=sorted(expiring)
+        if plates.get(name):
+            row["现成盘数"]=plates[name]
+            if name in pan.get("urgent_plates",()):row["有临期标记"]=True
+        if name in home["taste"]:row["自记口味"]=home["taste"][name]
+        if name in home["eaten"]:row["上次吃过"]=date(home["eaten"][name][1])
+        result[name]=row
+    return result
+
+
+def suggestion(home,raw,text,auto,now,*,offer=None,rosters=None,stamp=None,pending_at=0):
     if not home:return
     book=home["book"]
-    pan=book.get("pantry",{})
-    at=pan.get("at")
     focus=set(home["menu"])
     direct=bool(TOPIC.search(text))
     if not auto and not direct and not any(k in text for k in book["recipes"]):return
     current=raw[:1600]
-    fresh=at and not book.get("dirty") and 0<=now-at<300
     fish=bool(re.search(r"鱼获|钓|卖鱼|送鱼|海鲜|鱼市",text+current))
     shop=bool(re.search(r"买菜|采购|菜市场|超市|露水集|买点|食材",text+current))
     near=any(0<=now-r["at"]<900 for r in home["catch"].values() if r["kind"]=="钓获")
-    relevant=direct or shop or fish or near or home["menu"] or home["buy"] or home["fish"]
+    hosting=(offer or {}).get("hosting",{})
+    relevant=direct or shop or fish or near or home["menu"] or home["buy"] or home["fish"] or hosting
     if auto and not (relevant or SIGNAL.search(text) or re.search(r"你在：家(?: · 厨房)?(?:\n|$)|很饿|有点饿|肚子饿|饿了|刚下班|^做好了：",current,re.M)):return
+    # The queue writes later. Use a new kitchen view immediately without mutating the cache.
+    if pending_at:
+        book=dict(book)
+        evidence.invalidate(book,pending_at)
+    at=book.get("pantry",{}).get("at",0)
+    if stamp and stamp>=at and re.search(r"^你在：家(?: · [^·\n]{1,16})?$",raw,re.M):
+        preview=dict(book,recipes=dict(book["recipes"]))
+        if evidence.capture(preview,raw,stamp):book=preview
+    at=book.get("pantry",{}).get("at")
+    pan=evidence.current_pantry(book,now)
+    menu=evidence.current_menu(book,now)
+    options=dish_options(home,book,pan,menu)
+    tables=table_tastes(home,rosters or {},offer or {},options)
+    urgent=sorted(set(pan.get("urgent",()))|set(pan.get("urgent_plates",())))
+    fresh=bool(pan)
     packet={"说明":GUIDE,"上次盘点":date(at) if at else "待查","核实":("数量仅供参考，行动前看当前菜单" if fresh else "库存可能有变化，不能当作现在的数量，必要时看厨房或物品清单"),
-            "上次厨房可做":home["ready"],"最近吃过":home["recent"],"常做":home["familiar"],
+            "本次可选（共用食材不叠加）":options,"最近吃过":home["recent"],"常做":home["familiar"],
             "她自己的口味":home["taste"],"想做":home["menu"],"想买件数":home["buy"],"鱼获打算":home["fish"]}
-    if at:
+    if fresh:
         packet.update(上次可用份数=pan.get("stock",{}),包装余量待查=pan.get("unknown"),现成菜记录=pan.get("plates",{}))
-    if home["urgent"]:packet["上次快不新鲜"]=home["urgent"]
-    if home["guests"]:packet["鱼友明确说过的口味仅供相处参考"]={k:{n:x[0]for n,x in v.items()}for k,v in home["guests"].items()}
-    if home["guests"] or "请客" in text:packet["招待"]="结合你对鱼友的感受和已有约定，想请谁、做什么由你。未收到答复不算赴约。"
+    if urgent:packet["上次快不新鲜"]=urgent
+    if tables:packet["按饭约核实的口味"]=tables
+    if not hosting and home["guests"] and re.search("请客|招待|口味|邀请|爱吃",text):
+        packet["鱼友曾说过的口味（不代表赴约）"]={k:{n:x[0]for n,x in v.items()}for k,v in home["guests"].items()}
+    if hosting or "请客" in text:packet["招待"]="结合你对鱼友的感受和已有约定，想请谁、做什么由你。未收到答复不算赴约。"
     if fish or near or home["fish"]:
         packet["近期鱼获去向"]={k:[date(r["at"]),r["kind"],r["qty"]]for k,r in home["catch"].items()}
         packet["鱼能做的菜"]={k:n for k,n in home["use_for"].items()if FISH.search(k)}
@@ -440,19 +528,20 @@ def suggestion(home,raw,text,auto,now):
             if key in pan.get("stock",{}) or key in text or now-home["catch"][key]["at"]<900:
                 focus.update(home["use_for"].get(key,[]))
     focus.update(k for k in book["recipes"] if k in text)
-    focus.update(k for item in home["urgent"]for k in home["use_for"].get(item,[]))
+    focus.update(k for item in urgent for k in home["use_for"].get(item,[]) if k in options)
     if direct or "厨房" in raw[:120] or "菜谱" in text or home["menu"] or shop:
-        packet["会做但上次有缺项"]={k:v.get("missing")or v.get("tool")for k,v in book.get("available",{}).get("items",{}).items()if "can" not in v}
+        packet["会做但上次有缺项"]={k:v.get("missing")or v.get("tool")for k,v in menu.items()if "can" not in v}
     if focus:
         packet["菜谱"]={k:[r.get("needs"),r.get("season"),r.get("tool"),r.get("minutes")]for k,r in book["recipes"].items()if k in focus}
         packet["菜谱列"]="食材份数、调料、厨具、分钟；空值待核实"
     if home["menu"] or home["buy"]:
-        est=home["estimate"]
+        est=home["estimate"] if book is home["book"] else menu_needs(book,home["menu"],now)
         packet["菜单总需"]=est["need"]
         packet["另查调料"]=est["spices"]
         packet["用量待查"]=est["unverified"]
-        if fresh:packet["按盘点尚缺"]=est["missing"]
-        if est["comparison"]:packet["买菜试算非决定"]=est["comparison"]
+        if fresh:
+            packet["按盘点尚缺"]=est["missing"]
+            if est.get("comparison"):packet["买菜试算非决定"]=est["comparison"]
     if shop or home["buy"]:
         packet["上次看到的贝壳"]=book.get("wallet",{}).get("amount")
         packet["店铺营业记录"]={k:v.get("hours")for k,v in book.get("hours",{}).items()}
@@ -477,20 +566,20 @@ def eligible(plugin,event):
 def permission(folder):
     path=folder.parent/"dafeiyu_dialogue/learning.db"
     if not path.is_file() or path.resolve()!=path:return None,None
-    with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=2))as db:
+    with closing(_connect_db(path.as_uri()+"?mode=ro",uri=True,timeout=2))as db:
         epoch=db.execute("SELECT epoch FROM context_privacy_clock WHERE id=1").fetchone()
         cutoff=db.execute("SELECT coalesce(max(at),0) FROM privacy_barriers WHERE platform=?",("dafeiyu-qq",)).fetchone()[0]
     return (epoch[0]if epoch else None),cutoff
 
 
-def remember_view(home,raw,at):
+def remember_view(home,raw,at,cutoff=0):
     book=home["book"]
     old=book.get("recipes",{}).copy()
     if not evidence.capture(book,raw,at):return
     for name,row in old.items():
         if name in book["recipes"]:book["recipes"][name]={**row,**book["recipes"][name]}
     if at>=home.get("storage",{}).get("at",0):layout(home,raw,at)
-    observe_people(home,raw,at)
+    observe_people(home,raw,at,cutoff)
 
 
 def fresh_home(initial):
@@ -506,7 +595,7 @@ def compute(folder,binding,key,initial,expected,items):
     token=hashlib.sha256(repr((owner,key,epoch)).encode()).hexdigest()
     path=folder/"kitchen.db"
     if path.resolve()!=path:raise ValueError("kitchen path")
-    with closing(sqlite3.connect(path,timeout=3))as db,db:
+    with closing(_connect_db(path,timeout=3))as db,db:
         path.chmod(0o600)
         db.executescript(SCHEMA)
         db.execute("BEGIN IMMEDIATE")
@@ -523,7 +612,7 @@ def compute(folder,binding,key,initial,expected,items):
         for kind,at,value,code in items:
             if at<=cutoff:continue
             if kind=="view":
-                remember_view(home,value,at)
+                remember_view(home,value,at,cutoff)
             elif kind=="find":
                 evidence.find(home["book"],value,at)
             elif kind=="choice":
@@ -533,14 +622,16 @@ def compute(folder,binding,key,initial,expected,items):
                     learn(home,value.splitlines()[0],at)
                 if kind=="action":
                     evidence.receipt_delta(home["book"],"world_do",{"id":code},value,at)
-                    observe_people(home,value,at)
+                    observe_people(home,value,at,cutoff)
                 if sale:=sales(value):
                     for part in sale:record(db,token,home,at,part,kind)
                     continue
                 entry=native_event(value,home)
                 if entry:record(db,token,home,at,entry,kind)
+                elif kind=="notice" and meal_receipts.outcome(value):
+                    evidence.invalidate(home["book"],at)
                 elif kind=="action" and code.startswith(("carry-","leave-","fridge-","throw-","cook-","eat-","pick-","sell-","give-")):
-                    home["book"]["dirty"]=max(home["book"].get("dirty",0),at)
+                    evidence.invalidate(home["book"],at)
         home["epoch"]=epoch
         prepare(home,time.time())
         serialized=json.dumps(home,ensure_ascii=False,allow_nan=False,separators=(",",":"))
@@ -557,6 +648,7 @@ class Kitchen:
         self.queue=asyncio.Queue()
         self.cache=None
         self.job=None
+        self.pending_at=0
         self.closed=False
 
     def push(self,items,expected=None):
@@ -566,6 +658,9 @@ class Kitchen:
         origin,key=identity(s)
         binding=s.get("binding")or {}
         if not origin or not key or binding.get("group_id") or not origin.startswith("dafeiyu-qq:FriendMessage:"):return
+        # A live kitchen view may already be newer than a receipt waiting on SQLite.
+        for kind,at,_,_ in items:
+            if kind in ("view","action","notice"):self.pending_at=max(self.pending_at,at)
         self.queue.put_nowait(((origin,key),expected,items))
         if not self.job or self.job.done():self.job=asyncio.create_task(self.drain())
 
@@ -589,6 +684,7 @@ class Kitchen:
             except Exception as error:
                 LOG.warning("[kitchen] record=%s",type(error).__name__)
             finally:self.queue.task_done()
+        self.pending_at=0
 
     async def close(self):
         self.closed=True
@@ -612,7 +708,7 @@ class Kitchen:
             name="world_do"
         if name=="world_do":
             action=str(args.get("id",""))
-            if (not action.startswith(("fridge-","throw-","leave-","carry-","cook-","eat-","pick-","sell-","give-"))
+            if (not action.startswith(("fridge-","throw-","leave-","carry-","cook-","eat-","pick-","sell-","give-","take-"))
                     and not re.search(r"鱼获|以后在家能做|你买了|你卖|送给了|你把|喜欢吃|爱吃|收获了|上菜",raw)):return
         elif name=="world_find" and not re.search("超市|露水集|菜市场|菜场|杂货铺",raw):return
         elif name=="world_now" and not relevant_view(raw):return
@@ -632,6 +728,7 @@ class Kitchen:
         if not eligible(p,event):return
         epoch=event.get_extra("dafeiyu_context_epoch")
         token=evidence.scope(p.store.data,epoch)
+        pending_at=self.pending_at
         if raw and relevant_view(raw):self.push([("view",stamp,raw,"")],epoch)
         if not self.cache or self.cache[0]!=token:
             self.cache=None
@@ -642,7 +739,8 @@ class Kitchen:
         if auto:
             words=" ".join([str((p.store.data.get("world_intention")or {}).get("next","")),
                            *[str(v.get("title")or "")for v in offer.get("plans",())]])
-        packet=suggestion(home,raw,words,auto,now)
+        packet=suggestion(home,raw,words,auto,now,offer=offer,rosters=event.get_extra("fishworld_meal_rosters"),
+                          stamp=stamp,pending_at=pending_at)
         if packet:
             offer["kitchen"]=(token,epoch,now)
             LOG.info("[kitchen] context=%s recipes=%d", "world" if auto else "private",len(home["book"]["recipes"]))

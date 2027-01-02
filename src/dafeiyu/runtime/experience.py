@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import math
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 
 from dafeiyu.initiative.contact_budget import BEIJING
@@ -16,7 +17,7 @@ def save(path, turn_id, received, receipts, tools, retries, invalid, unresolved)
     interim = any(r.get('kind')=='interim' for r in receipts)
     path=Path(path)
     path.parent.mkdir(parents=True,exist_ok=True)
-    with closing(sqlite3.connect(path,timeout=2)) as db, db:
+    with closing(_connect_db(path,timeout=2)) as db, db:
         db.execute('''CREATE TABLE IF NOT EXISTS experience_turns(
             id TEXT PRIMARY KEY, received REAL NOT NULL, first_ms INTEGER, tools INTEGER NOT NULL,
             retries INTEGER NOT NULL, invalid INTEGER NOT NULL, unresolved INTEGER NOT NULL, interim INTEGER NOT NULL)''')
@@ -30,7 +31,7 @@ def save(path, turn_id, received, receipts, tools, retries, invalid, unresolved)
 @contextmanager
 def read_db(path):
     uri = Path(path).resolve().as_uri()+'?mode=ro'
-    with closing(sqlite3.connect(uri,uri=True)) as db:
+    with closing(_connect_db(uri,uri=True)) as db:
         db.row_factory=sqlite3.Row
         db.execute('PRAGMA query_only=ON')
         yield db

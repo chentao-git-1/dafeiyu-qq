@@ -5,9 +5,10 @@ import hashlib
 import logging
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 
-from dafeiyu.world.home_storage import Home, Move
+from dafeiyu.world.home_storage import Home, Move, inventory, _MISSING
 from dafeiyu.world.observation import personal_fields
 from dafeiyu.world.recent_activity import genuine_signals
 from . import owner_orders, world_attempts, world_precheck
@@ -97,7 +98,7 @@ def load_storage_rules(mem):
     mem.shelf_rules=set()
     if not mem.db.is_file():return
     try:
-        with closing(sqlite3.connect(mem.db.resolve().as_uri()+"?mode=ro",uri=True,timeout=.3)) as db:
+        with closing(_connect_db(mem.db.resolve().as_uri()+"?mode=ro",uri=True,timeout=.3)) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='home_cold_rules'").fetchone():
                 mem.shelf_rules.update(r[0] for r in db.execute(
                     "SELECT code FROM home_cold_rules WHERE scope=?",(mem.storage_scope,)))
@@ -112,7 +113,7 @@ def learn_storage_rule(mem,code,stable):
     if stable:mem.shelf_rules.add(code)
     else:mem.shelf_rules.discard(code)
     try:
-        with closing(sqlite3.connect(mem.db,timeout=.25)) as db,db:
+        with closing(_connect_db(mem.db,timeout=.25)) as db,db:
             db.execute("CREATE TABLE IF NOT EXISTS home_cold_rules(scope TEXT,code TEXT,at REAL,PRIMARY KEY(scope,code))")
             if stable:
                 db.execute("INSERT OR REPLACE INTO home_cold_rules VALUES(?,?,?)",(mem.storage_scope,code,time.time()))
@@ -211,12 +212,39 @@ def food_to_carry(turn):
     return " ".join([turn.get("keep_items",""),*selected])
 
 
-def reconcile(mem,home):
+def discard_matches(move,before,after,raw):
+    """A matching text receipt still needs the exact ID and remaining quantity."""
+    item=move.item
+    code=item.code
+    if code in before.ingredients:
+        # Home.read represents both incomplete and empty ingredient lists as {}.
+        lines=[s for s in raw.splitlines() if s.startswith("你的食材（") and "）：" in s]
+        if len(lines)!=1 or inventory(lines[0].partition("）：")[2]) is None:return False
+    if code in before.plates:
+        pages=re.findall(r"^能吃的（world_do[^\n]*(?:\n· [^\n]*)*",raw,re.M)
+        if len(pages)!=1 or _MISSING.search(pages[0]):return False
+        if re.search(r"\beat-"+re.escape(code)+r"(?![\w-])",pages[0]):return False
+        for other,plate in before.plates.items():
+            if other!=code and plate.name==item.name and other not in after.plates:return False
+    for old,new in ((before.cold,after.cold),(before.cabinet,after.cabinet)):
+        if code in (old or {}) and new is None:return False
+    remaining=item.count-move.amount
+    if not remaining:
+        return all(code not in (rows or {}) for rows in
+                   (after.owned,after.ingredients,after.plates,after.cold,after.cabinet,after.edibles))
+    current=after.ingredients.get(code) if code in before.ingredients else after.foods().get(code)
+    return bool(current and (current.name,current.unit,current.count)==(item.name,item.unit,remaining)
+                and after.stale_count(current)==0)
+
+
+def reconcile(mem,home,held=()):
     # Stock can resolve an old missing acknowledgement. It cannot prove who
     # moved the item, so this path never creates a new action receipt.
     if not mem.attempts.pending:return
-    for code,item in home.foods().items():
-        if home.stale_count(item)==0 and code in home.ingredients:
+    # No stale label is not evidence that an uncertain batch was replaced.
+    for code,item in home.ingredients.items():
+        if ("throw-"+code not in held and home.stale_count(item)==0
+                and re.search(r"（(?:还|仍)?很?新鲜的?）",item.notes)):
             world_attempts.storage_observed(mem,"throw-"+code)
     for prefix,stock in (("leave-",home.cabinet),("fridge-",home.cold)):
         for code,stored in (stock or {}).items():
@@ -324,7 +352,7 @@ class Packing:
             self.reason="inventory" if not home else "other_room"
             self.status="unavailable"
             return None
-        reconcile(self.mem,home)
+        reconcile(self.mem,home,self.done)
         return home
 
     def changed(self,raw):
@@ -353,6 +381,7 @@ class Packing:
         return await self.read(room)
 
     async def store(self,move):
+        """Defer publishing a throw receipt until batch verifies the next inventory."""
         from .action_continuity import failed,is_local
         if not self.current():return "stop"
         mark=self.turn.get("order")
@@ -370,15 +399,17 @@ class Packing:
         subturn=dict(self.turn,new_intent="",verified_discard=move.target=="throw")
         self.used+=1
         reply=await world_attempts.submit(self.plugin,self.event,subturn,do,self.context,args)
+        text=raw_text(reply).strip()
+        if move.target=="throw" and not is_local(reply) and not text.startswith("[E_"):
+            # submit releases its transport guard on a normal reply. Keep the
+            # ID reserved across interruption and the existing inventory read.
+            world_attempts.remember_discard(self.mem,move.action)
         if not self.current():
             self.status="unconfirmed"
             self.trace(move,"interrupted")
             return "stop"
-        text=raw_text(reply).strip()
         if not is_local(reply):self.changed(text)
         if is_local(reply) or failed(reply) or not move.confirmed(text):
-            if move.target=="throw" and not is_local(reply) and not text.startswith("[E_"):
-                world_attempts.remember_discard(self.mem,move.action)
             reason=re.match(r"^\[(E_[A-Z_]{1,24})\]",text)
             outcome="stop"
             if move.target!="throw" and not is_local(reply):
@@ -394,7 +425,12 @@ class Packing:
                 LOG.info("[home-fridge] rule=%s",category)
             self.trace(move,outcome,reason[1] if reason else "local" if is_local(reply) else "receipt")
             return outcome
-        now=time.time()
+        receipt=(do,args,text,time.time())
+        if move.target=="throw":return receipt
+        self.record_receipt(*receipt)
+        return "ack"
+
+    def record_receipt(self,do,args,text,now):
         self.mem.checks.success("world_do",args,text,now)
         ledger_for(self.plugin).observe(self.plugin.context,self.event,do,args,text,False,now)
         try:
@@ -404,7 +440,6 @@ class Packing:
                 resident.kitchen_receipt(self.event,"world_do",args,text)
         except Exception as error:
             LOG.info("[home-storage] kitchen=%s",type(error).__name__)
-        return "ack"
 
     def trace(self,move,outcome,reason="-"):
         # Fixed error codes and native item kinds only. Never log private
@@ -562,10 +597,17 @@ class Packing:
             if outcome=="stop":return None
             # Contents, free spaces and partial packs change after every write.
             home=await self.read(home.room)
-            if not home:
-                if target=="throw":world_attempts.remember_discard(self.mem,move.action)
-                return None
+            if not home:return None
             available=choices(home)
+            if target=="throw":
+                raw=self.turn["native_overview"][1]
+                if not discard_matches(move,before,home,raw):
+                    self.status="stock_unconfirmed"
+                    self.trace(move,"mismatch")
+                    return None
+                self.record_receipt(*outcome)
+                world_attempts.storage_observed(self.mem,move.action)
+                outcome="ack"
             if outcome=="full":
                 return home
             if outcome=="verify":
@@ -577,10 +619,8 @@ class Packing:
                     self.trace(move,"mismatch")
                     if target!="leave":return home
             elif outcome=="ack" and any(m.action==move.action for m in available):
-                if target=="throw":world_attempts.remember_discard(self.mem,move.action)
                 self.status="stock_unconfirmed"
                 self.trace(move,"unchanged")
-                if target=="throw":return None
                 if target!="leave":return home
             elif outcome=="ack":
                 self.counts[target]+=1

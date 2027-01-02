@@ -182,6 +182,8 @@ def roster(dinners):
             name=d["name"]
             if d["status"]=="已约好":
                 data["答应"].append(name)
+                # Only the kitchen uses this join key. Names alone can collide.
+                data.setdefault("_accepted",{})[str(d["peer"])]=name
                 if d["bring"]:data["提过愿意带或帮忙"].append([name,*d["bring"]])
             else:data[d["status"]].append(name)
         data["已答应人数"]=len(data["答应"])

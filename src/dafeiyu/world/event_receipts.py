@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import datetime
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 from .observation import SHANGHAI
 
 _SLOT=r"(\d{2})-(\d{2})\s+(?:周[一二三四五六日天]\s+)?([01]\d|2[0-3]):([0-5]\d)"
@@ -42,14 +43,14 @@ class EventReceipts:
         self.path,self.scope=db,scope
         self.confirmed={}
         if not db.is_file():return
-        with closing(sqlite3.connect(db,timeout=.25)) as con:
+        with closing(_connect_db(db,timeout=.25)) as con:
             if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='event_receipts'").fetchone():
                 self.confirmed.update(con.execute("SELECT occurs,confirmed FROM event_receipts WHERE scope=? AND kind='feast-signup'",(scope,)))
 
     def save(self,slot,now):
         if not slot or slot in self.confirmed:return
         self.confirmed[slot]=now
-        with closing(sqlite3.connect(self.path,timeout=1)) as con,con:
+        with closing(_connect_db(self.path,timeout=1)) as con,con:
             con.execute(_TABLE)
             con.execute("INSERT OR IGNORE INTO event_receipts VALUES(?,'feast-signup',?,?)",(self.scope,slot,now))
 

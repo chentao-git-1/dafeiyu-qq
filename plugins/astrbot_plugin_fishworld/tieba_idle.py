@@ -5,6 +5,7 @@ from datetime import datetime
 import json
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 from urllib.parse import urlsplit
 
@@ -65,7 +66,7 @@ class TiebaIdle:
         self.plugin = plugin
 
     def _connect(self):
-        db = sqlite3.connect(self.plugin.path.with_name("tieba_pending.db"), timeout=1)
+        db = _connect_db(self.plugin.path.with_name("tieba_pending.db"), timeout=1)
         db.row_factory = sqlite3.Row
         db.executescript(SCHEMA)
         return db
@@ -215,11 +216,13 @@ class TiebaIdle:
             async def call(self, context, choice, detail):
                 return await select(context, choice, detail)
 
+        # Keep choice schema static so candidate post IDs never invalidate provider KV cache.
+        # _select() still enforces strict membership in (*offered, "skip", "note").
         tool = _TiebaPendingTool(
             name=TOOL,
             description="清醒闲时从手动交接的待阅帖选一篇或跳过。读到内容后可以存一句感想。",
             parameters={"type": "object", "properties": {
-                "choice": {"type": "string", "enum": [*ids, "skip", "note"]},
+                "choice": {"type": "string", "description": "本轮待阅候选中的帖子 id，或填 skip（跳过）、note（记感想）。"},
                 "detail": {"type": "string", "description": "选帖或跳过的理由，或读后的感想。"},
             }, "required": ["choice", "detail"], "additionalProperties": False},
         )

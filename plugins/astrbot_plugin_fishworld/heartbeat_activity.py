@@ -36,9 +36,14 @@ def running(fields, stamp, now):
 
 
 def from_overview(raw, now):
+    _, activity, compatible = dated_overview(raw, now)
+    return activity, compatible
+
+
+def dated_overview(raw, now):
     stamp = overview_minute(raw, datetime.fromtimestamp(now, BEIJING))
     if not stamp:
-        return None, set()
+        return None, None, set()
     fields = []
     for line in raw.splitlines()[1:32]:
         if not line or line.endswith(("：", ":")) or line.startswith(("·", ">", "——")):
@@ -54,18 +59,23 @@ def from_overview(raw, now):
                 compatible.update((row[1], row[2]))
         else:
             menu = False
-    return running(fields, stamp, now), compatible
+    return stamp.replace(second=0, microsecond=0), running(fields, stamp, now), compatible
 
 
 def from_footer(raw, now):
+    stamp, activity = dated_footer(raw, now)
+    return stamp is not None, activity
+
+
+def dated_footer(raw, now):
     line = raw.rsplit("\n", 1)[-1]
     match = re.fullmatch(r"—— 现在 (\d\d:\d\d) · 在(.+)", line)
     if match:
         local = datetime.fromtimestamp(now, BEIJING)
         for stamp in (local, local - timedelta(minutes=1), local + timedelta(minutes=1)):
             if match[1] == stamp.strftime("%H:%M"):
-                return True, running(match[2].split(" · ")[1:], stamp, now)
-    return False, None
+                return stamp.replace(second=0, microsecond=0), running(match[2].split(" · ")[1:], stamp, now)
+    return None, None
 
 
 def interrupts(name, args, compatible):

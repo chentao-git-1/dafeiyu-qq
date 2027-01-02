@@ -36,6 +36,15 @@ async def report(plugin,event=None):
             messages=await asyncio.to_thread(self_mood.read_chat_sources,plugin.root,owner[0],owner[2],True,sorted(mids))
         except (OSError,ValueError,sqlite3.Error):
             pass
+    if (await asyncio.to_thread(privacy_cutoff,path,owner[0])!=cutoff or self_mood.fish_instance(plugin) is not fish
+            or identity(fish)!=owner or (event is not None and fish.follow_scope(event)!=scope)):
+        return unavailable
+    # Reading locators may yield to a new exchange or natural fading.
+    # Reproject in memory after the final await. New chat excerpts not read
+    # above remain absent unless the same source and digest were verified.
+    result=fish.owner_mood_history(scope,cutoff)
+    if result is None:return unavailable
+    refs=result.pop("refs")
     for point in result["points"]:
         sources=[]
         for key in point.pop("refs"):
@@ -52,9 +61,6 @@ async def report(plugin,event=None):
                 row["text"]=cause["text"]
             sources.append(row)
         point["sources"]=sources
-    if (await asyncio.to_thread(privacy_cutoff,path,owner[0])!=cutoff or self_mood.fish_instance(plugin) is not fish
-            or identity(fish)!=owner or (event is not None and fish.follow_scope(event)!=scope)):
-        return unavailable
     return dict(result,available=True)
 
 
@@ -66,7 +72,12 @@ def summary(data):
         if point["before"] is None:
             lines.append(f"{clock}　{after} 分（留存起点）")
             continue
-        sources="、".join(s["tone"]+("「"+s["text"]+"」" if s.get("text") else "") for s in point["sources"])
-        lines.append(f'{clock}　{int(point["before"]+.5)} → {after}　{sources}')
+        parts=[]
+        for source in point["sources"]:
+            label="对方原话" if source["kind"]=="chat" else self_mood.WORLD_KINDS.get(source["kind"],"当时记录")
+            detail="（"+label+"「"+source["text"]+"」）" if source.get("text") else ""
+            parts.append(source["tone"]+detail)
+        sources="、".join(parts)
+        lines.append(f'{clock}　{int(point["before"]+.5)} → {after}　听澜当时的感受：{sources}')
     lines.append("完整曲线在 AstrBot 管理面板 → 听澜统一对话 → 心情曲线。")
     return "\n".join(lines)

@@ -79,13 +79,19 @@ def evidence(tool,args,text):
 
 def observe(plugin,ctx,*,notices=(),tool='',args=None,text=''):
     worker=getattr(plugin,'friend_verifier',None)
-    if not worker or not ctx or ctx.get('actor')!=OWNER or ctx.get('origin')!=ORIGIN:return
+    if not ctx or ctx.get('actor')!=OWNER or ctx.get('origin')!=ORIGIN:return
     try:
-        pending=worker.book.data.get('network',{}).get('legacy')
+        pending=worker.book.data.get('network',{}).get('legacy') if worker else None
+        painter=getattr(plugin,"peer_portraits",None)
+        current=painter and painter.scope and painter.scope==(ctx.get("scope"),ctx.get("epoch"),ctx.get("cutoff"))
+        if not pending and not current:return
+        labels=set(notices)
+        if tool and (pending or "#" in text):labels.update(evidence(tool,args or {},text))
+        # Directory and scene identities are useful before there is a first conversation.
+        # They are lookup candidates only; neither affection nor an encounter is created here.
+        if current and labels:painter.observe_labels(labels)
         if not pending:return
         watched={item['name']for item in pending}
-        labels=set(notices)
-        if tool:labels.update(evidence(tool,args or {},text))
         for tag in labels:
             m=friends.SPEAKER.fullmatch(tag)
             if m and m[1] in watched:worker.enqueue(ctx['scope'],ctx['epoch'],m[1],m[2])
@@ -124,7 +130,7 @@ class Verifier:
             return None,'tool'
         if (getattr(tool,'mcp_client',None) is not mail.client or mail.wrapper is None or
                 mail.client.call_tool_with_reconnect is not mail.wrapper):return None,'client'
-        if drawing and name=="world_profile":
+        if drawing and name in ("world_profile","world_now","world_friends"):
             # A foreground picture can be part of the current world turn. Don't wait for
             # that same turn to finish. Never bypass the mail wrapper or a city rate notice.
             if mail.traffic.remaining(25)<1:return None,'traffic'

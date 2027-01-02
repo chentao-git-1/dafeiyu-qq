@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 
 OWNER = '7000000001'
@@ -62,7 +63,7 @@ class Episodes:
         path.chmod(0o600)
 
     def connect(self):
-        c = sqlite3.connect(str(self.path), timeout=3)
+        c = _connect_db(str(self.path), timeout=3)
         c.row_factory = sqlite3.Row
         return c
 

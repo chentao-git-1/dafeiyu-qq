@@ -37,7 +37,7 @@ def proposals(value,human):
         if (item['aspect'] not in ASPECTS or item['status'] not in ('active','withdrawn')
                 or (item['subject'],item['modality'])!=('speaker','direct')
                 or not 2<=len(item['view'].strip())<=120 or not 1<=len(item['context'].strip())<=100
-                or not 2<=len(item['evidence'].strip())<=200 or item['evidence'] not in human
+                or not 2<=len(item['evidence'].strip())<=200 or not qq_bonds.direct_evidence(human,item['evidence'])
                 or len(item['supersedes'])>80 or type(item['expected_version']) is not int
                 or item['expected_version']<0 or not item['supersedes'] and (item['expected_version'] or item['status']=='withdrawn')):continue
         from dafeiyu.memory.interaction import SENSITIVE

@@ -1,5 +1,7 @@
 """Offer dated private memories only to the bound human conversation."""
 import asyncio
+import json
+import sqlite3
 import time
 from dataclasses import replace
 
@@ -7,6 +9,7 @@ from dafeiyu.dialogue import owner_recall as archive
 from dafeiyu.dialogue import growth_archive, memory_weave
 from dafeiyu.memory import owner_days
 from dafeiyu.memory.exchanges import forget_spec
+from dafeiyu.runtime import diagnostics as diag
 
 from . import private_diary
 
@@ -22,10 +25,11 @@ GUIDE = (
     "相处方式或感受发生有依据的变化时按 relationship 协议记录。拒绝记录、转述和假设不写入。"
 )
 KEY = 'dafeiyu_owner_recall_ids'
+JOINT = 'dafeiyu_owner_joint_refs'
 PREVIEW = 'dafeiyu_waiting_retrieval'
 
 
-def prewarm(plugin,event,ticket):
+def prewarm(plugin,event,ticket,*,query=None):
     """Only prepare an order of candidate IDs while the native runner owns the ticket."""
     if (getattr(plugin,'_index',None) is None or getattr(plugin,'_learning',None) is None
             or not plugin.feature('retrieval_index_v2') or not plugin.feature('learning_v2')
@@ -33,7 +37,9 @@ def prewarm(plugin,event,ticket):
             or event.get_extra(PREVIEW) is not None):return
     turn=plugin.identity(event)
     if not archive.is_owner(turn) or not plugin.selected(turn):return
-    query=plugin.natural().input_snapshot(event)['text']
+    # A merge can still change the original input. Never snapshot or advance its
+    # previous-message pointer before the scheduler has committed the merged text.
+    if query is None:query=plugin.natural().input_snapshot(event)['text']
     if not owner_days.safe(query) or forget_spec(query) or query.lstrip().startswith(('/','!','！')):return
     cat=plugin.catalog(automatic=True)
     index=plugin._index
@@ -46,7 +52,7 @@ def prewarm(plugin,event,ticket):
         return epoch,index.preview(turn,query,automatic_items(snapshot.items))
     async def run():
         try:
-            if ticket.resolved.is_set():return None
+            if ticket is not None and ticket.resolved.is_set():return None
             return await asyncio.to_thread(work)
         except asyncio.CancelledError:raise
         except Exception:
@@ -57,6 +63,7 @@ def prewarm(plugin,event,ticket):
     task.add_done_callback(plugin._preview_jobs.discard)
     event.set_extra(PREVIEW,(ticket,task))
     plugin.review_stats['followup_preview_started']+=1
+    return task
 
 
 async def rank_private(plugin,event,index,turn,query,items):
@@ -66,7 +73,7 @@ async def rank_private(plugin,event,index,turn,query,items):
     if prepared:
         event.set_extra(PREVIEW,None)
         ticket,task=prepared
-        if ticket.resolved.is_set() and not ticket.consumed and task.done() and not task.cancelled():
+        if (ticket is None or ticket.resolved.is_set() and not ticket.consumed) and task.done() and not task.cancelled():
             result=task.result()
             if result and result[0]==event.get_extra('dafeiyu_context_epoch'):
                 preview=result[1]
@@ -75,7 +82,9 @@ async def rank_private(plugin,event,index,turn,query,items):
     with phase('index',event):
         rows=await asyncio.to_thread(index.sync_and_rank,turn,query,items,
                                     preview=preview,on_hit=lambda:hit.append(True))
-    if hit:plugin.review_stats['followup_preview_hit']+=1
+    if hit:
+        diag.increment('preview_hits',event)
+        plugin.review_stats['followup_preview_hit']+=1
     return rows
 
 
@@ -117,6 +126,28 @@ def extra_path(plugin,explicit):
     return cat.long_term_path if cat.include_long_term else None
 
 
+def joint_record(root,pointer,now,topic=''):
+    """Revalidate the exchange and its learning source. A cache hit grants no permission."""
+    key,at,(source,proof)=pointer
+    after=archive.cutoff(root)
+    if not after<at<=now:return None
+    row=next(archive.exchange_moments(root,now,after,ids=[int(key[9:])]),None)
+    if not row or row.facet!='共同经历' or row.item.recorded_at!=at:return None
+    pair=json.loads(row.item.text)
+    if topic not in pair['human'] or memory_weave.digest([pair['human'],pair['reply']])!=proof:return None
+    try:
+        valid=memory_weave.private_read(root/'plugin_data/dafeiyu_dialogue/learning.db',
+            '''SELECT 1 FROM learning_sources s WHERE id=? AND owner=? AND origin=? AND human_hash=?
+               AND revoked=0 AND at>? AND at<=? AND NOT EXISTS (
+                 SELECT 1 FROM learned_versions v JOIN learned l ON l.id=v.entity_id
+                 WHERE v.source_id=s.id AND l.version>v.version)''',
+            (source,owner_days.OWNER,owner_days.ORIGIN,memory_weave.digest(pair['human']),after,now))
+    except (OSError,sqlite3.Error):
+        return None
+    if valid:
+        return replace(row,facet='共同回忆的较早提及，记录日是谈话日期，不证明人生第一次或实际发生日期')
+
+
 async def collect(plugin, event, turn, req, query, *, explicit=False, known=()):
     if not enabled(plugin, event, turn):
         return []
@@ -133,6 +164,10 @@ async def collect(plugin, event, turn, req, query, *, explicit=False, known=()):
         extra=sorted((k for k,v in weights.items() if k.startswith('long_term:') and k not in known and v>=1.15),
                      key=lambda k:(-weights[k],k))[:8]
     path=extra_path(plugin,explicit) if extra else None
+    pointer=None
+    if (topic:=memory_weave.joint_topic(query)) and not archive.day_range(query,archive.local(now).date()):
+        view=growth_archive.private_signals(plugin,turn,event.get_extra('dafeiyu_context_epoch'))
+        pointer=memory_weave.first_joint(view,topic)
     cid=conversation(req)
     def resolve():
         rows=archive.select(plugin.root,turn,query,now,cid=cid,explicit=explicit,weights=weights)
@@ -142,8 +177,11 @@ async def collect(plugin, event, turn, req, query, *, explicit=False, known=()):
             for r in sorted(matches,key=lambda item:-weights[item.item.id]):
                 same=words & archive.topics(r.words)
                 if any(len(w)>=3 for w in same) or len(same)>1:rows.append(r)
-        return rows
-    rows=await asyncio.to_thread(resolve)
+        joint=None
+        if pointer and pointer[0] not in known and not memory_weave.newer_correction(rows,topic,pointer[1]):
+            joint=joint_record(plugin.root,pointer,now,topic)
+        return rows,joint
+    rows,joint=await asyncio.to_thread(resolve)
     if path:event.set_extra('dafeiyu_archive_explicit',explicit)
     selected = []
     budget = 2500 if not explicit else 4400
@@ -152,6 +190,19 @@ async def collect(plugin, event, turn, req, query, *, explicit=False, known=()):
         if size <= budget:
             selected.append(row)
             budget -= size
+    # Existing evidence keeps its budget and order. Add no duplicate quote.
+    if joint and enabled(plugin,event,turn):
+        for i,row in enumerate(selected):
+            if row.item.id==joint.item.id:
+                selected[i]=joint
+                break
+        else:
+            if len(joint.item.text)+100<=budget and all(r.item.text!=joint.item.text for r in selected):
+                selected.insert(0,joint)
+        if joint in selected:
+            refs=dict(event.get_extra(JOINT,{}) or {})
+            refs[joint.item.id]=pointer
+            event.set_extra(JOINT,refs)
     if selected:
         ids = set(event.get_extra(KEY, ()) or ())
         ids.update(r.item.id for r in selected)
@@ -189,8 +240,15 @@ async def recheck(plugin, event, turn, current):
     req = event.get_extra('dafeiyu_native_request')
     path=(extra_path(plugin,event.get_extra('dafeiyu_archive_explicit',False))
           if any(i.startswith('long_term:') for i in ids) else None)
-    current.update(await asyncio.to_thread(archive.revalidate, plugin.root, turn, set(ids),
-                                           time.time(), conversation(req),memory_path=path))
+    refs=event.get_extra(JOINT,{}) or {}
+    now=time.time()
+    def verify():
+        rows=archive.revalidate(plugin.root,turn,set(ids),now,conversation(req),memory_path=path)
+        for key,pointer in refs.items():
+            if key in rows and not joint_record(plugin.root,pointer,now):
+                rows.pop(key)
+        return rows
+    current.update(await asyncio.to_thread(verify))
 
 
 def relevant(rows, query, fields):

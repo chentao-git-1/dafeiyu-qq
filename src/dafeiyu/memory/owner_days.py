@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 
 from .interaction import SENSITIVE
 from .state import INDIRECT, OWNER, forbidden
@@ -120,7 +121,7 @@ def learned_links(path, mid=None):
     args = [OWNER, ORIGIN]
     links = {}
     try:
-        with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.25)) as db:
+        with closing(_connect_db(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.25)) as db:
             db.execute('PRAGMA query_only=ON')
             db.execute('BEGIN')
             if mid is None:

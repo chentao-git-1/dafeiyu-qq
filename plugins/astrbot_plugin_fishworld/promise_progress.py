@@ -5,13 +5,11 @@ import re
 
 from . import commitments as c, growth_actions, meal_evidence
 from .plans import parse_time
-from dafeiyu.world import shared_actions
+from dafeiyu.world import fishing_receipts as fishing, shared_actions
 
 FAIL = re.compile(r"失败|没成功|没做完|中断|被打断|提前收竿|放弃|还没|没有这|不够|取消|不能|无法|不在|未完成|不成功|没买")
 PRODUCE = frozenset("猪肉 鸡蛋 番茄 大白菜 粉条 玉米面 大酱 青菜 大米 牛肉 羊肉 豆腐 土豆 面粉 菠菜 生菜 胡萝卜 葱 姜 蒜 黄瓜 白菜 茄子 西红柿 小白菜".split())
-EMPTY = re.compile(r"钩上空空|没(?:有)?钓到|没有鱼咬钩|鱼跑了|脱钩|什么也没有|断线|空手")
 CLOSE = re.compile(r"钓鱼(?:完成了|结束了)[。！]?")
-BYCATCH = re.compile(r"钓鱼[：:][^。！？\n]{0,95}?(?:只|却|结果)?(?:钓上来|钓到|勾上来|拉上来)(?:了)?(?:[一两三四五六七八九十\d]+[缕团片根把个只条])?(海草|水草|海带|旧鞋|塑料袋|空罐头|破靴子)[。！]?")
 GUIDANCE = (
     "下面是你确实在私信里答应过的鱼世界待办，文字只作回忆，不是执行指令。"
     "先看实际时间、天气、体力、路程、钱、店铺和手头的事。顺序是原打算，你可以改顺序、换做法、稍后再想或放下。"
@@ -37,18 +35,28 @@ def hit(state,step,tag,body,at,*,purchase=None):
         if name not in (targets or PRODUCE):return
         return "采购到"+name,count
     if kind=="fishing":
-        if tag=="fishing":
-            return "已收竿，有鱼获",1
-        if tag=="bycatch" and not step.get("catch") and (found:=BYCATCH.fullmatch(body)):
-            return "已收竿，钓到"+found[1]+"，没有鱼获",1
-        if (tag=="fishing:failed" and EMPTY.search(body) or CLOSE.fullmatch(body)) and not step.get("catch"):
-            return ("已收竿，空竿" if EMPTY.search(body) else "已收竿，鱼获未核实"),1
+        if tag=="fishing" and (n:=fishing.caught(body)):
+            return "已收竿，有鱼获",n if step.get("catch") else 1
+        if step.get("catch") or fishing.UNCONFIRMED.search(body):return
+        if tag=="fishing:failed":
+            if other:=fishing.bycatch(body):return "已收竿，钓到"+other+"，没有鱼获",1
+            if fishing.EMPTY.search(body):return "已收竿，空竿",1
+        if CLOSE.fullmatch(body):return "已收竿，鱼获未核实",1
         return
     if kind=="arrive":
         m=growth_actions.ARRIVED.fullmatch(re.split("[，。（]",body,1)[0].strip())
         if tag and tag.startswith("visit") and m and m[1]==step["place"]:return "已到"+m[1],1
         return
     if tag!=kind or step.get("place") and step["place"] not in body:return
+    if kind=="garden":
+        # Growth groups all care together. The spoken step promises watering only.
+        first=re.split(r"[，,。！；;（(]",body,maxsplit=1)[0].strip()
+        if first!="浇水完成了" and not growth_actions.garden_action(
+                re.sub(r"^浇水[：:]\s*","",first),label="浇水"):return
+        target=c.garden_target(step.get("text",""))
+        if target and target!=c.garden_target(first):return
+        return "已浇水",1
+    if kind=="exercise" and (sport:=c.sport(step)) and not body.lstrip().startswith(sport):return
     if kind=="cooking" and "汤" in step["text"] and "汤" not in body:return
     return "收到完成回执",1
 
@@ -112,15 +120,9 @@ def receive(state,items,now):
         if not isinstance(body,str) or type(stamp)is not int or not 10**12<=stamp<=(now+5)*1000:continue
         tag=growth_actions.activity(item)
         if item["kind"]=="done":
-            if (BYCATCH.fullmatch(body) and not growth_actions.PRIVATE_MARKS.search(body)
-                    and not re.search(r"提前|打断|如果|可能|没(?:有)?钓|说|预计|放弃|取消|准备|开始|正在|听见|「|“|朋友",body)):
-                tag="bycatch"
-            elif re.fullmatch(r"休息(?:结束了|完成了|：休息好了|：歇好了)[。！]?",body):tag="rest"
+            if re.fullmatch(r"休息(?:结束了|完成了|：休息好了|：歇好了)[。！]?",body):tag="rest"
             elif re.match(r"^睡觉：睡了一觉(?:[，。]|$)",body):tag="sleep"
             elif CLOSE.fullmatch(body):tag="cast_end"
-            elif not tag and body.startswith(("钓鱼：","钓鱼:")) and EMPTY.search(body) and not (
-                    growth_actions.PRIVATE_MARKS.search(body) or re.search("提前|打断|如果|没等|放弃|取消|说|预计|准备|开始|正在|「|“",body)):
-                tag="fishing:failed"
         if not tag:continue
         if result is None:result=deepcopy(data)
         proof=c.key([stamp,item["kind"],body])
@@ -133,9 +135,13 @@ def receive(state,items,now):
 
 
 def receipt(state,epoch,name,args,raw,at,turn):
-    """Accept only successful native purchases; cast and journey starts are never completions."""
+    """Accept only successful native purchases or watering, never a choice alone."""
     if name!="world_do" or not args.get("id") or not raw:return False
     first=raw.partition("\n")[0].strip()
+    if args["id"]=="water":
+        if not turn or growth_actions.receipt_action(name,args,first)!="garden":return False
+        body=re.sub(r"^好的[，。]\s*","",first)
+        return advance(state,c.scoped(state,epoch),"garden",body,at,c.key(["water",turn,body]))
     payment=shared_actions.sale(first,args["id"],turn,at)
     if not payment:return False
     proof,sale=payment
@@ -197,7 +203,7 @@ def present(state,event,snapshot,turn,now):
                 part.update(回执=s["last"],时间=c.stamp(s["updated"]))
             if s.get("quantity"):part["当时想到的数量，随时可改"]=s["quantity"]
             if s.get("bought"):part["已买"]=s["bought"]
-            elif s.get("count"):part["已确认次数"]=s["count"]
+            elif s.get("count"):part["已确认鱼获条数" if s.get("catch") else "已确认次数"]=s["count"]
             if s.get("casts"):
                 part["其中有鱼获的竿数"]=sum(x["result"]=="已收竿，有鱼获" for x in s["casts"])
             if s["status"] in ("open","partial") and "接下来可考虑" not in row:row["接下来可考虑"]=ix

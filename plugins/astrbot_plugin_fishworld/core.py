@@ -255,12 +255,12 @@ class StateStore:
         known = set(self.data["seen"]) | {x["id"] for x in self.data["pending"]}
         cast=self.data.get("fishing")
         from .growth_actions import collect, scope_for, ends_cast
-        finished=False
+        finished=[]
         additions = []
         for item in items if not baseline else ():
             identity = fingerprint(item)
             if cast and identity not in known and ends_cast(self.data,cast,item,now):
-                finished=True
+                finished.append(item)
             if item["kind"] not in enabled or item["kind"] not in KINDS or identity in known:
                 continue
             known.add(identity)
@@ -286,6 +286,8 @@ class StateStore:
         # A trusted result and its cursor commit together. A failed save
         # restores the timer too. Never consume the actual notification.
         if finished:
+            from . import fishing_history
+            ledger=fishing_history.record(self.data,ledger,finished,now)
             previous["fishing"]=self.data.pop("fishing")
         self.data.update(pending=[*previous["pending"], *additions], cursor=payload["cursor"], growth_actions=ledger)
         scope = scope_for(self.data)

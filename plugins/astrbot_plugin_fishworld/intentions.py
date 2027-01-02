@@ -253,7 +253,7 @@ class Intentions:
         row=offer["previous"]
         now=time.time()
         old=visible(row,scope,offer["epoch"],now)
-        if auto and spoken_meal_shift(old):
+        if auto and spoken_meal_shift(old) and event.get_extra("fishworld_shift_choice")!=old["id"]:
             return
         if old and isinstance(change,dict) and change.get("op")=="clear" and change.get("id")==old["id"]:
             new=retired(old,event,offer,now)
@@ -280,18 +280,20 @@ class Intentions:
             if isinstance(row,dict) and row.get("id")==new["id"]:return
         await self.swap_intention(event,offer,new)
 
-    async def change_meal_shift(self, event, row, *, reserve=False, rejected=False):
+    async def change_meal_shift(self, event, row, *, reserve=False, rejected=False, remaining=None):
         if not row or self.current_intention(event) != row or row.get("target") != WORK_TARGET:
             return False
         now = time.time()
         state = self.store.data
         offer = dict(previous=row, binding=state["binding"], key_hash=state["key_hash"],
                      epoch=event.get_extra("dafeiyu_context_epoch"), observed_at=now)
-        new = dict(row, attempted=True) if reserve else retired(row,event,offer,now)
+        new = dict(row, attempted=True, attempted_at=now, remaining=remaining) if reserve else retired(row,event,offer,now)
         if reserve and row.get("attempted"):
             return False
         if rejected:
             new = dict(row,attempted=False)
+            new.pop("attempted_at",None)
+            new.pop("remaining",None)
         return await self.swap_intention(event,offer,new)
 
     async def swap_intention(self,event,offer,new):

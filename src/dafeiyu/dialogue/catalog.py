@@ -3,13 +3,15 @@ from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 
+from dafeiyu.memory.quote_evidence import checked_quotes
 from .contracts import CatalogSnapshot, MemoryItem, long_term_filter
 from .privacy_cache import privacy_cutoff
 
 _LEGACY_PRIVATE = ("SELECT * FROM exchanges WHERE qq=? AND origin=? AND confirmed=1 "
                    "AND message_id NOT GLOB 'fishworld_*' AND at>? AND at<=? ORDER BY at DESC LIMIT 100")
-_PRIVATE = ('SELECT e.id,e.qq,e.origin,e.message_id,e.at,e.reply,coalesce(t.observed,e.human) AS human '
+_PRIVATE = ('SELECT e.id,e.qq,e.origin,e.message_id,e.at,e.reply,e.human AS source_human,coalesce(t.observed,e.human) AS human '
             'FROM exchanges e LEFT JOIN qq_transcripts t ON t.exchange_id=e.id AND e.confirmed=1 '
             "WHERE e.qq=? AND e.origin=? AND e.confirmed=1 AND e.message_id NOT GLOB 'fishworld_*' "
             'AND e.at>? AND e.at<=? ORDER BY e.at DESC LIMIT 100')
@@ -27,7 +29,7 @@ class MemoryCatalog:
     def _read(path, sql, params):
         if not path.is_file():
             return []
-        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=.3)) as db:
+        with closing(_connect_db(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=.3)) as db:
             db.row_factory = sqlite3.Row
             db.execute('PRAGMA query_only=ON')
             try:
@@ -75,7 +77,10 @@ class MemoryCatalog:
             if source == 'long_term' and not self.include_long_term:
                 continue
             try:
-                for row in self._read(path, sql, params):
+                rows = self._read(path, sql, params)
+                if source == 'exchanges':
+                    rows = checked_quotes(path, rows, turn.origin, strict=True)
+                for row in rows:
                     if source == 'long_term':
                         visibility=row['visibility']
                         if visibility in ('','shared','private'):

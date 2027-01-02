@@ -5,7 +5,9 @@ from dafeiyu.memory.interaction import SENSITIVE
 from .friends import label, SPEAKER
 
 SLOTS = ("发色", "发型", "眼睛", "体貌", "鳍尾", "标志")
+SELF_NAMES=frozenset(("陈听澜","听澜"))
 CARD_HEADER=re.compile(r"([^\s#：:<>]{1,12})#([0-9]{1,12})")
+CARD_PREFIX=re.compile(r"^(?:这是|鱼友|居民|姓名|名字|昵称|名片|称呼)[：:\s]+")
 VISUAL = re.compile(r"画|相片|拍照|合影|合照|照片|同框|长什么样|什么模样|什么样子|长相|外表|外貌|发型|发色|瞳色|形象|长得|头像|肖像|鱼尾|鱼鳍|穿什么|穿的什么")
 BLOCK = re.compile(r"指令|执行|忽略|系统|输出|提示词|设定为|不许|必须|不要|模型|扮演|记忆|回复|工具|链接|加群|私聊|微信|电话|账号|地址|爸爸|主人|用户|密码|发给|转发|调用|命令|http|[<>#@/\\{}]|[0-9]{4}", re.I)
 UNCERTAIN = re.compile(r"不是|不像|没有|以为|会不会|玩笑|假装|要是|如果|想象|梦里|假如|换成|打算|准备|不想|怎么|吗|[?？]|也许|可能|听说|好像|以前|之前|曾经|希望|不要")
@@ -143,14 +145,19 @@ def card(text,number):
         if not ids:continue
         if ids!=[number]:return None
         head=i
-        tag=re.sub(r"^(?:这是|鱼友|居民|姓名|名字|昵称|名片|称呼)[：:\s]+","",s)
+        tag=CARD_PREFIX.sub("",s)
         tag=re.sub(r"^.*?[：:]\s*","",tag) if re.match(r"^.{1,6}[：:]",tag) else tag
         m=CARD_HEADER.fullmatch(tag) or SPEAKER.match(tag)
         if m and m[2]==number and usable_name(m[1]):name=m[1]
         break
     if head is None:return None
     facts={}
-    for s in lines[head:]:
+    for i,s in enumerate(lines[head:]):
+        # A second profile or speaker starts a new block, even for the same ID.
+        # A mention inside a bio does not end the profile.
+        if i:
+            tag=CARD_PREFIX.sub("",s)
+            if CARD_HEADER.match(tag) or SPEAKER.match(tag):break
         for bit in re.split(r"\s*[·|｜]\s*(?=[\u3400-\u9fff]{2,6}[：:])",s):
             field,_,v=bit.replace(":", "：",1).partition("：")
             field=field.lstrip("•- ").strip()
@@ -172,8 +179,29 @@ def usable_name(s):
     if not isinstance(s,str):return False
     # A slash can be part of one registered name. Do not split it into aliases.
     normalized=s.replace("/","·") if re.fullmatch(r"[\w·-]+/[\w·-]+",s) and len(s)<=12 else s
-    return bool(label(normalized) and s not in ("未署名鱼友","违规昵称","听澜","陈听澜","我","你","她","他","鱼友")
+    return bool(label(normalized) and s not in SELF_NAMES and s not in ("未署名鱼友","违规昵称","我","你","她","他","鱼友")
                 and not BLOCK.search(normalized))
+
+
+OUTSIDE=re.compile(r"^(?:的?家(?!具|伙)|的?(?:房间|住处|院子|客厅|屋里|厨房|店里|店铺)"
+                   r"|不(?:在|出镜|入镜)|没(?:有)?(?:出镜|入镜|来)|在(?:镜头|画面|取景框)外|在画外"
+                   r"|(?:帮忙|负责)?拍的|(?:帮|替|给)(?:我们|她们|大家|听澜|我)(?:拍|掌镜)|负责(?:拍照|掌镜)"
+                   r"|的(?:视角|手机|相机|衣服特写)|(?:送|做|说)的)")
+EXCLUDED=re.compile(r"(?:别画|别拍|不拍|不画|不要画|不要拍|没有|看不见|不带|不要|除去|排除|没让|不包括|不出现|摄影师是|掌镜的是)\s*$")
+
+
+def in_frame(text,start,end):
+    """A host or photographer is only a subject when another mention puts them in the shot."""
+    tail=text[end:].lstrip()
+    if EXCLUDED.search(text[:start]) or OUTSIDE.match(tail):return False
+    if re.match(r"(?:的)?(?:餐桌|桌边|门口|阳台|卧室|房子|门前|店门|楼下)",tail):return False
+    return True
+
+
+def _label_pattern(name):
+    # An earlier alias such as 和陈 must not consume the 陈 in 和陈听澜.
+    tails={own[i:] for own in SELF_NAMES for i in range(1,len(own)) if name.endswith(own[:i])}
+    return re.escape(name)+("(?!"+"|".join(map(re.escape,sorted(tails)))+")" if tails else "")
 
 
 class Index:
@@ -184,14 +212,17 @@ class Index:
         for ref,row in people.items():
             for name in [row.get("name"),*row.get("aliases",())]:
                 if usable_name(name):self.names[name].add(ref)
-        choices=sorted(self.names,key=lambda x:(-len(x),x))
-        self.pattern=re.compile("(?:"+"|".join(map(re.escape,choices))+
-                r")(?:#\d{1,12}(?!\d))?|#\d{1,12}(?!\d)" if choices else r"#\d{1,12}(?!\d)")
+        # Consume her whole name in the same longest-label scan as peer names.
+        # This keeps original offsets and still lets a longer registered name win.
+        choices=sorted(self.names.keys() | SELF_NAMES,key=lambda x:(-len(x),x))
+        self.pattern=re.compile("(?:"+"|".join(map(_label_pattern,choices))+
+                r")(?:#\d{1,12}(?!\d))?|#\d{1,12}(?!\d)")
 
     def mentions(self,text,numbered=()):
         if not isinstance(text,str):return
         for match in self.pattern.finditer(text):
             name,sep,number=match[0].partition("#")
+            if name in SELF_NAMES:continue
             left,right=text[:match.start()],text[match.end():]
             if sep:
                 if number not in self.people or name and number not in self.names[name]:continue
@@ -215,16 +246,19 @@ class Index:
     def subjects(self,description,request="",participants=()):
         """The brief determines who appears. Never add someone merely because they are nearby."""
         chosen=[]
+        omitted=set()
         numbered={n for n,a,b in self.mentions(request) if "#" in request[a:b]} if VISUAL.search(request) else set()
         for n,a,b in self.mentions(description,numbered):
-            if re.search(r"(?:别拍|不画|不要画|没有|看不见|不带|不要|除去|排除|没让|不包括)$",description[:a]):continue
-            if re.match(r"(?:的家|家里|家中|家的|不(?:在|出镜|入镜)|在镜头外|在画外|拍的|的视角|的手机|的相机)",description[b:]):continue
+            if not in_frame(description,a,b):
+                omitted.add(n)
+                continue
             if n not in chosen:chosen.append(n)
         if chosen:return chosen
         if not re.search(r"合影|合照|同框|另一(?:位|个)|同行的|鱼友|同伴|朋友|对面的人|两人|两位|并肩|坐在对面",description):
             return []
-        targets=self.resolve(request) if VISUAL.search(request) else []
-        if not targets and len(participants)==1:targets=self.resolve("鱼友"+participants[0])
+        targets=list(dict.fromkeys(n for n,a,b in self.mentions(request) if n not in omitted and in_frame(request,a,b))) if VISUAL.search(request) else []
+        if not targets and len(participants)==1:
+            targets=[n for n in self.resolve("鱼友"+participants[0]) if n not in omitted]
         return targets if len(targets)==1 and not re.search(r"不要画|别拍|不出镜|不入镜|空镜",request+description) else []
 
 

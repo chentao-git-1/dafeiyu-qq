@@ -227,6 +227,194 @@ def local_reply(event,human,draft):
     return Generation(reply,(),empty_learning(),"neutral",("social",))
 
 
+# Only a self-contained photo request can finish as text after the handoff.
+# Retain the original short forms and their existing admission policy.
+PHOTO_ONLY = re.compile(
+    r"(?:听澜[，, ]*)?(?:麻烦你|请你?|能不能|可以)?(?:给我|让我|我想|想要?)?"
+    r"(?:(?:来|发|拍|照)?(?:一?张|个)?(?:你(?:现在|今天|此刻)?的)?"
+    r"(?:自拍(?:照)?|生活照|全身照|近照|照片)(?:给我)?(?:看看)?|"
+    r"(?:看看|看一下|看一眼)你(?:自己|那边|现在|今天|此刻|在家|在上班|上班|工作)?"
+    r"(?:的?(?:样子|模样|穿搭|穿着|照片|自拍))?)"
+    r"(?:可以吗|好吗|行吗|嘛|吗|吧|呀|啦|呗|呢|啊)?[。！!？?~～]*"
+)
+# Only use these additional forms with the full local handoff evidence.
+_DIRECT_PHOTO = re.compile(
+    r"(?:我?想看(?:一?张)?你的(?:照片|自拍照?)|(?:给我)?(?:来|拍|发)一?张"
+    r"(?:你的半身照|你那边的照片|你们的合照))吧?[。！!]?"
+)
+# One complete request, optionally with one known interjection OR a framing
+# instruction for the same view. Never drop an arbitrary clause to find a match.
+_TONE = r"[呢嘛哦啊吧呗呀啦哈哇喔噢]{0,2}"
+_REACTION = (r"哇?(?:好|挺|还有|还挺|很|真是?|太|也太|可真|实在是|特别|这么|那么|有点|这也太)"
+             r"(?:漂亮|好看|可爱|浪漫|美好|温馨|舒服|有爱|幸福|甜蜜|感人|有意思|好玩|温暖|和谐|悠闲|"
+             r"舒适|有趣|厉害|享受|惬意|美|好)[了的]?")
+_OPENING = (r"(?:(?:听澜|你好|嗨|嗯嗯?|哦哦?|噢|哎呀?|唉|哇哦?|哈哈哈?|嘿嘿|好[的呀嘞]?|行了?|这样子?|"
+            r"原来如此|我?(?:知道|明白|懂)了|真不错|没事|可以的?|厉害了|辛苦了|那就好|挺好|那行|"
+            r"听起来不错|太棒了|你说得对|确实|是[的嘛啊]?|没错|恭喜|好主意|我也是|是这样|理解了|挺不错的|这么好)"
+            r"[呀吧啊哇呢的嘛哈啦呗哦耶了噢嘿诶哟喔]{0,3}|"
+            rf"{_REACTION}{_TONE})")
+_LOOK = r"(?:(?:给我|让我|我想|想|我)?(?:看看|看一下|看一眼)|我?想看|(?:给我)?展示(?:一下)?)"
+_SCENE = (r"(?:你那边|画面|场景|风景|景色|景象|景观|"
+          r"(?:[这那](?:一?[个张幅种]|一?幕的|一)?|整个|个|一[个张幅]|"
+          r"(?:这里|这边|那里|那边|你那边(?:现在|此刻)?|周围|眼前|现在|此刻|当下|当前|这时|此时|此处|"
+          r"周边|身边|附近|外面|里面|边上|身前|在这里|在那边)的?)"
+          r"(?:环境|画面|场景|风景|景色|景象|景观|样子|模样|现场))")
+# A group alone can also be a request for live information. Require a view or shot.
+_GROUP = r"(?:你们(?:俩|两个|两人)?|你俩)"
+_PERSON = (r"(?:你(?:现在|今天|此刻|在上班|上班|工作|(?:现在|此刻)?在(?:家里?|客厅|厨房|店里))的(?:样子|模样)"
+           rf"|{_GROUP}(?:现在|今天|这会儿|此刻)?的(?:样子|模样|长相|样貌)"
+           r"|(?:你(?:现在|今天|此刻)?|现在|今天)的(?:穿搭|穿着))")
+_PORTRAIT = r"(?:照片|自拍照?|生活照|单人照|半身照|全身照|近照|侧脸照|正脸照)"
+_TOGETHER = r"(?:(?:全身)?(?:合照|合影|双人照)|同框照)"
+_YOUR = r"你(?:自己|现在|今天|此刻)?的"
+_PHOTO_OF = rf"(?:{_YOUR}{_PORTRAIT}|{_GROUP}的(?:{_TOGETHER}|照片))"
+_SUBJECT = rf"(?:{_PHOTO_OF}|{_PORTRAIT}|{_TOGETHER}|(?:{_YOUR})?(?:侧颜|背影))"
+_RETAKE = rf"(?:(?:再拍|重拍|重新拍)一?张|再来一张)(?:{_SUBJECT})?"
+_SHOT = (rf"(?:给我)?(?:(?:拍|来|发)一?张{_SUBJECT}|{_RETAKE}|随手拍一?张(?:{_SUBJECT})?"
+         rf"|拍{_GROUP}(?:的合照|的合影|同框)|{_GROUP}(?:合个影|(?:拍|来)一?张{_TOGETHER})"
+         r"|拍一张|拍个照|拍一?张照|拍一?张(?:你的)?(?:侧脸|正脸|脸部特写)"
+         r"|只拍(?:风景|眼前的景色)|拍一?张(?:你那边的|窗外的|眼前的)?(?:风景|夜景|夕阳|街景)(?:照|的照片)?)")
+_FRAME = r"(?:不露脸|(?:要|用)?(?:近景|中景|远景|特写|横版|竖版))"
+# These conversational leads are valid only before a single explicit camera action.
+_CAMERA = (rf"(?:(?:好的|那(?:你就?|就|么|好)?|现在|那?{_GROUP}|可以|请你?|给我|帮我|这个角度|你自己)(?:[，,] ?)?)?"
+           rf"(?:再|一起)?(?:拍(?:一?张(?:{_TOGETHER}|照片?)?|个照|一个|一下)|合个影|自拍一张)"
+           r"(?:(?:给我)?看看)?")
+_SINGLE_VIEW = re.compile(
+    rf"(?:(?:{_OPENING}[，,] ?)?(?:{_LOOK}(?:{_SCENE}|{_PERSON}|(?:一?张)?{_PHOTO_OF}|{_GROUP}同框)"
+    rf"|(?:给我)?来一?个画面|{_SHOT})"
+    rf"|{_CAMERA}"
+    rf"|换个(?:角度|机位|视角)(?:[，,] ?)?{_RETAKE}|(?:再拍|重拍|重新拍)一张[，,] ?只拍你自己"
+    r"|(?:对镜|背对镜头|从头到脚|笑着|眨个眼|比个耶)(?:[，,] ?)?拍(?:一张|(?:一?张)?(?:自拍照?|照片?|全身照|半身照))"
+    rf"|{_LOOK}{_SCENE}[，,] ?(?:{_FRAME}|只看风景|只看景色|只露手|空镜|第一视角)"
+    rf"|{_LOOK}{_PERSON}[，,] ?(?:{_FRAME}|(?:只看|想看|要看|只要|要)?(?:你的)?(?:全身|上?半身|侧脸|正脸|背影)"
+    r"|只露上半身|(?:全身|半身)入镜|按你(?:现在|今天|此刻)的穿搭|拍一?张(?:全身照|半身照))"
+    rf"|{_SHOT}[，,] ?{_FRAME}){_TONE}[。！!~～]?"
+)
+
+
+def standalone_photo_request(human) -> bool:
+    """Classify the complete utterance only. Admission still requires a live handoff."""
+    if not isinstance(human, str):
+        return False
+    text = human.strip()
+    return bool(PHOTO_ONLY.fullmatch(text) or _DIRECT_PHOTO.fullmatch(text) or _SINGLE_VIEW.fullmatch(text))
+
+
+# Fail closed if the native render receipt or either completion hook changes.
+_PENDING_RECEIPT = json.dumps(dict(status="rendering", delivery="pending", generated=False,
+    note="后台生成中，图片还没有发送。现在可以自然回应本次聊天，完成后单独核对并发图。无需等待或重复调用。"), ensure_ascii=False)
+_HANDOFF_NOTE = "这轮已交给后台处理，只有独立照片回执能证明送达。现在直接接话，不要等待或重复画。"
+_SPOKEN_NOTE = "本轮已经向当前聊天发送的过渡语（仅证明说过，工具成败另看返回，结尾不用重复）："
+
+
+def _complete_handoff(event, raw, content):
+    """Match the recorded draw result and only the opening projected for this turn."""
+    rows = event.get_extra('dafeiyu_interim_receipts', [])
+    if not isinstance(rows, list) or any(not isinstance(t, str) or not t.strip() for t in rows):
+        return False
+    notes = [_SPOKEN_NOTE + json.dumps(rows, ensure_ascii=False)] if rows else []
+    joined = raw + '\n\n' + _HANDOFF_NOTE
+    if isinstance(content, str):
+        # The native runner snapshots the JSON before on_tool_end adds the note.
+        # Adapters that snapshot afterwards include it. Both must match in full.
+        return content in ('\n'.join([raw, *notes]), '\n'.join([joined, *notes]))
+    if not isinstance(content, list) or not all(
+            isinstance(part, dict) and set(part) == {'type', 'text'} and part['type'] == 'text'
+            and isinstance(part['text'], str) for part in content):
+        return False
+    return [part['text'] for part in content] in ([raw, _HANDOFF_NOTE, *notes], [joined, *notes])
+
+
+def _current_handoff(request, event, job, human):
+    # job.live() already checked the owner, authorization, message identity,
+    # active plugin, epoch and cancellation. Never call current_epoch() here:
+    # the SDK hook is synchronous and must not touch storage.
+    if (event.get_extra('dafeiyu_generation_contract') is not True
+            or event.get_extra('dafeiyu_background_picture') is not job or job.plugin.pending is not job
+            or job.admitted is not True or job.detached is not True or job.cancelled is not False
+            or type(job.work_epoch) is not int or type(job.epoch) is not int
+            or type(event.get_extra('dafeiyu_context_epoch')) is not int or job.epoch != event.get_extra('dafeiyu_context_epoch')
+            or not job.ready.done() or job.ready.cancelled() or job.ready.result() is not True
+            or request.func_tool.get_tool('dafeiyu_draw') is not None
+            or event.message_str.strip() != human.strip() or event.is_stopped()
+            or event.get_extra('agent_stop_requested') or event.get_extra('dafeiyu_picture_stop')
+            or event.get_extra('dafeiyu_image_result') or event.get_extra('dafeiyu_photo_withheld')
+            or event.get_extra('dafeiyu_privacy_action') not in (None, 'none')
+            or event.get_extra('dafeiyu_resuming_private_chat') or event.get_extra('dafeiyu_reference_attachments')
+            or getattr(request, '_dafeiyu_interrupted_followups', None)):
+        return False
+    delivery = event.get_extra('dafeiyu_reply_delivery', {})
+    flow = event.get_extra('dafeiyu_world_activity', {})
+    if (delivery.get('expired') or ('deadline' in delivery and not time.monotonic() < delivery['deadline'])
+            or flow.get('cancelled') or flow.get('resume') or flow.get('intent') == 'change'
+            or (flow.get('offer') or {}).get('change')):
+        return False
+    source = event.get_extra('jingjing_original_input')
+    if source is not None and (source.get('text') != human.strip() or source.get('image') or source.get('directed')):
+        return False
+    ticket = event.get_extra('dafeiyu_incoming_ticket')
+    key = event.get_extra('dafeiyu_flow_key')
+    if ticket is not None or key:
+        runtime = job.plugin.context.get_registered_star('dafeiyu_runtime')
+        if not runtime.activated or (key and not runtime.star_cls.flow.fresh(key, event.get_extra('dafeiyu_flow_epoch'))):
+            return False
+    if ticket is not None:
+        inbox = runtime.star_cls.inbox
+        mid = str(event.message_obj.message_id)
+        if (inbox.closed or ticket != (mid,) or mid not in inbox.live or mid in inbox.withdrawn
+                or inbox.captures.get(mid)):
+            return False
+    return True
+
+
+def pending_photo_reply(request, human, content):
+    """Require a live, local reservation as well as the tool's actual receipt."""
+    return _photo_handoff(request, human, content, cache=False)
+
+
+def cacheable_photo_handoff(request, human, content):
+    """Only for SDK description reuse. Never authorizes drawing or proves delivery."""
+    return _photo_handoff(request, human, content, cache=True)
+
+
+def _photo_handoff(request, human, content, *, cache):
+    try:
+        return _check_handoff(request, human, content, cache=cache)
+    except Exception:
+        # An unavailable tool registry, job or runtime is not proof of admission.
+        return False
+
+
+def _check_handoff(request, human, content, *, cache):
+    event = getattr(request, '_dafeiyu_progress_event', None)
+    if (not event or not private_owner(event) or not standalone_photo_request(human)
+            or event.get_extra('dafeiyu_native_followups')
+            or event.get_extra('dafeiyu_native_request') is not request
+            or event.get_extra('dafeiyu_draw_request') is not request
+            or event.get_extra('dafeiyu_draw_tool_called') is not True
+            or not event.get_extra('dafeiyu_generation_contract')):
+        return False
+    job = event.get_extra('dafeiyu_background_picture')
+    raw = event.get_extra('dafeiyu_draw_outcome')
+    if (getattr(job, 'event', None) is not event or not getattr(job, 'admitted', False)
+            or not getattr(job, 'detached', False) or getattr(job, 'state', None) != 'rendering'
+            or getattr(job, 'mid', '') or not isinstance(raw, str) or not raw
+            or not content_text(content).lstrip().startswith(raw)):
+        return False
+    try:
+        status = json.loads(raw)
+    except ValueError:
+        return False
+    if (not isinstance(status, dict) or status.get('status') != 'rendering'
+            or status.get('delivery') != 'pending' or status.get('generated') is not False
+            or not callable(getattr(job, 'live', None)) or job.live() is not True):
+        return False
+    if not cache and PHOTO_ONLY.fullmatch(human.strip()):
+        return True
+    return (raw == _PENDING_RECEIPT and _complete_handoff(event, raw, content)
+            and _current_handoff(request, event, job, human))
+
+
 def confirmed_image(event):
     if not (private_owner(event) or is_wake(event)):return False
     result=event.get_extra("dafeiyu_image_result") or {}

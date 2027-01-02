@@ -6,12 +6,40 @@ from astrbot.api import logger
 from dafeiyu.dialogue.long_tools import DRAW_FRAMING, DRAW_HINT, DRAW_INTERIM, allow_draw_line, draw_line, eligible, interim_wording
 from dafeiyu.dialogue.long_tools import CITY_HINT, CITY_STEPS, city_line
 from dafeiyu.runtime.flow import private_message
+from dafeiyu.runtime import diagnostics as diag
+import time
 from dafeiyu.initiative import continuity
 
 KEY = 'dafeiyu_interim_receipts'
 DRAW_SENT = 'dafeiyu_draw_spoken_preface'
 CITY_DRAFT = 'dafeiyu_city_draft_seen'
 CITY_SENT = 'dafeiyu_city_spoken_preface'
+ACTION_STEPS = frozenset(('world_go', 'world_say', 'world_update'))
+ACTION_HINT = ('可省略。想先回应这次私聊时，可以一并拟一句自己的感受或打算。'
+               '这句话只给当前私聊的人看，不是给城里的人。别转述私话，结果等拿到回执再说。')
+
+
+def _draw_schema_eligible(event):
+    """Structural session eligibility for interim_text schema, independent of message wording."""
+    return (private_message(event) and event.unified_msg_origin.startswith('dafeiyu-qq:FriendMessage:')
+            and not event.get_extra('dafeiyu_semantic_forgetting'))
+
+
+def _city_schema_eligible(event, tool):
+    return (getattr(tool, 'mcp_server_name', None) == 'fish-world'
+            and event.unified_msg_origin == continuity.ORIGIN and _draw_schema_eligible(event))
+
+
+def _action_schema_eligible(event, tool):
+    return (tool.name in ACTION_STEPS and diag.reply_enabled(3) and diag.reply_enabled(5)
+            and _city_schema_eligible(event, tool) and event.get_extra('dafeiyu_generation_contract')
+            and type(event.get_extra('dafeiyu_context_epoch')) is int)
+
+
+def _action(event, tool):
+    return (tool.name in ACTION_STEPS and diag.reply_enabled(3) and diag.reply_enabled(5)
+            and _city_allowed(event, tool) and event.get_extra('dafeiyu_generation_contract')
+            and type(event.get_extra('dafeiyu_context_epoch')) is int)
 
 
 def _city_allowed(event, tool):
@@ -20,14 +48,14 @@ def _city_allowed(event, tool):
 
 
 def _draw_allowed(event):
-    return (private_message(event) and event.unified_msg_origin.startswith('dafeiyu-qq:FriendMessage:')
-            and not event.get_extra('dafeiyu_semantic_forgetting')
-            and allow_draw_line(event.message_str))
+    return _draw_schema_eligible(event) and allow_draw_line(event.message_str)
 
 
 def prepare(event, req, threshold):
     req._dafeiyu_progress_event = None
     req._dafeiyu_draw_line = False
+    req._dafeiyu_background_draft = False
+    req._dafeiyu_reply_fields = []
     if (not req.func_tool or not event.unified_msg_origin.startswith('dafeiyu-qq:')
             or any(event.get_extra(k) for k in ('fishworld_wake_id','cron_job','cron_payload'))):
         return
@@ -35,29 +63,44 @@ def prepare(event, req, threshold):
     tools.tools = []
     for original in req.func_tool.tools:
         tool = original
-        if tool.name == 'dafeiyu_draw' and (not _draw_allowed(event) or
-                (event.unified_msg_origin==continuity.ORIGIN and event.get_extra("dafeiyu_generation_contract")
-                 and type(event.get_extra("dafeiyu_context_epoch")) is int)):
+        background = (tool.name == 'dafeiyu_draw' and event.unified_msg_origin==continuity.ORIGIN
+                      and event.get_extra("dafeiyu_generation_contract")
+                      and type(event.get_extra("dafeiyu_context_epoch")) is int)
+        # Keep the SDK tool schema stable across ordinary wording shifts (e.g.
+        # "只发图片"). Runtime silence is still enforced in before() and started().
+        if tool.name == 'dafeiyu_draw' and (not _draw_schema_eligible(event) or
+                (background and not (diag.reply_enabled(3) and diag.reply_enabled(5) and diag.reply_enabled(6)))):
             tools.tools.append(original)
             continue
-        if tool.name in CITY_STEPS and not _city_allowed(event, tool):
+        if tool.name in CITY_STEPS and not _city_schema_eligible(event, tool):
             tools.tools.append(original)
             continue
-        if eligible(tool.name, threshold) and (tool.name != 'world_go' or getattr(tool,'mcp_server_name',None) == 'fish-world'):
+        if (tool.name=='world_go' and event.unified_msg_origin==continuity.ORIGIN
+                and diag.reply_enabled(5) and not _draw_schema_eligible(event)):
+            tools.tools.append(original)
+            continue
+        action = _action_schema_eligible(event, tool) and eligible('world_do',threshold)
+        if action or (eligible(tool.name, threshold) and (tool.name != 'world_go' or getattr(tool,'mcp_server_name',None) == 'fish-world')):
             tool = copy.copy(original)
             tool.parameters = copy.deepcopy(original.parameters or {'type':'object','properties':{}})
             tool.parameters.setdefault('properties', {})['interim_text'] = {
                 'type':'string', 'description':'可留空。若想在动手前先跟当前聊天的人说句话，自己写一句简短的过渡语，只说打算。'}
             if tool.name in CITY_STEPS:
                 tool.parameters['properties']['interim_text']['description'] = CITY_HINT
+            if action:
+                tool.parameters['properties']['interim_text']['description'] = ACTION_HINT
             if tool.name == 'dafeiyu_draw':
                 props = tool.parameters['properties']
-                props['interim_text']['description'] = DRAW_HINT
+                props['interim_text']['description'] = ('可省略。若想先回应这一句，写自己的想法或取景打算。'
+                    '只在任务实际开始后告诉对方，画面和送达等回执确认。' if background else DRAW_HINT)
                 # Put the short spoken field before the long visual brief, on this turn's copy.
                 tool.parameters['properties'] = {'interim_text': props['interim_text'], **props}
                 required = [k for k in tool.parameters.get('required') or () if k != 'interim_text']
-                tool.parameters['required'] = ['interim_text', *required]
+                tool.parameters['required'] = required if background else ['interim_text', *required]
+                req._dafeiyu_background_draft = bool(background)
                 req._dafeiyu_draw_line = True
+            if action or background:
+                req._dafeiyu_reply_fields.append({'interim_text':tool.parameters['properties']['interim_text']})
         tools.tools.append(tool)
     req.func_tool = tools
     req._dafeiyu_progress_event = event
@@ -87,17 +130,30 @@ async def _deliver(plugin,event,text):
     sender = getattr(getattr(adapter, 'replies', None), 'send_interim', None)
     if sender and await sender(event,text):
         event.set_extra(KEY, [*event.get_extra(KEY, []), text])
+        turn = diag.active(event)
+        if turn:
+            diag.increment('early_words',event)
+            diag.record_ms('first_interim',(time.monotonic()-turn.started)*1000,event,first=True)
         return True
 
 
 async def before(plugin, event, tool, args):
-    city = tool.name in CITY_STEPS and getattr(tool, 'mcp_server_name', None) == 'fish-world'
-    if not isinstance(args, dict) or (not city and tool.name not in ('dafeiyu_draw','dafeiyu_sing','world_go')):
+    native = getattr(tool, 'mcp_server_name', None) == 'fish-world'
+    action = native and tool.name in ACTION_STEPS and _action(event,tool)
+    city = native and (tool.name in CITY_STEPS or action)
+    if not isinstance(args, dict):return
+    if not city and tool.name not in ('dafeiyu_draw','dafeiyu_sing','world_go'):
+        if native and tool.name in ACTION_STEPS:args.pop('interim_text',None)
         return
     supplied = 'interim_text' in args
     text = interim_wording(args.pop('interim_text', None))
     if city and supplied:
         event.set_extra(CITY_DRAFT, True)
+    if (native and tool.name=='world_go' and event.unified_msg_origin==continuity.ORIGIN
+            and diag.reply_enabled(5) and not _draw_allowed(event)):
+        return
+    if city and not _city_allowed(event, tool):
+        return
     drawing = tool.name == 'dafeiyu_draw'
     if drawing and supplied:
         event.set_extra('dafeiyu_draw_draft_seen', True)
@@ -106,11 +162,14 @@ async def before(plugin, event, tool, args):
             return
     req = event.get_extra('dafeiyu_native_request')
     if (getattr(req, '_dafeiyu_progress_event', None) is not event
-            or not eligible(tool.name, plugin.config.get('interim_min_expected_seconds',5))
+            or not eligible('world_do' if action else tool.name, plugin.config.get('interim_min_expected_seconds',5))
             or (tool.name == 'world_go' and getattr(tool,'mcp_server_name',None) != 'fish-world')):
         return
     if city:
         line = city_line(continuity.public_text(text))
+        if action and (re.search(r'刚(?:到|说|发)|到(?:家|了|啦)|说(?:了|完)|已(?:经|发|说|更新)|发(?:出|过|了)|改好了|回复了|转告了',line)
+                       or tool.name=='world_say' and line and line in str(args.get('text') or '')):
+            return
         if (line and _city_allowed(event, tool) and not event.is_stopped()
                 and not (event.get_extra('dafeiyu_reply_delivery') or {}).get('expired')
                 and not (event.get_extra('dafeiyu_world_activity') or {}).get('cancelled')
@@ -121,6 +180,8 @@ async def before(plugin, event, tool, args):
     if not drawing:
         if text:
             await _send(plugin, event, text)
+        return
+    if getattr(req,'_dafeiyu_background_draft',False) and not supplied:
         return
     if supplied and not draw_line(text):
         logger.info('[draw-preface] outcome=filtered')
@@ -209,7 +270,7 @@ def _strip_drafts(messages, *, city=False):
         for index, call in enumerate(calls or ()):
             f = call.get('function') if isinstance(call,dict) else call.function
             name = f.get('name') if isinstance(f,dict) else getattr(f, 'name', None)
-            if name not in (CITY_STEPS if city else ('dafeiyu_draw',)):
+            if name not in (CITY_STEPS | ACTION_STEPS if city else ('dafeiyu_draw',)):
                 continue
             raw = f.get('arguments') if isinstance(f,dict) else f.arguments
             try:

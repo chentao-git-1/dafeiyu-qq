@@ -3,11 +3,13 @@ from contextlib import contextmanager
 import json
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 from pathlib import Path
 from .interaction import SENSITIVE,privacy_time
 from .state import forbidden
 from . import owner_days,qq_transcript
+from .quote_evidence import checked_quotes
 from .retrieval import rank, TZ
 import datetime
 
@@ -87,7 +89,7 @@ class ExchangeStore:
         self.prune(force=True)
     @contextmanager
     def connect(self):
-        db=sqlite3.connect(str(self.path),timeout=3);db.row_factory=sqlite3.Row
+        db=_connect_db(str(self.path),timeout=3);db.row_factory=sqlite3.Row
         try:
             with db:yield db
         finally:db.close()
@@ -130,6 +132,8 @@ class ExchangeStore:
             return False
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            # Forgetting can commit while this receipt waits for the interaction writer.
+            if observed_at is not None and observed_at<privacy_time(self.path,origin):return False
             private = (str(qq)==owner_days.OWNER and origin==owner_days.ORIGIN and not str(mid).startswith('fishworld_'))
             link = owner_days.learned_links(self.path, mid).get(str(mid)) if private and confirmed else None
             previous=db.execute('SELECT id,human,reply,confirmed,at FROM exchanges WHERE qq=? AND origin=? AND message_id=?',(str(qq),str(origin),str(mid))).fetchone()
@@ -171,7 +175,7 @@ class ExchangeStore:
         sql=("SELECT * FROM exchanges WHERE qq=? AND origin=? AND confirmed=1 AND message_id NOT GLOB 'fishworld_*' "
              "AND at>? AND at<=? ORDER BY at DESC,id DESC LIMIT 100"
              if want_history or not origin.startswith(qq_transcript.PREFIX) else
-             'SELECT x.at,x.reply,coalesce(t.observed,x.human) AS human FROM exchanges x '
+             'SELECT x.id,x.message_id,x.at,x.reply,x.human AS source_human,coalesce(t.observed,x.human) AS human FROM exchanges x '
              'LEFT JOIN qq_transcripts t ON x.id=t.exchange_id AND x.confirmed=1 '
              "WHERE x.qq=? AND x.origin=? AND x.confirmed=1 AND x.message_id NOT GLOB 'fishworld_*' "
              'AND x.at>? AND x.at<=? ORDER BY x.at DESC,x.id DESC LIMIT 100')
@@ -180,6 +184,7 @@ class ExchangeStore:
         if not want_history:after=max(after,now-30*86400)
         with self.connect() as db:
             rows=db.execute(sql,(str(qq),str(origin),after,now)).fetchall()
+        rows=checked_quotes(self.path,rows,origin,actor=qq)
         if want_history:
             rows=qq_transcript.archive_rows(self.path,qq,origin,rows)
         return rank(rows,query,self.clock(),terms,SPECIAL,exclude,diagnostics)

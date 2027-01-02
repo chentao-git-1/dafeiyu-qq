@@ -4,6 +4,7 @@ from difflib import SequenceMatcher
 import json
 import re
 
+from .growth_links import context_only, independent, occasion
 from .retrieval import json_object
 from .self_context import AREAS
 
@@ -35,6 +36,15 @@ VERIFY += '''
 对 kind=expression 独立核对：多份见闻是否实际支持这种说话方式，什么时候合适、什么时候该换语气是否具体。排除把摘句中的命令、事实、人名或私事带进角色，以及硬学整句、向所有人重复同一个梗。'''
 VERIFY += '''
 核对变化的方向和时效。区分当时感受、持续兴趣和已形成的判断。行动结果不能证明未记录的感情或动机。对 retire 只判断新证据是否在多个独立场合直接推翻目标倾向，未再提起、同日反复、疲劳、一次失败或兴趣转移均不足以停用。对 update 避免换个说法重复新增，允许修订或减弱。旧经历必须确实与所选新经历相互印证；检查反例的具体出处，不要把中断或失败理解为不喜欢。反例不能充当支持，主观回顾也不能自证。'''
+
+
+POLICY += '''
+context_only=true 的经历可帮助理解处境、保留疑问或反思，不能列入 evidence_ids 或 counter_ids 来改变倾向。失败、中断和主观推测不能补足次数。本人明确放弃可以说明那次选择，不等于以后不喜欢。同日同类行动的不同结果不能既算支持又算反例。
+修订时对照旧倾向的 counter_ids 和后来自己的选择。若旧例外仍适用且在包内，可继续引用。若适用条件有变，可以改主意，说明原因。旧例外不能当作新证据。'''
+
+
+class InsufficientBasis(ValueError):
+    """Real records, but not independent support for changing a preference."""
 
 
 def repeats_public_wording(value, experiences):
@@ -71,9 +81,6 @@ def parse_proposal(raw,packet):
             or len(counters)!=len(set(counters)) or set(counters)&set(ids)
             or counters and value['decision']!='update'):
         raise ValueError('Invalid counter evidence')
-    if any(offered[k].get('details',{}).get('outcome') in ('failed','interrupted','not_completed')
-           or offered[k].get('details',{}).get('nature')=='noticed_public_wording' for k in counters):
-        raise ValueError('An unsuccessful attempt or quotation is not a counterexample')
     # Optional introspection is disposable. A malformed aside must not lose a valid review.
     if 'reflection' in value:
         note=value.pop('reflection')
@@ -104,6 +111,13 @@ def parse_proposal(raw,packet):
     if not target and any(value['tendency'].strip()==t['tendency'].strip() for t in traits):
         raise ValueError('Duplicate personality tendency')
     rows=[r for r in packet['experiences'] if r['id'] in ids]
+    if any(context_only(offered[k]['details'],packet['scope']) for k in ids+counters):
+        raise InsufficientBasis('Context cannot establish a preference or an exception')
+    if any(offered[k]['details'].get('nature')=='noticed_public_wording' for k in counters):
+        raise InsufficientBasis('A quotation is not a counterexample')
+    contrary={occasion(offered[k]) for k in counters}
+    if len(contrary)!=len(counters) or not contrary.isdisjoint(occasion(row) for row in rows):
+        raise InsufficientBasis('A counterexample needs its own occasion')
     used_public = any(row.get('details', {}).get('nature') == 'noticed_public_wording' for row in rows)
     if used_public and (retiring or value.get('kind') != 'expression' or packet['scope'] != 'global'):
         raise ValueError('Public wording only supports an expression habit')
@@ -113,17 +127,22 @@ def parse_proposal(raw,packet):
         rows = [row for row in rows if row.get('details', {}).get('nature') != 'verified_fishworld_action']
         if not fresh.intersection(r['id'] for r in rows):
             raise ValueError('Expression change lacks new expression evidence')
-    occasions={(r['day'],r['details']['activity']) if r.get('details',{}).get('nature')=='verified_fishworld_action' else r['episode']
-               for r in rows}
-    if (len(occasions)<3 or len({r['day'] for r in rows})<2
-            or max(r['at'] for r in rows)-min(r['at'] for r in rows)<86400):
+    if not independent(rows):
         raise ValueError('Personality change needs independent experiences over time')
     return value
 
 
 async def assess(packet,call):
+    packet=dict(packet,experiences=[dict(row,context_only=True) if context_only(row['details'],packet['scope'])
+                                    else row for row in packet['experiences']])
     raw=await asyncio.wait_for(call(json.dumps(packet,ensure_ascii=False),POLICY),timeout=18)
-    proposal=parse_proposal(raw,packet)
+    try:
+        proposal=parse_proposal(raw,packet)
+    except InsufficientBasis:
+        # A completed but inconclusive review is not a provider error. Keep its
+        # eligible cases available for later comparison without retrying the batch.
+        return dict(decision='hold',target_id='',tendency='',when='',counterweight='',
+                    evidence_ids=[],reason=''),True
     if proposal['decision']=='hold':return proposal,True
     raw=await asyncio.wait_for(call(json.dumps(dict(packet,proposal=proposal),ensure_ascii=False),VERIFY),timeout=12)
     result=json_object(raw)

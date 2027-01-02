@@ -57,9 +57,20 @@ _DIRECT_NOW=re.compile(
     r"(?:呀|啊|啦|了|呢|嘛|哇|么|吗|哦|哈|[，,。？！!?~～ ])*")
 
 
+_PRIVATE_STATUS = re.compile(
+    r"(?:(?:陈?听澜|澜澜|女儿|闺女|大肥鱼)[，, ]*)?(?:你|你人|你那边)?(?:现在|这会儿?|眼下|今天|此刻)?"
+    r"(?:人?在哪(?:里|儿)?(?:呢|呀)?[，,、 ]*(?:正?在)?(?:干嘛|干啥|做什么|忙什么)|"
+    r"在什么位置|到哪(?:里|儿)了|正?在忙(?:什么事|啥呢)|在做什么事(?:情)?|干嘛呢|"
+    r"(?:身上)?穿(?:的|着|了)?(?:是)?(?:哪一?件|哪一?套|什么样的)(?:衣服|衣裳|外套|裙子)|"
+    r"(?:现在)?是(?:在家|在上班|在钓鱼|在路上)吗)(?:呀|啊|啦|呢|嘛|么|吗|哦|[，,。？！!?~～ ])*")
+
+
 def current_question(text):
     """Exact questions about the resident, never quoted history or a command."""
-    return bool(isinstance(text,str) and _DIRECT_NOW.fullmatch(text.strip()))
+    if not isinstance(text,str):return False
+    from dafeiyu.runtime.diagnostics import reply_enabled
+    line=text.strip()
+    return bool(_DIRECT_NOW.fullmatch(line) or reply_enabled(1) and _PRIVATE_STATUS.fullmatch(line))
 
 
 def outfit_question(text):
@@ -305,6 +316,7 @@ def withdraw(event,request,*,preserve_latest=False):
     if section and section in request.system_prompt:
         request.system_prompt=request.system_prompt.replace(section,"",1)
     event.set_extra(ATTACHED,None)
+    if hasattr(request,'_dafeiyu_extra_status'):request._dafeiyu_extra_status=''
     event.set_extra(TEXT_KEY,"")
     event.set_extra(FULL_READ,None)
     event.set_extra(DIRECT_READ,None)
@@ -352,3 +364,6 @@ def attach(event,request,text,coverage,detailed):
     elif section not in request.system_prompt:
         request.system_prompt+=section
     event.set_extra(ATTACHED,section)
+    if (event.get_extra('dafeiyu_direct_now_question') and current_question(event.message_str)
+            and not _DIRECT_NOW.fullmatch(event.message_str.strip())):
+        request._dafeiyu_extra_status=section

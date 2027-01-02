@@ -5,7 +5,10 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
+
+from dafeiyu.memory.quote_evidence import retire_quotes
 
 TZ = dt.timezone(dt.timedelta(hours=8))
 KINDS = {'preference', 'event', 'fact'}
@@ -77,6 +80,8 @@ class LearningStore:
                 CREATE TABLE IF NOT EXISTS learned_versions(
                     entity_id TEXT,version INTEGER,payload TEXT,source_id TEXT,status TEXT,updated REAL,
                     PRIMARY KEY(entity_id,version));
+                CREATE INDEX IF NOT EXISTS learned_versions_by_source ON learned_versions(source_id);
+                CREATE TABLE IF NOT EXISTS retired_quote_sources(source_id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS learning_commits(source_id TEXT PRIMARY KEY,proposal_hash TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS context_privacy_clock(id INTEGER PRIMARY KEY CHECK(id=1),epoch INTEGER);
                 INSERT OR IGNORE INTO context_privacy_clock VALUES(1,0);
@@ -97,7 +102,7 @@ class LearningStore:
 
     @contextmanager
     def db(self):
-        db = sqlite3.connect(str(self.path), timeout=3)
+        db = _connect_db(str(self.path), timeout=3)
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA secure_delete=ON')
         try:
@@ -189,6 +194,7 @@ class LearningStore:
             from .relationships import purge
             relationship_removed=purge(db,source['owner'],source['origin'] if ':GroupMessage:' in source['origin'] else None,
                 None if action=='forget_all' else selected,sources)
+            retire_quotes(db, source['owner'], ids)
             for eid in ids:
                 # Remove history and quoted evidence as well as the current projection.
                 db.execute('DELETE FROM learned_versions WHERE entity_id=?', (eid,))
@@ -278,6 +284,7 @@ class LearningStore:
             from .relationships import purge
             purge(db,owner,ids=relationship_ids,source_ids=sources)
             db.executemany('DELETE FROM dialogue_tools WHERE source_id=?',[(key,) for key in sources])
+            retire_quotes(db, owner, learned_ids)
             for eid in learned_ids:
                 db.execute('DELETE FROM learned_versions WHERE entity_id=?',(eid,))
                 db.execute('DELETE FROM learned WHERE id=?',(eid,))

@@ -9,6 +9,7 @@ import re
 import shutil
 from pathlib import Path
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 from .drawing import MAX_IMAGE_BYTES
 from .framing import image_facts
@@ -78,7 +79,7 @@ class WorkHistory:
             END''')
 
     def begin(self, actor, origin):
-        with closing(sqlite3.connect(str(self.path),timeout=3)) as db,db:
+        with closing(_connect_db(str(self.path),timeout=3)) as db,db:
             self.schema(db)
             db.execute('INSERT OR IGNORE INTO scopes VALUES(?,?,0)',(str(actor),str(origin)))
             epoch=db.execute('SELECT epoch FROM scopes WHERE actor=? AND origin=?',(str(actor),str(origin))).fetchone()[0]
@@ -138,7 +139,7 @@ class WorkHistory:
 
     def archive_confirmed(self):
         if not self.path.is_file():return 0
-        with closing(sqlite3.connect(self.path,timeout=1)) as db,db:
+        with closing(_connect_db(self.path,timeout=1)) as db,db:
             db.execute('BEGIN IMMEDIATE')
             return self.retain(db)
 
@@ -153,7 +154,7 @@ class WorkHistory:
 
     def forget_selected(self,actor,origin,ids):
         if not ids or not self.path.is_file():return 0
-        with closing(sqlite3.connect(self.path,timeout=3))as db,db:
+        with closing(_connect_db(self.path,timeout=3))as db,db:
             db.execute('PRAGMA secure_delete=ON')
             db.execute('BEGIN IMMEDIATE')
             removed=0
@@ -165,7 +166,7 @@ class WorkHistory:
 
     def resolve(self,actor,origin,ident):
         if not self.path.is_file():raise ValueError('Image record is unavailable')
-        with closing(sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True,timeout=3)) as db:
+        with closing(_connect_db(self.path.as_uri()+'?mode=ro',uri=True,timeout=3)) as db:
             db.row_factory=sqlite3.Row
             row=db.execute(f'SELECT * FROM {_gallery(db)} WHERE actor=? AND origin=? AND id=?',(str(actor),str(origin),ident)).fetchone()
         owner=str(actor)==OWNER and origin==ORIGIN
@@ -182,7 +183,7 @@ class WorkHistory:
         scope=hashlib.sha256((str(actor)+'\n'+origin).encode()).hexdigest()[:20]
         directory=self.image_dir.parent/'references';directory.mkdir(mode=0o700,exist_ok=True)
         name=scope+'-'+sha+suffix;path=directory/name;key='reference:'+sha[:24]
-        with closing(sqlite3.connect(str(self.path),timeout=3)) as db,db:
+        with closing(_connect_db(str(self.path),timeout=3)) as db,db:
             self.schema(db);db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT epoch FROM scopes WHERE actor=? AND origin=?',(str(actor),origin)).fetchone()
             if not row or row[0]!=expected_epoch:return None
@@ -196,7 +197,7 @@ class WorkHistory:
 
     def reference(self,actor,origin):
         if not self.path.is_file():return None
-        with closing(sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True,timeout=3)) as db:
+        with closing(_connect_db(self.path.as_uri()+'?mode=ro',uri=True,timeout=3)) as db:
             db.row_factory=sqlite3.Row
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='image_references'").fetchone():return None
             row=db.execute('SELECT * FROM image_references WHERE actor=? AND origin=?',(str(actor),origin)).fetchone()
@@ -210,7 +211,7 @@ class WorkHistory:
         image_facts(presentation)
         path,sha=self.artifact(path);now=self.clock()
         key='drawing:'+hashlib.sha256((str(actor)+'\n'+str(origin)+'\n'+path.name).encode()).hexdigest()[:24]
-        with closing(sqlite3.connect(str(self.path),timeout=3)) as db,db:
+        with closing(_connect_db(str(self.path),timeout=3)) as db,db:
             self.schema(db);db.execute('BEGIN IMMEDIATE')
             epoch=db.execute('SELECT epoch FROM scopes WHERE actor=? AND origin=?',(str(actor),str(origin))).fetchone()
             if (epoch[0] if epoch else 0)!=expected_epoch:return None
@@ -241,7 +242,7 @@ class WorkHistory:
 
     def recent(self, actor, origin):
         if not self.path.is_file():return []
-        with closing(sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True,timeout=3)) as db:
+        with closing(_connect_db(self.path.as_uri()+'?mode=ro',uri=True,timeout=3)) as db:
             db.row_factory=sqlite3.Row;db.execute('PRAGMA query_only=ON')
             rows=db.execute(f'SELECT * FROM {_gallery(db)} WHERE actor=? AND origin=? ORDER BY completed DESC LIMIT 6',
                 (str(actor),str(origin))).fetchall()
@@ -261,7 +262,7 @@ class WorkHistory:
 
     def forget(self, actor, origin):
         if not self.path.is_file():return 0
-        with closing(sqlite3.connect(str(self.path),timeout=3)) as db,db:
+        with closing(_connect_db(str(self.path),timeout=3)) as db,db:
             self.schema(db);db.execute('BEGIN IMMEDIATE')
             db.execute('PRAGMA secure_delete=ON')
             db.execute('INSERT OR IGNORE INTO scopes VALUES(?,?,0)',(str(actor),str(origin)))

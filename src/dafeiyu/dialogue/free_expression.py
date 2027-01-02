@@ -6,6 +6,8 @@ import logging
 import re
 import secrets
 
+from dafeiyu.runtime import diagnostics as diag
+
 LOG = logging.getLogger(__name__)
 # These spans live only between the local evidence checks and the delivery
 # hooks. A quoted chat message cannot designate itself a verified result.
@@ -19,7 +21,7 @@ POLICY = """你是陈听澜。现在按当下的性格、心情和双方关系�
 “部分”要区分已知和未知。“过去”只说明旧记录。“联想”是自己的想法，不是听到过的原话。“闲聊”顺着眼前的话接，不要复述办事过程。
 只有资料明确说了全选时才问是否全选，否则只询问范围。不要让对方重发一遍已经说过的话。
 结果不明就保留不确定性，不能当作成功或失败。需要问清时只问最缺的线索，已有的线索不用再问。
-只输出 JSON 对象，字段 parts 是按顺序排列的字符串数组，每组对应一个元素。"""
+只输出 JSON 对象，字段 parts 是按事实组顺序排列的字符串数组，每组对应一个元素。只有一组也用数组，已有正文片段不占位。"""
 
 
 def fact(topic, detail, *keep, mode="事实"):
@@ -96,9 +98,49 @@ TOPIC_TESTS={
 }
 
 
+def _consent(row,text):
+    """Keep the two counts and the individual replies from handovers separate."""
+    summary=re.fullmatch(r"已询问 (\d+) 位，明确同意 (\d+) 位",row.detail)
+    if summary:
+        # Matching the set of digits alone cannot distinguish asked from agreed.
+        if row.keep!=summary.groups():return False
+        asked,agreed=summary.groups()
+        unit=r"(?:位|人|个)(?:鱼友|朋友)?"
+        ask=rf"(?:我)?(?:这次|一共|总共|已经|已|刚才|刚)?询?问(?:过了?|了)?{asked}{unit}"
+        yes=r"(?:明确|已经|已)?(?:同意|答应|愿意)(?:了)?(?:入镜|出镜|拍照?|拍合照)?"
+        agree=rf"(?:其中)?(?:(?:有|已有)?{agreed}{unit}{yes}|{yes}(?:的)?(?:有|是)?{agreed}{unit})"
+        clauses=re.split(r"[，,。；;！!\n]+",re.sub(r"[ \t]","",text).strip("。！!～~\n"))
+        if len(clauses)!=2:return False
+        return any(re.fullmatch(ask,a.rstrip("啦呀呢哦")) and re.fullmatch(agree,b.rstrip("了啦呀呢哦"))
+                   for a,b in (clauses,clauses[::-1]))
+    if len(row.keep)!=1:return False
+    name=row.keep[0]
+    if row.mode=="未核实":
+        # Uncertainty about the date or reason does not qualify a firm answer.
+        body=text.replace(name,"")
+        if re.search(r"没(?:有)?回|未回|拍了|拍好|拍完|已(?:经)?(?:拍|入镜)",body):return False
+        if "已回应" not in row.detail and re.search(r"回过|回话了|(?:答复|回应|回复)[了过]",body):return False
+        claim=re.sub(r"愿不愿意|同不同意|答不答应|想不想|肯不肯|是否(?:愿意|同意|答应|想|肯)","",body)
+        return not re.search(r"同意|愿意|答应|拒绝|婉拒|(?:愿|肯|想)(?:拍|入镜|出镜)",claim)
+    # Bind the choice to its speaker. A name elsewhere in the sentence
+    # cannot establish who accepted, or whether a refusal was denied.
+    if row.mode=="已确认" and row.detail==name+" 答应入镜":
+        stance=r"(?:答应|同意|愿意|肯)"
+    elif row.mode=="未完成" and row.detail==name+" 不想入镜":
+        stance=r"(?:不(?:太|怎么)?(?:愿意?|想|肯|同意|答应)|没同意|拒绝|婉拒)"
+    else:return False
+    subject=rf"(?:嗯[，,]?)?(?:这次|至于)?{re.escape(name)}(?:那边|这边|的话|呢|呀)?[，,]?"
+    link=r"(?:说过?|表示|回复说)?(?:她|他)?(?:这次|已经|刚才|刚刚|明确|也|已)?"
+    photo=r"(?:了)?(?:一起|跟我一起)?(?:入镜|出镜|上镜|拍(?:张?照|合照|合影)?|合影)?[了呀呢啊啦哦哇嘛哈~～。！!]*"
+    return bool(re.fullmatch(subject+link+stance+photo,re.sub(r"[ \t]","",text)))
+
+
 def _consistent(row,text):
     topic,detail=row.topic,row.detail
     if topic in TOPIC_TESTS and not re.search(TOPIC_TESTS[topic],text):return False
+    if topic in ("进行中","当前位置") and row.mode=="事实" and row.keep==(detail,):
+        before=text.partition(detail)[0]
+        if re.search(r"昨[天晚]|明[天晚]|后天|以前|待会儿?|一会儿?|打算|准备|还没|没(?:有)?(?:开始)?$|不(?:想|再)?$",before):return False
     if topic=="配饰" and ("已摘下" in detail and re.search(r"还戴|没摘|戴着|戴上|没把.+摘下",text)
                             or "仍戴着" in detail and re.search(r"摘|没戴|不戴|戴不|没能戴",text)):return False
     if topic=="用餐" and "开始吃" in detail and (not re.search("吃|开动|开饭",text)
@@ -120,14 +162,14 @@ def _consistent(row,text):
     if row.mode=="部分" and not (UNCERTAIN.search(text) or re.search("还没|未|没有|不在|仍在|没在|还在|等",text)):return False
     if topic=="商品在售" and re.search("买到|买了|已买|拎回|到手",text):return False
     if topic in ("照片发送","消息发送") and re.search("对方回|对方收|你收到了|看过了|已读|回我|回了|都拍到|全拍|拍齐|都在里面",text):return False
+    if topic=="消息发送" and row.mode=="已确认":
+        if re.search(r"给我|发我|回复|收到|收过|看到了",text):return False
+        if len(row.keep)==1 and re.match(re.escape(row.keep[0])+r"(?:已经|刚才|刚刚?|也|又)?(?:发|说|送)",text.strip()):return False
     if topic in ("照片发送","消息发送") and row.mode=="未完成" and not re.search(r"没(?:有)?(?:能|法)?(?:传|发|送|拍)|发不|传不|失败|未发|没成|没过|没成功",text):return False
     if topic=="照片发送" and row.mode=="已确认" and not re.search(r"发|送|传",text):return False
     if topic=="合照范围" and re.search("拍齐了|都在|全都|一个不少",text):return False
     if topic=="结伴" and row.mode!="已确认" and re.search("已经结伴|答应了|拒绝了|正在同行|正在一起",text):return False
-    if topic=="入镜意愿" and "不想" in detail and not re.search("不想|不愿|拒绝|婉拒|不肯|没同意",text):return False
-    if topic=="入镜意愿" and "答应" in detail and (not re.search("答应|同意|愿意|肯拍",text)
-            or re.search("没|不肯|拒绝|婉拒|不愿",text)):return False
-    if topic=="入镜意愿" and "不想" in detail and re.search("同意了|愿意了|答应了|肯拍了",text):return False
+    if topic=="入镜意愿" and not _consent(row,text):return False
     if topic in ("结伴","结伴邀请") and "已发正式邀请" in detail and (
             not re.search("邀|请她|请他",text) or re.search(r"没.{0,4}(?:邀|发)|同意|答应|拒绝|没接受|接受了|加入了",text)):return False
     if topic=="约见" and "说好见面" in detail and re.search("见过|见到了|碰面了|取消|改约",text):return False
@@ -256,14 +298,58 @@ def _remember_scope(event,source,rendered):
         mem.last_locker_result=(*last[:2],rendered)
 
 
-async def compose(plugin,event,text,*,provider=None,character=None,question=None):
+def _keep_voice(draft, groups):
+    """Keep the author's own grammatical frame around one independently verified fact."""
+    if not isinstance(draft,str) or not draft or len(groups)!=1 or OPEN in draft:
+        return None
+    parts,rows=groups[0]
+    if len(rows)!=1 or any(p.strip(" \n。！!，,～~") for p in parts):
+        return None
+    row=rows[0]
+    if row.mode!='事实' or row.keep!=(row.detail,) or row.topic not in ('当前位置','进行中'):
+        return None
+    if not re.fullmatch(r'[\u4e00-\u9fff·]+',row.detail):
+        return None
+    # Do not salvage arbitrary prose from a rejected claim. Only the first
+    # person, present tense and the author's punctuation/particles survive.
+    ending=r'(?P<end>[呢呀啊啦哦哇嘛哈~～。！! ]*)'
+    if row.topic=='当前位置' and row.detail.startswith('在'):
+        place=r'(?:'+re.escape(row.detail)+r'|在(?:家里?|公园|车站|书店|街上|学校|海边|图书馆|超市|市场|餐厅|电影院))'
+        match=re.fullmatch(r'(?P<start>我(?:现在|这会儿|此刻)?)'+place+ending,draft)
+    elif row.topic=='进行中':
+        match=re.fullmatch(r'(?P<start>我(?:现在|这会儿|此刻)?(?:正在|在))'+re.escape(row.detail)+ending,draft)
+    else:
+        return None
+    if not match:return None
+    value=match['start']+row.detail+match['end']
+    return value if acceptable(row,value) else None
+
+
+def _literal_parts(values,groups,rows):
+    """Only recover a literal present fact, never guess how to split or move prose."""
+    if isinstance(values,str) and len(rows)==1:
+        values=[values]
+    elif (isinstance(values,list) and len(values)==len(groups)
+          and all(len(records)==1 or (not records and v=="") for (_,records),v in zip(groups,values))):
+        values=[v for (_,records),v in zip(groups,values) if records]
+    else:return None
+    # The draft helper may correct a different location. Here every word must
+    # already match, including the person, tense and original observation.
+    observed=[group for group in groups if group[1]]
+    if len(observed)==len(values) and all(isinstance(v,str) and _keep_voice(v.strip(),[group])==v.strip()
+                                         for group,v in zip(observed,values)):
+        return values
+    return None
+
+
+async def compose(plugin,event,text,*,provider=None,character=None,question=None,draft=None):
     """Only reword verified replacement spans. Never re-run actions or a chat turn."""
     if not text or OPEN not in text:return text
-    results=await compose_segments(plugin,event,[text],provider=provider,character=character,question=question)
+    results=await compose_segments(plugin,event,[text],provider=provider,character=character,question=question,draft=draft)
     return results[0] if results else ""
 
 
-async def compose_segments(plugin,event,texts,*,provider=None,character=None,question=None):
+async def compose_segments(plugin,event,texts,*,provider=None,character=None,question=None,draft=None):
     """One request for all parts, retaining each original text/attachment boundary."""
     if not any(OPEN in s for s in texts):return texts
     try:
@@ -278,7 +364,13 @@ async def compose_segments(plugin,event,texts,*,provider=None,character=None,que
     def count(key):
         if stats is not None:stats[key]=stats.get(key,0)+1
     count("expression_needed")
+    if (draft and diag.reply_enabled(4) and event is not None and event.get_extra('dafeiyu_direct_now_question')
+            and not event.get_extra('fishworld_wake_id') and (wording:=_keep_voice(draft,groups))):
+        count('expression_kept_voice')
+        diag.increment('expression_skipped',event)
+        return [wording]
     answers=[r.display() for r in rows]
+    stage="prepare"
     try:
         if event is not None:
             req=event.get_extra("dafeiyu_native_request")
@@ -297,15 +389,29 @@ async def compose_segments(plugin,event,texts,*,provider=None,character=None,que
             payload=json.dumps({"性格和表达习惯":voice,"本轮话题":str(question or "")[:600],
                 "已有正文片段":[[p[:240] for p in parts] for parts,_ in groups],"事实组":[r.packet() for r in rows]},
                 ensure_ascii=False,default=str)
+            stage="provider"
             call=plugin.metered_provider(provider,"expression")
-            async with asyncio.timeout(12):
-                response=await call.text_chat(prompt=payload,system_prompt=POLICY,contexts=[],func_tool=None,
-                                              request_max_retries=1)
+            diag.increment('expression_calls',event)
+            with diag.phase('expression',event):
+                async with asyncio.timeout(12):
+                    response=await call.text_chat(prompt=payload,system_prompt=POLICY,contexts=[],func_tool=None,
+                                                  request_max_retries=1)
+            stage="tool"
             if getattr(response,"tools_call_name",None):raise ValueError("tool proposal in expression")
-            values=json.loads(response.completion_text)["parts"]
-            if not isinstance(values,list) or len(values)!=len(rows):raise ValueError("wrong number of spans")
+            stage="json"
+            data=json.loads(response.completion_text)
+            stage="parts_type"
+            values=data["parts"]
+            if not isinstance(values,list) or len(values)!=len(rows):
+                if isinstance(values,list):stage="span_count"
+                values=_literal_parts(values,groups,rows) if set(data)=={"parts"} else None
+                if values is None:raise ValueError("unaligned expression parts")
+                count("expression_literal_recovered")
+            stage="validation"
+            names={r.keep[0] for r in rows if r.topic=="入镜意愿" and len(r.keep)==1}
             for i,(row,value) in enumerate(zip(rows,values)):
-                if acceptable(row,value):
+                if acceptable(row,value) and not (row.topic=="入镜意愿" and len(row.keep)==1
+                        and any(name not in row.keep[0] and name in value for name in names)):
                     answers[i]=value.strip()
                     count("expression_composed")
                 else:
@@ -314,7 +420,7 @@ async def compose_segments(plugin,event,texts,*,provider=None,character=None,que
             count("expression_no_provider")
     except Exception as error:
         count("expression_unavailable")
-        LOG.info("[expression] unavailable=%s",type(error).__name__)
+        LOG.info("[expression] unavailable=%s stage=%s",type(error).__name__,stage)
     if not _same_turn(plugin,event,initial):
         count("expression_expired")
         return []

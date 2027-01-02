@@ -110,6 +110,31 @@ def project(rows,places=None,*,dinners=None):
         loc=place(words,places,name=row["name"])
         day,part=day_period(words,at)
         meeting=bool(MEET.search(words) or RENDEZVOUS.search(words))
+        # "Yesterday" can date the agreement, not the meeting. Require a
+        # direct withdrawal at one explicit venue, never a carried location.
+        if "取消" in words and re.search(r"昨天|昨晚",words):
+            venue=places.resolve(loc) if loc else None
+            if not venue or not re.fullmatch(
+                    r"(?:昨天|昨晚)(?:我们|咱们|咱俩)?(?:说好|约好|说定)的?(?:今天)?(?:在|去)?"+re.escape(loc)+
+                    r"的?(?:见面|碰头|约定|约会|约)[，,]?(?:今天)?(?:已经|已)?取消了?[。！!]*",row["words"].strip()):continue
+            today=datetime.fromtimestamp(at,SHANGHAI).date()
+            def agreed_yesterday(x):
+                return (today-datetime.fromtimestamp(x["second"]["at"],SHANGHAI).date()).days==1
+            def due_today(x):
+                return (datetime.fromtimestamp(x["due"],SHANGHAI).date()==today if x["due"]
+                        else x["day"]==today.isoformat())
+            matches=[x for x in items if x["peer"]==row["peer"] and x["place"] and
+                     places.resolve(x["place"])==venue and (agreed_yesterday(x) or due_today(x))]
+            if len(matches)!=1:continue
+            item=matches[0]
+            if item["status"]==ACTIVE and agreed_yesterday(item) and due_today(item):
+                item.update(status="已取消",update=row)
+                # An undated wait can itself be a draft. A different dated
+                # proposal at the same venue can still receive its own reply.
+                if (draft and not draft[2] and not draft[4] and draft[3] and places.resolve(draft[3])==venue
+                        and peer_turns.WAIT.search(draft[0]["words"])):draft=None
+                if anchor and places.resolve(anchor[1])==venue:anchor=None
+            continue
         if PAST.search(words) or re.search(r"(?:中午|早上|晚上)(?:吃|做|剩|留)的",words) and not TIME.search(words):continue
         if draft and re.search(r"差点|幸好没|别提前|不用提前|还早|记岔|时间弄错",words) and TIME.search(words):
             draft=None
@@ -140,6 +165,8 @@ def project(rows,places=None,*,dinners=None):
                 loc=previous[1]+"·"+loc
         if CANCEL.search(words) and not change and not re.search(r"如果|要是|假如|是否|没(?:有)?取消|不(?:想|用)?取消|取消.{0,8}[吗？?]|取消(?:订阅|会员|订单|点单|订餐|关注)",words):
             item=matching(loc or previous_site)
+            if item and item["due"] and not peer_plans.same_meal(words,at,item["due"]):
+                continue
             if item:item.update(status="已取消",update=row)
             draft=anchor=None
             continue
@@ -159,6 +186,8 @@ def project(rows,places=None,*,dinners=None):
         if change:
             prior=matching(previous_site) or matching(loc)
             if not prior and CHANGE.search(words) and len(opened)==1:prior=opened[0]
+            if prior and prior["due"] and peer_plans.FOOD.search(words) and not peer_plans.same_meal(words,at,prior["due"]):
+                prior=None
             if prior:prior.update(status="提出改约，待另一方确认",update=row)
             site=loc or previous_site or (prior["place"] if prior else "")
             due=when if day else appointment_time(words,at,prior["due"] if prior else 0)
@@ -242,6 +271,9 @@ def all_items(db,ctx):
     ctx["meal_rosters"]=dinner_guests.roster(meals)
     joined=peer_plans.meeting_evidence(db,ctx,by_peer,items)
     if ctx.get("auto"):
+        # One-shot departure reminders may already have fired before a meal ends.
+        ctx["shift_meetings"]=[(i["due"],i["place"]) for i in items
+                               if i["status"]==ACTIVE and i["due"] and i["due"]>=ctx["now"]-600]
         ctx["peer_meals"]=peer_plans.notices(by_peer,items,ctx["now"],joined)
     return items
 

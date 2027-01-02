@@ -152,6 +152,19 @@ def extract(kind, text):
     return None
 
 
+def shift_key(row):
+    return row["date"], row["shop"], row["start"], row["end"]
+
+
+def unique_shifts(rows):
+    shifts = {}
+    for row in rows:
+        first = shifts.setdefault(shift_key(row), row)
+        if any(first[k] != row[k] for k in ("wage", "tip", "done", "missed")):
+            raise ValueError("conflicting shift receipts")
+    return list(shifts.values())
+
+
 def timeline(world, kind, today, since, budget):
     """Game returns oldest first inside a page. Never deduplicate same-minute casts."""
     before, pages = {}, []
@@ -175,13 +188,14 @@ def timeline(world, kind, today, since, budget):
                 rows.append({"date": day, "time": stamp[2], **result})
         pages.append(rows)
         cursor = re.search(r"^—— .*?before=([\w-]+)", body, flags=re.M)
-        if older or not cursor or (since >= (today - dt.timedelta(days=1)).isoformat()
-                                   and "更早的还没查" in body and not rows):
+        # A page can contain only unrelated purchases while older bait receipts are in range.
+        if older or not cursor:
             break
         if before.get("before") == cursor[1]:
             raise ValueError("repeated cursor")
         before = {"before": cursor[1]}
-    return [r for page in reversed(pages) for r in page]
+    rows = [r for page in reversed(pages) for r in page]
+    return unique_shifts(rows) if kind == "pay" else rows
 
 
 def stamp(row):
@@ -218,10 +232,18 @@ def ledger(world, old=None):
         source = old["raw"][kind] if existing else []
         since = max(SINCE, (last - dt.timedelta(days=1)).isoformat()) if existing else SINCE
         fresh = timeline(world, kind, today, since, budget)
-        previous = Counter(r["date"] for r in source if r["date"] >= since)
-        if previous - Counter(r["date"] for r in fresh):
+        retained = [r for r in source if r["date"] < since]
+        if kind == "pay":
+            # Old snapshots may count replays both inside and outside the refresh window.
+            retained = unique_shifts(retained)
+            previous = {shift_key(r) for r in source if r["date"] >= since}
+            missing = previous.difference(map(shift_key, fresh))
+        else:
+            previous = Counter(r["date"] for r in source if r["date"] >= since)
+            missing = previous - Counter(r["date"] for r in fresh)
+        if missing:
             raise ValueError("history coverage decreased")
-        rows[kind] = [r for r in source if r["date"] < since] + fresh
+        rows[kind] = retained + fresh
     if dt.datetime.now(BEIJING).date() != today:
         raise ValueError("midnight during update")
     return {"day": today.isoformat(), "raw": rows, "data": {

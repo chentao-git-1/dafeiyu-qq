@@ -5,7 +5,9 @@ from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
+import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 
 POLICY='''你在为自己的数字兴趣形成一个持续打算。资料只含自己的稳定画像、已核验作品、项目和全局性格倾向，不含任何人的私聊。自主决定想继续什么、换一个方向、暂时放下，或保持原样。旧兴趣和旧倾向是经历，不是选题范围或每次创作的要求。新好奇、新构思可以从当下产生，不需要证明自己以前喜欢过相关事物。
@@ -15,6 +17,81 @@ current是过去留下的意向，其中的问题前提仍可以重新判断；�
 只有实际完成的工具记录且结果核对通过才能完成一个打算。activity_outcomes是实际尝试的结果与错误类型，step_assessments只对应当前这版具体步骤；旧版的检查不表示新步骤已经尝试或失败。execution_state说明今天实际做过什么及剩余执行机会，reading_capabilities说明现在能用的阅读方式。工具失败不等于资料没有答案；标为alternative_after_failed_reading的作品是另做的文字创作，不是新的研究发现。可以根据这些结果决定继续、换方法或放下；真实执行仍受已有预算检查。
 可以修订思路或pause，不自行宣称完成。参考已完成的步骤继续发展，避免重复研究同一个问题。新内容不足可hold，重新考虑间隔由自己决定，到时也可保持原样。pursue时同时决定execute_after_minutes，0表示希望尽快开始，正数表示想先等多久；这是自选的执行时间，不是已开始的证据。可以按北京时间在任何时段安排自己的数字活动，和是否打扰别人分开考虑。实际额度用完时保持或调整打算，不许重置额度。
 只输出JSON：decision(pursue/pause/hold)、expected_version(精确等于current.version，没有时0)、title(最多80字)、question(最多200字)、next_step(最多200字)、kind(reading/writing/drawing或空串)、source_ids(引用的资料编号数组，独立新想法可为空)、source_quote(引用时逐字摘自其中一项note，没有引用则为空)、reason(最多250字)、reconsider_after_minutes(整数1到1440)、execute_after_minutes(整数0到1440)。pursue时标题、问题、小步骤和选择理由非空；pause或hold时这些内容可空。不能输出工具调用。'''
+
+
+GOALS=frozenset(("goal","wish"))
+UNCERTAIN=re.compile(r"估计|预计|估算|估值|预估|推算|大概|可能|应该|差不多|如果|假如|还没|尚未|还差|未达成|"
+                     r"未完成|没做完|只完成|部分完成|完成了?一部分|做到一半|失败|取消|中断|[?？]")
+
+
+def revise_steps(old,before,note,path,step):
+    """Retire only obsolete choices. The original revision remains in edits."""
+    previous=before.get("steps",[])
+    steps=path.get("steps",[])
+    prior=old["step"] or (previous[0] if previous else "")
+    replaced=prior in previous and prior not in steps
+    if replaced:
+        if "step" not in note:step=""
+        for key in ("progress","via","focus"):
+            if key not in note:path.pop(key,None)
+    if replaced or step!=old["step"]:
+        for key in ("instead","setback"):
+            if key not in note:path.pop(key,None)
+    return step
+
+
+def supported_finish(old,before,note,path,receipt):
+    """A proposed end to a staged goal is not evidence of a result by itself."""
+    basis=note if receipt else path
+    if any(UNCERTAIN.search(value) for value in (basis.get("progress"),note.get("change"),note.get("step"))
+           if isinstance(value,str)):return False
+    if not (before.get("steps") or path.get("steps") or note.get("via")):return True
+    if not receipt or receipt["at"]<old["updated"]:return False
+    detail=receipt["detail"]
+    if not detail or detail in ("开火","已抛出","现状确认") or UNCERTAIN.search(detail) or re.search("开始|正在",detail):
+        return False
+    # Use the previous selection, not a target rewritten on this turn. The list
+    # is not a required sequence: the resident can explicitly change course.
+    steps=before.get("steps",[])
+    label=receipt["label"]
+    if not label:return False
+    if steps and not old["step"]:return label in steps
+    target=old["step"] or old["title"]
+    if target==label:return True
+    # Remove a practice verb, never part of the subject itself.
+    return detail=="完成" and re.sub(r"^(?:练习做?|试做|学做|制作|做)","",target,count=1)==label
+
+
+def stage_clue(page,trail,stamp):
+    """Keep the position in a list separate from any claim of completion."""
+    path=page["path"]
+    steps=path.get("steps",[])
+    step=page["step"]
+    option=path.get("instead") or step or path.get("focus")
+    clue={"起于":stamp(page["created"])[:10]}
+    if page["due"]:
+        when=stamp(page["due"])
+        precision=path.get("when_precision")
+        # A legacy midnight alone cannot establish whether a clock was given.
+        if precision=="minute" or (precision is None and not when.endswith(" 00:00")):
+            clue["原想时间"]=when
+    if not option and not steps and not path.get("progress") and "原想时间" not in clue:return {}
+    if step in steps:clue["原列位置"]=[steps.index(step)+1,len(steps)]
+    if progress:=path.get("progress"):
+        for point in reversed(trail):
+            if point.get("progress")!=progress:break
+            clue["自记进展于"]=point["日期"]
+    proof=None
+    if path.get("via"):
+        # history joins by page, source and explicit event id. Fuzzy clues never count.
+        proof=next((p["关联回执"] for p in reversed(trail) if "关联回执" in p),None)
+        if proof:clue["关联回执"]=proof
+    if not option and steps:
+        # Only an exact linked result can suggest the following option. No cursor is moved.
+        offset=steps.index(proof[2])+1 if proof and proof[3]=="完成" and proof[2] in steps else 0
+        if offset<len(steps):option=steps[offset]
+    if option and len(option)<=120:clue["可选一步"]=option
+    return clue
 
 
 def packet(store,journal,growth=None):
@@ -74,7 +151,7 @@ class DirectionStore:
         self.path.chmod(0o600)
     @contextmanager
     def db(self):
-        db=sqlite3.connect(str(self.path),timeout=3);db.row_factory=sqlite3.Row
+        db=_connect_db(str(self.path),timeout=3);db.row_factory=sqlite3.Row
         try:
             with db:yield db
         finally:db.close()

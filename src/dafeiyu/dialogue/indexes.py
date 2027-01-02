@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 
 from .retrieval import terms
 
@@ -22,7 +23,7 @@ class SourceIndex:
         # One immutable snapshot of opaque term sets. No query, quote or private text.
         self._warm_terms = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(str(self.path), timeout=3)) as db, db:
+        with closing(_connect_db(str(self.path), timeout=3)) as db, db:
             db.executescript('CREATE TABLE IF NOT EXISTS index_meta(key TEXT PRIMARY KEY,value TEXT);'
                 'CREATE TABLE IF NOT EXISTS indexed(scope TEXT,id TEXT,signature TEXT,terms TEXT,PRIMARY KEY(scope,id));')
         self.path.chmod(0o600)
@@ -35,7 +36,7 @@ class SourceIndex:
         scope = self.scope(turn)
         rows = [item for item in items if item.visible_to(turn)]
         version = VERSION + ':' + str(provider_version)
-        with closing(sqlite3.connect(str(self.path), timeout=3)) as db, db:
+        with closing(_connect_db(str(self.path), timeout=3)) as db, db:
             db.execute('BEGIN IMMEDIATE')
             prior = db.execute("SELECT value FROM index_meta WHERE key='version'").fetchone()
             if not prior or prior[0] != version:
@@ -58,7 +59,7 @@ class SourceIndex:
     def rank(self, turn, query, items, limit=16):
         keys = {fingerprint(t) for t in terms(query)}
         current = {row.id: row for row in items if row.visible_to(turn)}
-        with closing(sqlite3.connect(str(self.path), timeout=3)) as db:
+        with closing(_connect_db(str(self.path), timeout=3)) as db:
             cached = db.execute('SELECT id,signature,terms FROM indexed WHERE scope=?', (self.scope(turn),)).fetchall()
         docs = [(current[eid], set(json.loads(words))) for eid, sig, words in cached
                 if eid in current and fingerprint(current[eid].data()) == sig]
@@ -93,7 +94,7 @@ class SourceIndex:
         # A completed follow-up preview can supply order, never body text or authority.
         reusable=(preview is not None and preview[:4]==(scope,fingerprint(query),limit,signatures)
                   and all(eid in current for eid in preview[4]))
-        with closing(sqlite3.connect(str(self.path), timeout=3)) as db, db:
+        with closing(_connect_db(str(self.path), timeout=3)) as db, db:
             db.execute('BEGIN IMMEDIATE')
             prior=db.execute("SELECT value FROM index_meta WHERE key='version'").fetchone()
             if not prior or prior[0]!=version:
@@ -144,5 +145,5 @@ class SourceIndex:
 
     def invalidate(self, ids):
         self._warm_terms=None
-        with closing(sqlite3.connect(str(self.path), timeout=3)) as db, db:
+        with closing(_connect_db(str(self.path), timeout=3)) as db, db:
             db.executemany('DELETE FROM indexed WHERE id=?', [(eid,) for eid in ids])

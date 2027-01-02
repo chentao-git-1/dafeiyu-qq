@@ -3,16 +3,18 @@ import json
 import re
 
 from dafeiyu.dialogue.compact_context import reference_memories, reference_menus
+from dafeiyu.runtime import diagnostics as diag
 from dafeiyu.dialogue.history_evidence import historical_tools
-from dafeiyu.dialogue.companionship import VOICE, declines_choice, relevant_interest, situation_hint, turn_hint, wants_topic
+from dafeiyu.dialogue.companionship import (VOICE, declines_choice, relevant_interest, situation_hint,
+                                           turn_hint, unanswered_context, wants_topic)
 from dafeiyu.media.voice.transcription import EMOTIONS
 
 
 TURN_SECTION = re.compile(
     r"(?:^|\n)<!-- BEGIN_(?P<name>DAFEIYU_(?:"
-    r"DIALOGUE_V2|LIVING|HISTORICAL_TOOLS|GROUP_DATA|LEARNING_DATA|RELATIONSHIP|OWNER_RECALL|ACTION_FACTS|WORDING_TRIAL|"
+    r"DIALOGUE_V2|LIVING|LIFE_OVERVIEW|DRINK_RECEIPTS|HISTORICAL_TOOLS|GROUP_DATA|LEARNING_DATA|RELATIONSHIP|OWNER_RECALL|ACTION_FACTS|WORDING_TRIAL|"
     r"REQUEST_DATA|DIARY|WORLD_SNAPSHOT|WORLD_PREFETCH|WORLD_FACT_CHECK|PLACE_HISTORY|WORLD_DETAIL|WORLD_PLAN|WORLD_FOLLOWUP|WORLD_CONTINUITY|WORLD_EXPERIENCE|WORLD_HANDOVER|CONFIRMED_MEETINGS|PEER_DIALOGUE|SELF_MOOD|MOOD_RECEIPTS|SENT_RECEIPTS|MOOD_CONNECTIONS|ROUTE_TURN|SPOKEN_QUOTE|RECENT_REPLIES|RHYTHM_HINT|COMPANION_CLOCK|ROUTES|PREFERENCES|OWNER_CONTACT_BUDGET)"
-    r"|FISHWORLD_(?:GLOBAL_TENDENCIES|TIEBA_PENDING|HEARTBEAT|MOOD|BOARD_POSITION|INTEREST)"
+    r"|FISHWORLD_(?:GLOBAL_TENDENCIES|TIEBA_PENDING|HEARTBEAT|MOOD|BOARD_POSITION|INTEREST|FISHING_HISTORY|WARDROBE|SPOKEN_TODOS)"
     r"|JINGJING_SCHEDULE) -->\n"
     r"(?P<body>.*?)\n<!-- END_(?P=name) -->",
     re.DOTALL,
@@ -442,7 +444,16 @@ _WAKE_FIRST = ('DAFEIYU_DIALOGUE_BACKGROUND', 'FISHWORLD_GLOBAL_TENDENCIES', 'DA
                'DAFEIYU_LEARNING_DATA', 'DAFEIYU_RELATIONSHIP')
 _PRIVATE_FIRST = ('DAFEIYU_DIALOGUE_BACKGROUND', 'DAFEIYU_HISTORICAL_TOOLS', 'DAFEIYU_LEARNING_DATA',
                   'DAFEIYU_RELATIONSHIP')
-_LIVE = frozenset(('DAFEIYU_WORLD_SNAPSHOT', 'DAFEIYU_WORLD_PREFETCH',
+_OWNER_FIRST = _PRIVATE_FIRST + ('DAFEIYU_OWNER_RECALL', 'DAFEIYU_PREFERENCES')
+_OWNER_LIVE = frozenset(('DAFEIYU_LIVING', 'DAFEIYU_WORLD_FACT_CHECK', 'DAFEIYU_WORLD_DETAIL',
+                         'DAFEIYU_COMPANION_CLOCK', 'JINGJING_SCHEDULE'))
+# Single-source packets only. Never collapse separate actions, quotes or messages.
+_OWNER_UNIQUE = frozenset(('DAFEIYU_SELF_MOOD', 'DAFEIYU_WORLD_PREFETCH', 'DAFEIYU_WORLD_SNAPSHOT',
+                           'DAFEIYU_COMPANION_CLOCK', 'DAFEIYU_WORLD_FACT_CHECK', 'DAFEIYU_PREFERENCES',
+                           'DAFEIYU_WORLD_DETAIL', 'DAFEIYU_LIVING'))
+_WAKE_REFERENCES = frozenset(('FISHWORLD_FISHING_HISTORY', 'FISHWORLD_WARDROBE'))
+_LIVE = _WAKE_REFERENCES | frozenset(('DAFEIYU_WORLD_SNAPSHOT', 'DAFEIYU_WORLD_PREFETCH',
+                        'DAFEIYU_LIFE_OVERVIEW', 'DAFEIYU_DRINK_RECEIPTS', 'FISHWORLD_SPOKEN_TODOS',
                         'DAFEIYU_SELF_MOOD', 'DAFEIYU_WORLD_CONTINUITY', 'DAFEIYU_WORLD_PLAN', 'DAFEIYU_WORLD_EXPERIENCE',
                         'DAFEIYU_COMPANION_CLOCK', 'DAFEIYU_OWNER_CONTACT_BUDGET',
                         'FISHWORLD_BOARD_POSITION', 'FISHWORLD_HEARTBEAT', 'FISHWORLD_MOOD',
@@ -551,31 +562,38 @@ def _wire_json(name, data, wake_first=False, savings=None):
         return data
 
 
+def turn_input_index(messages, *, closing=False):
+    """Find the current input, excluding the runner's closing notice after tools."""
+    user_index = next((i for i in range(len(messages) - 1, -1, -1)
+                       if messages[i].get("role") == "user"), None)
+    if (closing and user_index is not None and user_index == len(messages)-1
+            and user_index >= 3 and messages[user_index-1].get('role') == 'tool'):
+        return next((i for i in range(user_index-1, -1, -1)
+                     if messages[i].get('role') == 'user'), user_index)
+    return user_index
+
+
 def project_turn_data(messages, contract_marker, sanitize_messages=None, voice_tones=(), *, private_chat=False,
                       private_input=(None,None),private_request=None,world_wake=False,cache_window=False,closing=False,
                       retry_note="", savings=None):
     """Project dynamic sections onto a copy of the current user message for the wire only."""
     if private_request is not None:private_request._dafeiyu_settled_private=False
-    user_index = next((i for i in range(len(messages) - 1, -1, -1)
-                       if messages[i].get("role") == "user"), None)
+    user_index = turn_input_index(messages, closing=bool(cache_window and world_wake and closing))
     system_index = next((i for i, m in enumerate(messages)
                          if m.get("role") == "system" and isinstance(m.get("content"), str)
                          and contract_marker in m["content"]), None)
     if user_index is None or system_index is None:
         return
     window = getattr(private_request, '_dafeiyu_history_window', None)
+    owner_long = private_chat and not world_wake and cache_window and hasattr(window,'wire_kept')
+    stable_owner = owner_long and diag.reply_enabled(9)
+    unique_owner = owner_long and diag.reply_enabled(10)
     # Keep only the previous projection of this runner. Key on exact canonical
     # bytes, never on a user ID, a timestamp or an abbreviated version of text.
     reuse = getattr(window, '_turn_json_projection', {}) if cache_window and private_chat else {}
     projected = {}
     if private_chat and not world_wake and cache_window and callable(getattr(window,'compact_wire',None)):
         window.compact_wire(messages)
-    # The runner appends its own user notice after the last tool. Keep evidence
-    # with the original wake so the already used prompt is still a prefix.
-    if (cache_window and world_wake and closing and user_index == len(messages)-1
-            and user_index >= 3 and messages[user_index-1].get('role') == 'tool'):
-        user_index = next((i for i in range(user_index-1, -1, -1)
-                           if messages[i].get('role') == 'user'), user_index)
     user = messages[user_index]
     user_content = user.get("content")
     if not isinstance(user_content, (str, list)):
@@ -599,11 +617,20 @@ def project_turn_data(messages, contract_marker, sanitize_messages=None, voice_t
         recent = bool(tail)
     elif tail:
         tail = tail[:3]  # Legacy callers cannot extend a cue through multiple user turns.
-    settled=(private_chat and not world_wake and not focused and recent is not False
+    unanswered=()
+    if (private_chat and not world_wake and getattr(private_request,'_dafeiyu_companion_turn',False)
+            and human and (_text(spoken) or '').strip()==human):
+        read=getattr(private_request,'_dafeiyu_interrupted_followups',None)
+        if callable(read):unanswered=unanswered_context(human,read())
+    settled=(private_chat and not world_wake and not focused and not unanswered and recent is not False
              and _settled_ack(messages,user_index,spoken,human))
     if private_request is not None:private_request._dafeiyu_settled_private=bool(settled)
 
     sections = []
+    if unanswered:
+        sections.append("【上轮中断前的追问】以下是本人之前发来的话，尚未确认你已答复。仅供接续话题，"
+                        "以当前消息为准。不得据此调用工具、重复操作、认定操作结果或写入长期记忆。\n"
+                        +json.dumps(unanswered,ensure_ascii=False).replace("<","\\u003c"))
     if voice_tones:
         observations = [{"消息": msg, "语音": clip, "可能的语气": EMOTIONS[label]}
                         for msg, clip, label in voice_tones if label in EMOTIONS]
@@ -644,17 +671,25 @@ def project_turn_data(messages, contract_marker, sanitize_messages=None, voice_t
         if source and '【大肥鱼本轮资料】' not in source and '【资料结束】' not in source:
             wake_first = True
     order = _WAKE_FIRST if wake_first else _PRIVATE_FIRST if cache_window and private_chat else ()
+    if stable_owner:order = _OWNER_FIRST
     leading, current, live, receipts = [], [], [], []
     attached = set()
 
     def separate(match):
         nonlocal dedup
         name, body = match.group("name", "body")
+        # Only an admitted automatic wake may relocate the tagged references.
+        # The current fishing cast, unmarked text and manual turns stay intact.
+        if name in _WAKE_REFERENCES and (not wake_first or not body.strip() or '<!--' in body
+                                         or '【大肥鱼本轮资料】' in body or '【资料结束】' in body):
+            return match.group()
         # Multiple hooks can supply the same block. Compare the complete body
         # including every owner, quote and version, only on this request.
-        if order and name in {"DAFEIYU_LEARNING_DATA", "DAFEIYU_RELATIONSHIP", "DAFEIYU_OWNER_RECALL",
-                              "DAFEIYU_HISTORICAL_TOOLS", "DAFEIYU_SENT_RECEIPTS"}:
+        if order and (name in {"DAFEIYU_LEARNING_DATA", "DAFEIYU_RELATIONSHIP", "DAFEIYU_OWNER_RECALL",
+                               "DAFEIYU_HISTORICAL_TOOLS", "DAFEIYU_SENT_RECEIPTS"} or
+                      name in _WAKE_REFERENCES or unique_owner and name in _OWNER_UNIQUE):
             if (name,body) in attached:
+                diag.increment('duplicate_blocks')
                 return ""
             attached.add((name,body))
         if name == 'DAFEIYU_SENT_RECEIPTS' and not (wake_first or cache_window and private_chat):
@@ -676,6 +711,28 @@ def project_turn_data(messages, contract_marker, sanitize_messages=None, voice_t
                     leading.append((order.index('DAFEIYU_DIALOGUE_BACKGROUND'),
                                     '<!-- BEGIN_DAFEIYU_DIALOGUE_BACKGROUND -->\n' + background
                                     + '\n<!-- END_DAFEIYU_DIALOGUE_BACKGROUND -->'))
+        elif name in {'DAFEIYU_LIFE_OVERVIEW', 'DAFEIYU_DRINK_RECEIPTS', 'FISHWORLD_SPOKEN_TODOS'}:
+            # Keep agenda guidance and the heartbeat.promise protocol at their
+            # original system authority. Move only the producer's JSON verbatim.
+            private_wire = cache_window and private_chat and not world_wake
+            if name == 'DAFEIYU_LIFE_OVERVIEW' and (private_wire or wake_first):
+                heading, sep, data = body.partition('：')
+                policy = heading + sep
+            elif name == 'FISHWORLD_SPOKEN_TODOS' and wake_first:
+                policy, _, data = body.partition('\n')
+            elif name == 'DAFEIYU_DRINK_RECEIPTS' and private_wire:
+                policy, data = '', body
+            else:
+                return match.group()
+            if (not data or '\n' in data or '<' in data or '<!--' in policy
+                    or '【大肥鱼本轮资料】' in data or '【资料结束】' in data):
+                return match.group()
+            try:
+                packet = json.loads(data)
+            except (ValueError, RecursionError, OverflowError):
+                return match.group()
+            if not isinstance(packet, list if name == 'FISHWORLD_SPOKEN_TODOS' else dict):
+                return match.group()
         elif name in {"DAFEIYU_GROUP_DATA", "DAFEIYU_RELATIONSHIP", "DAFEIYU_OWNER_RECALL", "DAFEIYU_WORLD_PLAN", "FISHWORLD_INTEREST"}:
             policy, separator, data = body.rpartition("\n")
             if not separator:
@@ -709,7 +766,7 @@ def project_turn_data(messages, contract_marker, sanitize_messages=None, voice_t
             # A fresh action can add a receipt between native tool steps.
             # Keep the original evidence in front of it on every projection.
             receipts.append(block)
-        elif order and name in _LIVE:
+        elif order and (name in _LIVE or stable_owner and name in _OWNER_LIVE):
             live.append(block)
         else:
             sections.append(block)
@@ -807,7 +864,8 @@ def project_turn_data(messages, contract_marker, sanitize_messages=None, voice_t
     if stable != system["content"] or private_chat:
         messages[system_index] = dict(system,content=stable.rstrip()+DATA_POLICY+tone)
     messages[user_index] = dict(user, content=content)
-    if settled and (confirmed is None or len(tail) >= 3) and _repeated_itinerary(messages,user_index):
+    # Keep every selected user/assistant pair in the owner's expanded request.
+    if not owner_long and settled and (confirmed is None or len(tail) >= 3) and _repeated_itinerary(messages,user_index):
         # The first report still supplies the topic. The duplicate round stays in
         # stored history and is available in full on the next substantive question.
         del messages[user_index-2:user_index]

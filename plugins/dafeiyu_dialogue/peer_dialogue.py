@@ -4,7 +4,7 @@ import json
 import re
 
 from dafeiyu.memory.interaction import SENSITIVE
-from . import peer_language, peer_knowledge
+from . import peer_followup, peer_language, peer_knowledge, peer_outings, peer_social
 
 
 # Rows contain only a fingerprint and a small, closed vocabulary. The separate
@@ -26,7 +26,10 @@ CARE = re.compile(r"安慰|抱抱|别怕|难受|难过|好累|失落|担心|没�
 AGAIN = re.compile(r"(?:再(?:跟我|给我)?(?:说|念|讲|读|重复|确认)(?:一次|一遍|下|一下|遍)|再给我念|帮我复述|没听清|没看清|没记住)")
 CHANGE = re.compile(r"改约|改成|改到|改天|另约|推迟|赶不上|不等了|去不了|来不了|别等我|不用等我|不去[了啦]|不来[了啦]|取消|计划变了|不在那|已经不在|先回家|已经上车")
 TOPICS = {
-    "钓鱼":r"钓鱼|垂钓|夜钓|鱼竿|鱼饵|收竿|抛竿|鱼获",
+    "钓鱼":r"钓鱼|垂钓|夜钓|海钓|鱼竿|鱼饵|收竿|抛竿|甩竿|鱼获|空竿|钓到|钓上来",
+    "钓具":r"钓具|渔具|鱼竿|钓竿|鱼饵|饵料|窝料|虾饵|钓凳|浮漂|鱼钩",
+    "赶海":r"赶海|滩涂|挖蛏子|捡贝壳|挖蛤蜊|抓螃蟹",
+    "潮汐":r"退潮|落潮|涨潮|潮位|潮水|潮时|潮汐(?!生活超市|超市)|满潮",
     "读书":r"看书|翻书|读书|阅读|小说|绘本|《[^》]+》",
     "工作":r"招聘|应聘|找工作|补人|补缺|名额|上班|下班|[午早晚]班|零工|值班|岗位|排上|简历",
     "一路见闻":r"围挡|招牌|路牌|公告|海报|效果图|看风景|散步|逛街|看海|日出|日落",
@@ -39,7 +42,7 @@ TOPICS = {
 TOPICS = {name:re.compile(pattern) for name,pattern in TOPICS.items()}
 PREFERENCE = re.compile(r"^(?:其实|对了|不过)?我(?:现在|最近|一直|平时|也|更|最|很|挺|特别|有点)*"
                         r"(不再喜欢|不太喜欢|不喜欢|不爱|讨厌|喜欢|爱好|爱)(.{1,20})$")
-INTEREST = re.compile(r"钓鱼|垂钓|夜钓|看书|读书|阅读|小说|绘本|散步|逛街|看海|日出|日落|做饭|做菜|喝茶|咖啡|火锅|"
+INTEREST = re.compile(r"钓鱼|垂钓|夜钓|海钓|赶海|看书|读书|阅读|小说|绘本|散步|逛街|看海|日出|日落|做饭|做菜|喝茶|咖啡|火锅|"
                       r"烤鱼|甜点|桌游|下棋|打牌|猜谜|玩游戏|骑车|骑自行车|旅行|露营|爬山|画画|摄影|拍照|唱歌|听歌|音乐|吉他|弹琴|电影|写诗")
 ARRIVAL = re.compile(r"(?:一?到(?:了|家|站|那|[^，。]{1,10}(?:站|广场|门口|店|馆))|下车|到地方)")
 TELL = re.compile(r"说[一个]?声|说一声|报(?:个)?平安|报个信|跟[你我]说|告诉[你我]|喊[你我]|通知[你我]|留言|发(?:个|条)?消息|打个招呼")
@@ -62,7 +65,7 @@ def classify(words):
     if not usable(words):
         return []
     text=QUOTE.sub("…",words.strip())
-    cues=peer_language.tags(text)+peer_knowledge.topic_tags(text)
+    cues=peer_language.tags(text)+peer_knowledge.topic_tags(text)+peer_social.tags(text)+peer_outings.tags(text)
     for tag,pattern in (("提问",QUESTION),("关心或感受",CARE),("玩笑",PLAY),("请再说",AGAIN),("收尾",END)):
         if pattern.search(text):cues.append(tag)
     if ACK.fullmatch(text):cues.append("简短回应")
@@ -76,7 +79,8 @@ def classify(words):
             pref=PREFERENCE.fullmatch(part.strip())
             if pref and not re.search(r"但|不过|不是|可能|别人|他|她|你|以前",pref[2]):
                 matches=INTEREST.findall(pref[2])
-                if len(matches)==1:
+                if len(matches)==1 and (matches[0] not in ("赶海","海钓") or re.fullmatch(
+                        r"(?:趁?退潮(?:时|后)?|去|出海|在滩涂|在海边|和朋友一起)*(?:赶海|海钓)[呀啊呢啦~～ ]*",pref[2])):
                     cues.append(("不喜欢" if pref[1].startswith(("不","讨")) else "喜欢")+matches[0])
             if re.search(r"^(?:请)?(?:别催我|让我静静|我想静静|我想自己待|我暂时不想聊)",part):
                 cues.append("想留点空间")
@@ -91,6 +95,8 @@ def classify(words):
             if HEARD.search(part):cues.append("听到了")
             if CONTENT.search(part) and not re.search(r"还没|没有|没念|没读|没讲|等你|要是|想听|会念|要念|写的跟|写的告诉",part):
                 cues.append("说了内容")
+        if TOPICS["赶海"].search(sentence) and re.search(r"桶|铲|耙|夹子|手套|水鞋|雨靴|胶靴|装备|工具",sentence):
+            cues.append("提到赶海装备")
         if QUESTION.search(sentence) and not re.search("写.{0,3}(?:什么|啥)",sentence):continue
         # Keep requests and offers separate, even when phrased in adjacent clauses.
         if TELL.search(sentence):
@@ -111,17 +117,23 @@ def classify(words):
     return list(dict.fromkeys(cues))
 
 
-def remember(db,ctx,peer,at,own,words,order):
+def remember(db,ctx,peer,at,own,words,order,channel=None):
     """Deduplicate a repeated native observation even after its raw excerpt rotated out."""
     scope=ctx["scope"]
     key=(scope,peer,at,int(own),hashlib.sha256(words.strip().encode()).digest())
     db.execute("DELETE FROM peer_cues WHERE scope=? AND at<?",(scope,max(ctx["cutoff"],ctx["now"]-HORIZON)))
+    details=list(peer_followup.cues(words,own,at)) if usable(words) else []
+    if details:peer_followup.remember(db,key,details,order)
     previous=db.execute("SELECT id FROM peer_cues WHERE scope=? AND peer=? AND at=? AND own=? AND source=?",key).fetchone()
     if previous:
         if order is not None:
             db.execute("UPDATE peer_cues SET native_order=? WHERE id=?",(order,previous["id"]))
         return False
     cues=classify(words)
+    if any(c[1] in ("自己提过","对方希望") for c in details):
+        cues=[c for c in cues if c not in ("收尾","简短回应")]
+        cues.append("提过后续联系")
+    if channel=="当面":cues.append("当面交谈")
     if not own and usable(words):cues.extend(peer_knowledge.facts(words))
     db.execute("INSERT INTO peer_cues(scope,peer,at,own,source,native_order,cues) VALUES(?,?,?,?,?,?,?)",
                (*key,order,json.dumps(cues,ensure_ascii=False)))
@@ -153,6 +165,7 @@ def summarize(events,now):
     if preferences:out["对方说过的喜好"]=list(preferences.values())[-3:]
     common=talks[0] & talks[1]
     if common:out["双方都提过"]=sorted(common)[:3]
+    out.update(peer_outings.continuity(events,now))
     def seen(own,*tags):
         return max(last.get((own,t),-1) for t in tags)
     # A question can fall out of the three-line excerpt while another subject
@@ -167,14 +180,15 @@ def summarize(events,now):
         if space>warm:state.append(subject+"说想留点空间")
         elif warm>space:state.append(subject+"表达过聊得来")
         # The other speaker asking for a notification cannot create a promise.
-        change=max(seen(own,"安排有变"),seen(1-own,"安排有变"))
-        arrive=seen(own,"自述已到")
-        promise=seen(own,"说会报信")
+        change=max(seen(own,"安排有变"),seen(1-own,"安排有变","不用报信"))
+        promise=seen(own,"说会报信","约好报平安")
+        home=promise>=0 and promise==seen(own,"约好报平安")
+        arrive=seen(own,"说到家了") if home else seen(own,"自述已到","说到家了")
         request=seen(1-own,"请报信")
-        if arrive>max(change,promise) and max(promise,request)>-1:
+        if arrive>max(change,promise,request) and max(promise,request)>change:
             state.append(subject+"已说到达，地点以新消息为准")
         elif promise>max(change,arrive):
-            state.append(subject+"说到后会报信，尚不代表已到")
+            state.append(subject+("提过到家报信，尚不代表已到家" if home else "说到后会报信，尚不代表已到"))
         elif request>max(change,arrive):
             state.append(("听澜" if not own else "对方")+"提过到后报信，未见答应")
         follow=seen(own,"说会跟进工作")
@@ -207,8 +221,17 @@ def summarize(events,now):
             out["接话选择"]="可以自然停在这里，也能接梗、关心或聊新鲜事，不必再确认一遍"
         elif not fresh and any((0,t) in repeats for t in tags):
             out["接话选择"]="报信或等候已提过，想继续可以聊事情本身、感受或新话题"
+    out.update(peer_social.ties(events))
     out.update(peer_language.continuity(events,now))
     return out
+
+
+def decode(row):
+    try:tags=json.loads(row["cues"])
+    except (TypeError,ValueError):return None
+    if row["own"] in (0,1) and isinstance(tags,list) and all(isinstance(t,str) for t in tags):
+        return tags
+    return None
 
 
 def progress(db,ctx,peer,recent):
@@ -217,13 +240,13 @@ def progress(db,ctx,peer,recent):
                     (ctx["scope"],peer,max(ctx["cutoff"],ctx["now"]-HORIZON),ctx["now"]+1))
     events=[]
     for r in rows:
-        try:tags=json.loads(r["cues"])
-        except (TypeError,ValueError):continue
-        if r["own"] in (0,1) and isinstance(tags,list) and all(isinstance(t,str) for t in tags):
+        tags=decode(r)
+        if tags is not None:
             events.append((r["at"],r["own"],tags))
     # Pre-upgrade excerpts can inform the first turn; do not import unrelated history.
     if not events:events=[(r["at"],r["own"],classify(r["words"])) for r in recent]
     result=summarize(events,ctx["now"])
+    if when:=peer_outings.face_exchange(recent):result["当面交谈记录"]=when
     leads=peer_knowledge.context(db,ctx,peer,events,recent,max(ctx["cutoff"],ctx["now"]-HORIZON),usable)
     if leads:result["之前听到的城内信息"]=leads
     return result
@@ -250,4 +273,20 @@ def opportunities(ctx):
     if entries:
         options["往来"]=list(entries.values())
         options["表达"]="你决定聊不聊、跟谁聊、怎样说。城里直接讲想法或做法就好，不必教对方调用工具，也不用每次都重复同一安排。"
+        options["答应前后"]="留意自己和对方分别说过什么、后来有没有改口。想答应时先看看手头做不做得到，尤其是时间、物品余量和能否送到。"
+    fields={"一起聊过的活动","随口邀约","当面交谈记录","曾有同行记录","约见进展"}
+    if any(fields.intersection(row) or fields.intersection(row.get("这段往来",{}))
+           for row in (*entries.values(),*ctx.get("local_interests",()))):
+        options["续聊依据"]="一起聊过、表示愿意、当面交谈和正式同行分开看。这些都不能证明某项活动已做完。只和本人续聊，按当下情况决定要不要相邀，留意改口和婉拒。"
+    if ctx.get("auto") and ctx.get("peer_callbacks"):
+        options["以后再联系的线索"]=ctx["peer_callbacks"]
+        options["回想时"]="分清对方的愿望和自己的打算。活动回执只说明发生了什么，是否兑现要看后来的往来。可结合当前心情、对方意愿和手头的事自行决定联系、稍后再想、改约或放下。只和对应鱼友谈各自的事，不必重复确认。"
+    if ctx.get("social_threads"):
+        options["同时惦记"]=ctx["social_threads"]
+        options["如何取舍"]="这些是分属各人的旧话，只供自己回想。结合最新消息、现场、在做的事和回执判断是否还需要行动。时间撞车或心意变了，可以改约、解释或另作选择。"
+    if entries or present:
+        options["相处分寸"]="来往天数不决定亲疏。按各自的经历、兴趣和此刻反应拿捏分寸。可以接彼此懂的梗、表达不同意见，也可以留白。私下的事只跟本人谈。"
+        if ctx.get("recent_rhythm"):
+            options["自己近几句重复的形式"]=ctx["recent_rhythm"]
+            options["语气"]="看此刻真正想表达的细节和感受，长短、停顿、玩笑或安静都随你，不用刻意换词。"
     return options

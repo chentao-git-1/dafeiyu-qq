@@ -318,8 +318,20 @@ async def choose_initiative(provider: TextProvider, candidates, recent, already_
             text = continuity.conversation_progress(text,world)
         return continuity.public_text(text)
 
+    declined = False
     def choose(raw, options=candidates):
+        nonlocal declined
         obj = json_object(raw)
+        quiet = obj.get('candidate_id')=='' and obj.get('text')==''
+        if declined and not quiet:
+            raise ValueError('No-action decision cannot send text')
+        declined = quiet
+        if quiet:
+            # A schema retry may repair the interval, never reverse a decision
+            # to stay quiet. Only an offered private album view can still apply.
+            for field in ('alternate','gift','meal','meme','meme_backup'):
+                obj.pop(field,None)
+            if not album:obj.pop('album',None)
         covered=obj.pop("if_covered",None)
         if timing is not None:timing.pop("_yield_if_covered",None)
         other = obj.pop('alternate',None) if shared_history else None
@@ -330,6 +342,11 @@ async def choose_initiative(provider: TextProvider, candidates, recent, already_
             plan = meal_intent.extract(item,meal['available']) if meal else None
             result = parse_decision(json.dumps(item,ensure_ascii=False),options,recent,
                                     include_reply_intent=include_reply_intent)
+            return result, dict(selection=selection,gift=gift,stamp=stamp,plan=plan)
+
+        def selected(result, *, selection=None, gift=None, stamp='', plan=None):
+            # Only commit the chosen draft's proposals. An explicit quiet
+            # decision can still request a private album look or browse.
             if album:
                 from dafeiyu.life.photo_album import parse_choice
                 proposal=parse_choice(selection,album['photos'])
@@ -355,23 +372,24 @@ async def choose_initiative(provider: TextProvider, candidates, recent, already_
                 if _PROMISE.search(body):
                     return None
             return (source,body,*rest)
-        primary = validate(obj,options)
+        primary, proposals = validate(obj,options)
         if not primary[0]:
-            return primary
+            return selected(primary,**proposals)
         winner = fresh(primary)
         if winner:
             if timing is not None and covered=="quiet":timing["_yield_if_covered"]=True
-            return winner
+            return selected(winner,**proposals)
         # A familiar topic never forces an alternate or another model request.
         if isinstance(other,dict):
             others = [c for c in options if c['id']!=primary[0]['id']]
             try:
-                alternative=fresh(validate(other,others))
+                alternate, proposals = validate(other,others)
+                alternative=fresh(alternate)
             except (TypeError,ValueError):
                 alternative=None
             if alternative:
-                return alternative
-        return (None,"",primary[2],None) if include_reply_intent else (None,"",primary[2])
+                return selected(alternative,**proposals)
+        return selected((None,"",primary[2],None) if include_reply_intent else (None,"",primary[2]))
 
     budget = getattr(type(provider), "decision_timeout", None)
     decision = await structured_result(call, packet, policy, choose, budget(provider) if budget else 30)
@@ -397,9 +415,15 @@ def comparison_sources_hint(already_sent):
     )
 
 
+def review_declined(obj):
+    """A literal veto needs no additional evidence. Only an approval may proceed."""
+    return obj.get('facts_supported') is False or obj.get('worth_sending') is False
+
+
 def parse_initiative_review(raw,body,already_sent):
     from dafeiyu.dialogue.retrieval import json_object
     obj=json_object(raw)
+    if review_declined(obj):return False
     if set(obj)!={'facts_supported','worth_sending','new_information','comparisons','reason'}:
         raise ValueError('Unexpected initiative review')
     if any(type(obj[key]) is not bool for key in ('facts_supported','worth_sending')):
@@ -415,12 +439,9 @@ def parse_initiative_review(raw,body,already_sent):
                 or row['relation'] not in ('same_information','adds_information','different_topic')):
             raise ValueError('Invalid compared source')
         seen.add(row['source'])
-    approved = obj['facts_supported'] and obj['worth_sending']
     if seen!=expected:
-        if approved:
-            raise ValueError('Missing compared source: ' + ', '.join(sorted(expected - seen)))
-        return False
-    return approved
+        raise ValueError('Missing compared source: ' + ', '.join(sorted(expected - seen)))
+    return obj['facts_supported'] and obj['worth_sending']
 
 
 async def review_initiative(provider: TextProvider,source,body,recent,already_sent):
@@ -451,5 +472,7 @@ async def review_initiative(provider: TextProvider,source,body,recent,already_se
         response=await provider.text_chat(prompt=prompt,system_prompt=policy,
             contexts=[],func_tool=None,request_max_retries=0)
         return response.completion_text
+    budget = getattr(type(provider), "decision_timeout", None)
+    timeout = budget(provider) if callable(budget) else 25
     return await structured_result(call,dict(draft=body,history=recent,materials=materials),
-        policy,lambda raw:parse_initiative_review(raw,body,already_sent),25)
+        policy,lambda raw:parse_initiative_review(raw,body,already_sent),timeout)

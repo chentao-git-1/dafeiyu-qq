@@ -135,6 +135,20 @@ def wants_topic(human):
     return bool(_START_CHAT.fullmatch(line) or _CURIOSITY.fullmatch(line))
 
 
+def closes_previous_topic(human):
+    line = _direct(human)
+    return bool(_SWITCH.search(line) or _SPACE.search(line) or _GOODBYE.search(line)
+                or _NO_DIGRESSION.search(line) or wants_topic(line)
+                or re.search(r'算了|不(?:用|必)(?:再)?回(?:答)?|别(?:再)?回(?:答)?|不用管了', line))
+
+
+def unanswered_context(human, questions):
+    """The current speaker can repeat, withdraw or change course."""
+    if not _direct(human) or closes_previous_topic(human):
+        return ()
+    return tuple(dict.fromkeys(text for text in questions if text not in human))
+
+
 def declines_choice(human):
     """An explicit refusal or a settled decision is not a new invitation."""
     return bool(_NO_PICK.search(_QUOTED.sub(' ', human)))

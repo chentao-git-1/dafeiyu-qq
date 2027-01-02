@@ -4,6 +4,7 @@ from dafeiyu.dialogue.free_expression import fact
 import hashlib
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 
 from dafeiyu.life.vehicle_trades import Trade, product
 from dafeiyu.world.current_activity import HEADER, clock_at
@@ -32,7 +33,7 @@ class TradeMemory:
 
     def database(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(self.path, timeout=2)
+        db = _connect_db(self.path, timeout=2)
         db.execute("CREATE TABLE IF NOT EXISTS vehicle_trades (scope TEXT, command TEXT, occasion TEXT, "
                    "stamp REAL, status TEXT, amount INTEGER, balance INTEGER, PRIMARY KEY(scope,command,status))")
         self.path.chmod(0o600)
@@ -43,7 +44,7 @@ class TradeMemory:
             return db.execute("SELECT command,occasion,stamp,status,amount,balance FROM vehicle_trades "
                               "WHERE scope=? ORDER BY stamp,rowid", (self.scope,)).fetchall()
         if self.path and self.path.is_file():
-            with closing(sqlite3.connect(self.path,timeout=2)) as conn:
+            with closing(_connect_db(self.path,timeout=2)) as conn:
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name='vehicle_trades'").fetchone():
                     return self.rows(conn)
         return sorted(self.local.values(), key=lambda r: r[2])

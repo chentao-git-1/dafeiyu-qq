@@ -7,9 +7,10 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 
-from .growth_links import occasion, review_context
+from .growth_links import independent, occasion, related_counters, review_context
 
 TZ=dt.timezone(dt.timedelta(hours=8))
 GLOBAL='global'
@@ -160,7 +161,7 @@ def own_experiences(store,now=None,retained=(),*,all_records=False,strict=False)
     if store is None or not getattr(store,'path',None):return None if strict else []
     root=Path(store.root).resolve();path=Path(store.path)
     if not path.is_file():return None if strict else []
-    db=sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=3);db.row_factory=sqlite3.Row
+    db=_connect_db(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=3);db.row_factory=sqlite3.Row
     try:
         db.execute('PRAGMA query_only=ON')
         runs=[dict(r) for r in db.execute('SELECT day,status,kind,record,error,updated FROM runs ORDER BY day DESC LIMIT ?',(-1 if all_records else 16,))]
@@ -294,7 +295,7 @@ class GrowthStore:
 
     @contextmanager
     def db(self):
-        db=sqlite3.connect(str(self.path),timeout=3);db.row_factory=sqlite3.Row;db.execute('PRAGMA secure_delete=ON')
+        db=_connect_db(str(self.path),timeout=3);db.row_factory=sqlite3.Row;db.execute('PRAGMA secure_delete=ON')
         try:
             with db:yield db
         finally:db.close()
@@ -504,18 +505,19 @@ class GrowthStore:
                     else:first.setdefault(i,status)
             cited={key for r in db.execute('SELECT sources FROM growth_versions WHERE scope=?',(scope,)) for key in json.loads(r[0])}
             held={i for i,status in first.items() if status=='held' and i not in cited}
-            past,links=review_context(rows,fresh,held,REVIEW_SIZE-len(fresh))
+            priority=related_counters(rows,fresh,current['tendencies'])
+            past,links=review_context(rows,fresh,held,REVIEW_SIZE-len(fresh),reserve=len(priority))
             pool=fresh+past
-            if (len({occasion(r) for r in pool})<3 or len({r['day'] for r in pool})<2
-                    or max(r['at'] for r in pool)-min(r['at'] for r in pool)<86400):return None
+            if not independent(pool):return None
             chosen={r['id'] for r in past}
             contextual=[r for r in reversed(rows) if r['id'] in used and r['id'] not in chosen]
+            if priority:contextual.sort(key=lambda r:r['id'] not in priority)
             all_rows=[*reversed(fresh),*past,*contextual[:REVIEW_SIZE-len(pool)]]
             prefix='growth-catchup:' if catchup else 'growth-review:'
             key=prefix+('batch:' if backlog else '')+digest([scope,meta['epoch'],current['revision'],now])[:32]
             ids=[r['id'] for r in all_rows]
             from .growth_archive import earlier_thoughts
-            prior=earlier_thoughts(db,scope,rows,fresh)
+            prior=earlier_thoughts(db,scope,rows,fresh,current['tendencies'])
             db.execute('INSERT INTO growth_reviews VALUES(?,?,?,?,?,?,?,?,?)',
                 (key,scope,day(now),'pending',meta['epoch'],current['revision'],json.dumps(ids),now,''))
             if not catchup:

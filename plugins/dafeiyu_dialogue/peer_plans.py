@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 import re
 
 from .meeting_terms import TIME, DATED, clock_value, date_for
+from .peer_followup import spoken_day
 from .world_observation import SHANGHAI
 
 HOME_MEAL=re.compile(r"来我家.{0,12}(?:吃|饭|聚|做客)|(?:吃饭|聚餐|晚餐|午餐).{0,12}(?:来|在)我家")
@@ -70,7 +71,7 @@ def guest_home(items,rows):
         if item["place"] and item["place"] not in ("门口","楼下","对方家"):continue
         if item["second"]["at"]<offer["at"]:continue
         if any(offer["at"]<r["at"]<=item["second"]["at"] and RESCHEDULE.search(r["words"])
-               and FOOD.search(r["words"]) for r in rows):continue
+               and FOOD.search(r["words"]) and same_meal(r["words"],r["at"],item["due"]) for r in rows):continue
         item.update(place="对方家",hosted_by_peer=True)
     return items
 
@@ -98,15 +99,31 @@ def stated_day(text,at):
     return date_for(text,at)
 
 
+def same_meal(text,at,due):
+    """An explicit date, clock or meal must not contradict the original invitation."""
+    # In “今晚的饭局改到明晚七点” only the source describes the old slot.
+    text=RESCHEDULE.split(text,maxsplit=1)[0]
+    day=spoken_day(text.replace("改天再约",""),at)
+    when=local(due)
+    if day not in ("",when.date().isoformat()):return False
+    if TIME.search(text):return same_clock(text,at,due)
+    if when.hour>=17 and re.search(r"早[饭餐]|午[饭餐]|中午|今早|明早|上午",text):return False
+    if when.hour<17 and re.search(r"晚[饭餐]|今晚|明晚|晚上",text):return False
+    return True
+
+
 def resolved(rows,after,due):
     for r in rows:
         if r["at"]<after:continue
         text=r["words"]
         if re.search(r"[?？]",text) or UNSURE.search(text):continue
         matching=same_clock(text,r["at"],due)
-        if (CLOSE.search(text) or CANCEL.search(text)) and (FOOD.search(text) or matching):return True
+        if CLOSE.search(text) or CANCEL.search(text):
+            if (FOOD.search(text) or matching) and same_meal(text,r["at"],due):return True
+            continue
         if stated_day(text,r["at"])!=local(due).date():continue
-        if matching or not TIME.search(text) and (FOOD.search(text) and RESPONSE.search(text) or CORRECTION.search(text)):
+        if matching or not TIME.search(text) and (CORRECTION.search(text) or
+                FOOD.search(text) and RESPONSE.search(text) and same_meal(text,r["at"],due)):
             return True
     return False
 
@@ -200,6 +217,7 @@ def notices(groups,items,now,joined=None):
             later=[r for r in rows if r["at"]>=offer["at"]]
             if any(not UNSURE.search(r["words"]) and not re.search(r"[？?]",r["words"])
                    and (RESCHEDULE.search(r["words"]) or CANCEL.search(r["words"]))
+                   and same_meal(r["words"],r["at"],due)
                    and (FOOD.search(r["words"]) or same_clock(r["words"],r["at"],due)) for r in later):continue
             if any(i["peer"]==host and i["due"]==due and i["status"] in ("已改约","已取消") for i in items):continue
             agreed=any(i["peer"]==host and i["due"]==due and i.get("hosted_by_peer") and i["status"]=="已约好" for i in items)

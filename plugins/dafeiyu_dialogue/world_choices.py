@@ -7,6 +7,7 @@ from collections import defaultdict
 import aiohttp
 
 from .current_activity import ENTRY
+from dafeiyu.world import garden
 from dafeiyu.world.action_checks import Options
 from dafeiyu.world.home_storage import unavailable_meals
 
@@ -98,6 +99,7 @@ class NativeMenu:
         self.meal_actions = set()
         self.cancel_actions = set()
         self.garden = {}
+        self.field_rows = {}
         self.pests = None
         # FishWorld lists these whole-garden verbs inline, next to the
         # numbered plot operations. A shop can be present on the same page.
@@ -108,7 +110,9 @@ class NativeMenu:
                 self.garden = {"浇水":"water", "除草":"weed", "捉虫":"bug"}
                 for label,code in self.garden.items():
                     self.add(label,code,"")
+                # A forecast can guide a choice without changing any action guard.
                 plots = [line for line in text.splitlines() if re.fullmatch(r"· \d+ 号畦：.{1,300}",line)]
+                self.field_rows=garden.plots(text)
                 if any(re.search(r"有(?:了|几只)?(?:蚜|菜青|小)?虫|虫害严重|爬着.{0,6}虫|长虫",line)
                        and not re.search(r"没有|没见|未见|无虫",line) for line in plots):
                     self.pests=True

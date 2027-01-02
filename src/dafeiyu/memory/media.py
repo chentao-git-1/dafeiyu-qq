@@ -7,6 +7,7 @@ import hashlib
 from pathlib import Path
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 from PIL import Image as PILImage
 
@@ -43,7 +44,7 @@ class ImageCollection:
 
     @contextmanager
     def connect(self):
-        db = sqlite3.connect(str(self.database), timeout=3)
+        db = _connect_db(str(self.database), timeout=3)
         try:
             with db:yield db
         finally:db.close()

@@ -5,13 +5,17 @@ import random
 import zoneinfo
 
 from .operations import problem, result
-from .post_images import prepare_post_images
+from .post_images import CoverCheckFailed, CoverTrace, prepare_post_images
 from .diary import DiaryCancelled, ImagePreparationFailed, window
 from .generation_error import error_code
 import aiosqlite
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.date import DateTrigger
 from astrbot.api import logger
+
+
+class _WindowClosed(DiaryCancelled):
+    """Keep time expiry separate from withdrawal, including inside an album."""
 
 
 class DailyRandomPublisher:
@@ -111,6 +115,7 @@ class DailyRandomPublisher:
                 await self._schedule_next()
                 return
             publication_started = False
+            owner_token = None
             try:
                 start, end = window(day)
                 if not start <= self._now() < end:
@@ -120,37 +125,51 @@ class DailyRandomPublisher:
                 if await editorial.has_diary(day):
                     await self._set_status(day, 'skipped')
                     return
+                owner_token = await editorial.begin_diary(day)
                 text = await self.service.llm.generate_post(diary=True, now=self._now().timestamp())
                 if not text:
                     raise ValueError('Empty generated post')
                 if not start <= self._now() < end:
                     await self._set_status(day, 'expired', text=text)
                     return
+
+                async def before_publish():
+                    now = self._now()
+                    if not start <= now < end:
+                        raise _WindowClosed()
+                    await editorial.ensure_current(text, now.timestamp())
+                    if not start <= self._now() < end:
+                        raise _WindowClosed()
+
+                trace = CoverTrace()
                 try:
                     own_image = await editorial.own_image(text, self._now().timestamp())
                     if own_image:
                         images = [own_image]
                     else:
-                        images = await prepare_post_images(self.cfg.context, text, editorial=editorial, daily_album=True)
+                        trace.stage = 'prepare'
+                        images = await prepare_post_images(self.cfg.context, text, editorial=editorial, daily_album=True,
+                                                           trace=trace, before_draw=before_publish)
                 except DiaryCancelled:
                     raise
-                except Exception:
+                except Exception as error:
                     images = []
-                    logger.warning('QQ空间每日配图未完成，本次使用纯文字，不重复生成')
+                    logger.warning('QQ空间每日配图未完成，本次使用纯文字，不重复生成 stage=%s reason=%s',
+                                   *trace.failure(error))
                 if not start <= self._now() < end:
                     await self._set_status(day, 'expired', text=text)
                     return
                 await self._set_status(day, 'publishing', text=text)
-                async def before_publish():
-                    if not start <= self._now() < end:
-                        raise DiaryCancelled('晚间日记时间窗已结束')
-                    await editorial.ensure_current(text, self._now().timestamp())
                 await before_publish()
                 publication_started = True
                 try:
                     post = await self.service.publish_post(text=text, images=images, before_publish=before_publish)
                 except ImagePreparationFailed:
                     # Only an error known to precede the post write can fall back.
+                    if not images:
+                        raise
+                    await before_publish()
+                    logger.warning('QQ空间每日配图未完成，本次使用纯文字，不重复生成 stage=upload_prepare reason=image_preparation_failed')
                     images = []
                     post = await self.service.publish_post(text=text, images=images, before_publish=before_publish)
                 if not post.tid:
@@ -166,6 +185,11 @@ class DailyRandomPublisher:
             except asyncio.CancelledError:
                 # Leave the claim in place when the server stops during a request.
                 raise
+            except _WindowClosed:
+                await self._set_status(day, 'expired', text=text)
+            except CoverCheckFailed:
+                await self._set_status(day, 'failed', text='', error_type='cover_check_failed')
+                logger.warning('QQ空间日记配图授权未核实，未发布 stage=authorization reason=check_failed')
             except DiaryCancelled:
                 await self._set_status(day, 'cancelled', text='')
             except Exception as exc:
@@ -173,6 +197,8 @@ class DailyRandomPublisher:
                 await problem(self.cfg.client, 'qzone_publish', 'QZONE_WRITE' if publication_started else 'QZONE_GENERATION')
                 logger.warning('QQ空间每日发布未完成：%s，%s；保留记录避免重复发送', day, error_code(exc))
             finally:
+                if owner_token is not None:
+                    editorial.end_diary(owner_token)
                 if not self._terminated:
                     await self._schedule_next()
 

@@ -335,6 +335,7 @@ class Bag:
 DIARY_NOTE = "没有看到日记本，未写入。普通笔记本 journal 的内容在主人页可见，不能当私人日记用。你可以另选记录方式或以后再写。"
 _PARKED = re.compile(r"停在(.{1,42}?)(?:（电(?:还|瓶|量|池|已|不|没)[^）]*）|（正在充电）)?[。]?$")
 _TRANSIT = {"步行": "walk", "骑电动车": "ebike", "骑自行车": "bike", "打车": "taxi", "坐公交": "bus", "坐地铁": "subway"}
+_PARKING_TTL = 3600
 
 
 def _site(where):
@@ -353,9 +354,31 @@ class Route:
     eta: float = 0
     site: str = ""
     room: tuple = ()
+    home_lobby: tuple = ()
+
+    def _arrive(self, where, now):
+        site, _, room = where.removeprefix("在").partition(" · ")
+        self.site, self.place, self.seen = site, _site(where), now
+        self.room = (room, now) if room and _name(room) else ()
+        self.destination, self.target, self.mode, self.eta = "", "", "", 0
+
+    def _same_parking_site(self, parked, now):
+        here, there = self.place.removesuffix("楼下"), parked.removesuffix("楼下")
+        if here == there:
+            return True
+        # Only the vehicle check treats the confirmed lobby and home as one location.
+        if not self.home_lobby:
+            return False
+        name, seen = self.home_lobby
+        return 0 <= now - seen <= _PARKING_TTL and {here, there} == {"家", name}
 
     def room_receipt(self, args, raw, now):
         first = raw.partition("\n")[0].strip()
+        # From the lobby, world_go(home) can move indoors without a travel mode.
+        if (args.get("place") == "home" and first == "好的，你上楼回到了家。"
+                and location("world_go", raw, now) == "在家"):
+            self._arrive("家", now)
+            return
         arrived = re.match(r"^(?:好的[，。]\s*你走(?:到|进)了|\[E_RULE\]\s*你已经在)([^，。！\n]{1,48}?)(?:了)?[，。！]?$",first)
         if arrived and arrived[1] == args.get("place"):
             self.room = (arrived[1], now)
@@ -377,6 +400,7 @@ class Route:
 
     def observe(self, kind, raw, args, now):
         if kind == "world_go" and not args.get("by"):
+            self.room_receipt(args, raw, now)
             return
         where = location(kind, raw, now)
         move = kind == "world_go" and Journey.from_move(args, raw, now)
@@ -400,6 +424,14 @@ class Route:
         if kind == "world_now":
             fields = personal_fields(raw)
             where = fields.get("你在") or where
+            site = fields.get("你在", "").partition(" · ")[0]
+            if (site.endswith("楼下") and (name := _name(site.removesuffix("楼下")))
+                    and "上楼（world_do）：· 上楼回家 upstairs" in raw.splitlines()):
+                self.home_lobby = (name, now)
+            elif site == "家":
+                exits = re.findall(r"^下楼（world_do）：· 下楼 downstairs —— 到(.{1,42})楼下，", raw, re.M)
+                if len(exits) == 1 and _name(exits[0]):
+                    self.home_lobby = (exits[0], now)
             for mode, key in (("ebike", "电动车"), ("bike", "自行车")):
                 if key in fields:
                     self.parking.pop(mode, None)
@@ -407,14 +439,15 @@ class Route:
                         self.parking[mode] = (_site(parked[1]), now)
         if move:
             self.parking.pop(args.get("by"), None)
-        self.seen = now
         if not (leg := LEG.fullmatch(where)):
-            site, _, room = where.removeprefix("在").partition(" · ")
-            self.site = site
-            self.room = (room,now) if room and _name(room) else ()
-            self.place = _site(where)
-            self.destination, self.target, self.mode, self.eta = "", "", "", 0
+            site = where.removeprefix("在")
+            if (kind == "world_do" and args.get("id") == "downstairs" and self.site == "家"
+                    and site.endswith("楼下") and (name := _name(site.removesuffix("楼下")))
+                    and raw.startswith(f"好的，你下楼到了{site}。")):
+                self.home_lobby = (name, now)
+            self._arrive(where, now)
             return
+        self.seen = now
         self.place, self.site, self.room = "", "", ()
         eta = clock_at(leg["eta"], now)
         if not eta or not _name(leg["place"]) or not 0 < eta.timestamp() - now < 43200:
@@ -440,8 +473,8 @@ class Route:
         if mode in self.parking:
             parked, at = self.parking[mode]
             away = ongoing and self.mode and self.mode != mode or (
-                self.place and 0 <= now - self.seen <= 90 and parked != self.place)
-            if away and 0 <= now - at <= 3600:
+                self.place and 0 <= now - self.seen <= 90 and not self._same_parking_site(parked, now))
+            if away and 0 <= now - at <= _PARKING_TTL:
                 return f"车停在{parked}，这边还骑不了。可以去取车，或者自己选别的走法。"
         return ""
 

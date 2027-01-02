@@ -8,6 +8,8 @@ import time
 
 from astrbot.api import logger
 from dafeiyu.life import vehicle_trades
+from dafeiyu.world.expenses import wallet_goals
+from dafeiyu.world.wardrobe import worn_item
 
 from . import board, growth_actions, heartbeat_pace, own_interest, sleep_choice, wording_trial
 from . import commitments, promise_progress
@@ -23,13 +25,14 @@ SPEECH = re.compile(r"^(?:已说出[。，,]|消息已(?:送到|送达|发出|�
 IN_PROGRESS = re.compile(r"出发|开始|正在|路上|还剩.{0,5}分钟|将在")
 ARRIVED = re.compile(r"^(?:好的[。，,]\s*)?(?:你(?:已经|已)?(?:到了|到达)|已(?:经)?到达|到达[：:])")
 DONE = re.compile(r"^(?:好的[。，,]\s*)?(?:你(?:已经|已|成功)?(?:完成|做完|买[到好下了]|卖[出了]|吃[完了]|"
-                  r"喝[完了]|打包了|把.{1,45}(?:放进|放入|送给|交给)|换上了|拿到|钓到|领到)|完成[：:]|"
-                  r"已(?:完成|办妥|发布|发表|送达|换上|下单))")
+                  r"喝[完了]|打包了|把.{1,45}(?:放进|放入|送给|交给)|拿到|钓到|领到)|完成[：:]|"
+                  r"已(?:完成|办妥|发布|发表|送达|下单))")
 MEETING = re.compile(r"见面|会面|碰面|碰头|赴约|会合|汇合")
 MESSAGE_TASK = re.compile(r"回复|回信|答复|回话|回应|转告|捎话|通知|告诉|发消息|留言|问|聊|说")
 DESTINATION_TASK = re.compile(r"^(?:去|到|抵达|前往|赶到|返回|回到|回家|出发去)")
+WEAR = r"穿上|换上|换装"
 ACTION_GROUPS = (r"买|购买|采购|打包|下单", r"吃|用餐", r"喝|饮用", r"卖|出售", r"钓|垂钓",
-                 r"穿上|换上|换装", r"发布|发表", r"阅读|读书|读完|看书")
+                 WEAR, r"发布|发表", r"阅读|读书|读完|看书")
 REST = {"sleeping": "不动，继续睡。", "woke": "按自己定的时间起床了。", "quiet": "已查看世界，处于免打扰时段。",
         "continuing": "已查看世界，沿用上轮打算。",
         "chatting": "已查看世界，正在和爸爸私聊，先不空转。",
@@ -99,7 +102,7 @@ def tool_receipt(tool, arguments, result):
     action = re.sub(r"^好的[。，,]\s*", "", head).split("。", 1)[0]
     if re.match(r"^(?:你|已|正在)", action) and IN_PROGRESS.search(action):
         return Receipt(head, "progress")
-    if name != "world_go" and DONE.match(head):
+    if name != "world_go" and (DONE.match(head) or name == "world_update" and worn_item(head)):
         return Receipt(head, "done")
     return None
 
@@ -143,10 +146,24 @@ def proves_task(task, evidence, receipt):
     # The first verb identifies the requested operation ("买明早吃的面包" is a purchase).
     # If the task explicitly joins several operations, a lone receipt must cover each.
     clauses = re.split(r"然后|并且|并|再|之后|[，；;]", task)
+    verified_wear = False
     for clause in clauses:
         actions = [(m.start(), m.end(), group) for group in ACTION_GROUPS if (m := re.search(group, clause))]
         if actions:
-            _, end, group = min(actions)
+            start, end, group = min(actions)
+            if group == WEAR:
+                prefix = clause[:start].strip()
+                if receipt.kind != "done" or re.search(r"别(?!忘)|不|没|未|无需|禁止", prefix):
+                    return False
+                worn = worn_item(receipt.text)
+                target = clause[end:].strip(" ：:。！「」“”")
+                if not target and clause[start:end] != "换装":
+                    target = prefix.rsplit("把", 1)[-1]
+                target = re.sub(r"^了?\s*(?:[一那这][件套身条双])?\s*", "", target).strip("「」“”")
+                if not worn or (target not in ("", "衣服", "衣裳") and not worn.endswith(target)):
+                    return False
+                verified_wear = True
+                continue
             if not re.search(group, native):
                 return False
             if group == ACTION_GROUPS[0]:
@@ -156,7 +173,7 @@ def proves_task(task, evidence, receipt):
                 if item and item not in native:
                     return False
     words = re.findall(r"[\u3400-\u9fff]{2,}|[A-Za-z0-9_-]{2,}", task)
-    return any(word in native or any(word[i:i+2] in native for i in range(len(word)-1))
+    return verified_wear or any(word in native or any(word[i:i+2] in native for i in range(len(word)-1))
                for word in words)
 
 
@@ -212,8 +229,9 @@ class HeartbeatTasks:
                 tasks=promise_progress.sync_notebook(self.store.data,notes,tasks)
             except (OSError,ValueError,KeyError,TypeError,AttributeError):
                 logger.warning("[spoken-plans] notebook sync deferred")
-        if (tasks and overview_minute(raw, datetime.fromtimestamp(now, BEIJING))
-                and binding == self.store.data.get("binding")):
+        current = (binding == self.store.data.get("binding")
+                   and overview_minute(raw, datetime.fromtimestamp(now, BEIJING)) is not None)
+        if tasks and current:
             # Older installations can already own the bike without a local trade receipt.
             # Possession satisfies an inspection/savings goal, never an order for another vehicle.
             owned = parked_vehicles(raw)
@@ -246,6 +264,8 @@ class HeartbeatTasks:
             used += len(line)
         if not tasks:
             lines.append("当前没有未完成事项。")
+        if offered and current and not binding.get("group_id"):
+            lines.extend(wallet_goals(raw, offered))
         lines.extend(self._autonomy_nudges(notes, now, tasks))
         prompt = heartbeat_prompt(datetime.fromtimestamp(now, BEIJING), "\n".join(lines),
                                   cfg.get("wake_activity", ""))
@@ -311,7 +331,7 @@ class HeartbeatTasks:
             words = match[1]
             if ARRIVED.match(words):
                 turn.receipts.append(Receipt(words, "arrive"))
-            elif DONE.match(words) and not IN_PROGRESS.search(words):
+            elif (DONE.match(words) or worn_item(words)) and not IN_PROGRESS.search(words):
                 turn.receipts.append(Receipt(words, "done"))
         event.set_extra(TURN, turn)
 

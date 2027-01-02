@@ -117,6 +117,22 @@ class _InitiativeText:
                             round((end-begin)*1000),round((end-started)*1000))
 
 
+def _failure_kind(error):
+    """Only fixed categories may reach logs. Parser messages can include private source IDs."""
+    if isinstance(error,json.JSONDecodeError):return 'json'
+    if not isinstance(error,ValueError):return 'runtime'
+    reason=error.args[0] if error.args and isinstance(error.args[0],str) else ''
+    if reason=='Unavailable reaction':return 'proposal'
+    if reason.startswith('Initiative lacks a current source'):return 'source'
+    if reason.startswith('Invented recent interaction'):return 'interaction'
+    if reason.startswith(('Invalid initiative comparison','Missing compared source','Invalid compared source')):
+        return 'comparison'
+    if reason.startswith(('Missing conversation speaker','Invalid conversation speaker')):return 'attribution'
+    if reason.startswith(('Unexpected initiative','Invalid initiative','No-action decision','Expected JSON object')):
+        return 'schema'
+    return 'other'
+
+
 class InitiativeEngine:
     last_decision_log = None
 
@@ -371,7 +387,7 @@ class InitiativeEngine:
                 self.review_format_failures += 1
                 if self.review_format_failures >= 2:
                     self.review_retry_after = time.monotonic() + 600
-                logger.warning('[initiative-review] MiMo returned no usable verdict (%s); using the session model', str(error)[:120])
+                logger.warning('[initiative-review] MiMo returned no usable verdict (%s); using the session model', _failure_kind(error))
             except Exception as error:
                 logger.warning('[initiative-review] MiMo failed (%s), using the session model', type(error).__name__)
             else:
@@ -427,10 +443,11 @@ class InitiativeEngine:
                 result = error  # Timeouts have an unknown outcome. A negative OneBot response is definite.
         mid = attempt.message_id or message_id(result)
         if mid:
-            continuity.initiative_confirmed(contact,body,self.clock())
-            source = await asyncio.to_thread(self.store.confirm_dispatch, key, mid, self.clock(),
+            sent_at = self.clock()
+            source = await asyncio.to_thread(self.store.confirm_dispatch, key, mid, sent_at,
                 allow_followup=OWNER not in self.plugin.state.get('care_disabled', []))
             if source:
+                continuity.initiative_confirmed(contact,body,sent_at)
                 logger.info('[owner-delivery] source=%s %s', source, build())
                 if photo:
                     album=getattr(self.semantic_controller(),'memory_album',None)
@@ -441,6 +458,9 @@ class InitiativeEngine:
                     if callable(sender):sender(key,gift,body)
                 if meal and getattr(self.plugin,'meals',None):
                     self.plugin.meals.enqueue(key,meal)
+            else:
+                # A conflicting ID cannot confirm this draft. Settled rows are left alone.
+                await asyncio.to_thread(self.store.unconfirmed_share, key)
         else:
             failed = rejected(result)
             await asyncio.to_thread(self.store.unconfirmed_share, key, failed=failed)
@@ -493,6 +513,7 @@ class InitiativeEngine:
                 await self.skipped('no_candidates')
                 return
             contact=None
+            stage='prepare'
             try:
                 from dafeiyu.initiative.spontaneous_policy import choose_initiative
                 from dafeiyu.dialogue.contracts import TurnContext
@@ -513,8 +534,7 @@ class InitiativeEngine:
                 provider=_InitiativeText(self.context,controller,provider)
                 previous=[row for row in await asyncio.to_thread(self.store.recent_sent) if row['at']>cutoff]
                 relationships=await controller.relationship_profile(turn) if callable(getattr(controller,'relationship_profile',None)) else []
-                timing=await asyncio.to_thread(self.store.timing_context, after=cutoff)
-                timing['sharing_again_without_reply'] = sharing_again
+                timing=await asyncio.to_thread(self.store.timing_context, after=cutoff, sharing_again=sharing_again)
                 activity = ConversationProgress(self, controller, SESSION, cutoff)
                 progress = None
                 if any(c['kind'] == 'conversation' for c in candidates):
@@ -590,19 +610,23 @@ class InitiativeEngine:
                 if not candidates:
                     await asyncio.to_thread(self.store.finish_evaluation,day,slot,'no_action')
                     return
+                stage='decision'
                 source,body,minutes,await_reply=await choose_initiative(provider,candidates,recent,previous,day,growth=growth,timing=timing,
                     reaction=reaction,meal=meal,
                     shared_history=shared,live=activity.activities(),
                     relationships=relationships,include_schedule=True,include_reply_intent=True,mood=self.current_mood(),
                     **({'album':album_context} if album_context else {}))
+                stage='selection'
                 await asyncio.to_thread(self.store.finish_evaluation,day,slot,'selected' if source else 'no_action',minutes)
                 self.eval_failures = 0
                 photo=None
                 if album_context and epoch==await asyncio.to_thread(self.store.epoch):
+                    stage='album'
                     photo=album.initiative_choice(album_context,source,f'ordinary:{day}:{slot}')
                 if not source:
                     await self.skipped('model_no_action')
                     return
+                stage='draft'
                 continuity.drafting(contact,body)
                 from dafeiyu.dialogue.free_expression import compose
                 from dafeiyu.dialogue.self_context import default_character
@@ -635,9 +659,11 @@ class InitiativeEngine:
                     if latest or other:
                         review_source=dict(review_source,联系进展=latest,尚未发送的话题=other,
                             说明="联系近况只作参考，同一话题、时间相近或尚未发送都不能单独作为拒绝理由。")
+                stage='review'
                 if not await self.review(provider, review_source, body, recent, previous, controller, progress):
                     await self.filtered(day,slot,minutes,'semantic_review_declined')
                     return
+                stage='recheck'
                 if reported and not await progress.unchanged():
                     await self.filtered(day,slot,minutes,'world_progress_changed')
                     return
@@ -681,6 +707,7 @@ class InitiativeEngine:
                         if source['kind']=='care':
                             self.plugin.state.setdefault('care_attempt_days',{})[OWNER]=day;self.plugin.save()
                     self.last_decision_log = 'selected'
+                    stage='delivery'
                     await self.send_tracked(f'ordinary:{day}:{slot}', body, (reaction or {}).get('choice',''),
                                             (meal or {}).get('choice'),(reaction or {}).get('gift'),
                                             **({'photo':photo} if photo else {}),**({'contact':contact} if contact else {}))
@@ -690,7 +717,8 @@ class InitiativeEngine:
             except Exception as error:
                 self.eval_failures += 1
                 backoff = min(60, 15 * (2 ** min(self.eval_failures - 1, 2)))
-                logger.warning('[initiative] Evaluation failed (%s); retry_in=%sm', type(error).__name__,backoff)
+                logger.warning('[initiative] Evaluation failed (%s); retry_in=%sm stage=%s kind=%s',
+                               type(error).__name__,backoff,stage,_failure_kind(error))
                 await asyncio.to_thread(self.store.finish_evaluation,day,slot,'failed',backoff)
                 await asyncio.to_thread(self.store.finish,day,slot,'failed',type(error).__name__)
                 await asyncio.to_thread(self.store.diagnose,'error',type(error).__name__)

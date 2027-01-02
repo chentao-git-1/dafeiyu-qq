@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 
 from astrbot.api import logger
@@ -80,7 +81,7 @@ class Orders:
     @contextmanager
     def connection(self):
         self.path.parent.mkdir(parents=True,exist_ok=True)
-        with closing(sqlite3.connect(self.path,timeout=2)) as db,db:
+        with closing(_connect_db(self.path,timeout=2)) as db,db:
             db.row_factory=sqlite3.Row
             db.execute("CREATE TABLE IF NOT EXISTS takeaway_units(scope TEXT,action TEXT,goal TEXT,unit INTEGER,"
                        "base INTEGER,request TEXT,keyed INTEGER,phase TEXT,at REAL,meal TEXT,place TEXT,lease REAL,raw TEXT DEFAULT '',"

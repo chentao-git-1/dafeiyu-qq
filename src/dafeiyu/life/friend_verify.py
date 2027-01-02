@@ -5,6 +5,7 @@ from datetime import datetime
 import json
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 
 from dafeiyu.dialogue.privacy_cache import privacy_cutoff
@@ -48,7 +49,7 @@ def store(book):
 @contextmanager
 def transaction(book,context):
     check(book,context)
-    with closing(sqlite3.connect(store(book).as_uri()+'?mode=rw',uri=True,timeout=.7))as db,db:
+    with closing(_connect_db(store(book).as_uri()+'?mode=rw',uri=True,timeout=.7))as db,db:
         db.execute('PRAGMA foreign_keys=ON')
         db.execute('BEGIN IMMEDIATE')
         if not db.execute("SELECT 1 FROM scopes WHERE scope=? AND actor=? AND origin=?",
@@ -59,7 +60,7 @@ def transaction(book,context):
 
 
 def original_facts(book,context,now):
-    with closing(sqlite3.connect(book.db.as_uri()+'?mode=ro',uri=True,timeout=.5))as db:
+    with closing(_connect_db(book.db.as_uri()+'?mode=ro',uri=True,timeout=.5))as db:
         db.row_factory=sqlite3.Row
         db.execute('PRAGMA query_only=ON')
         return archive.scoped_moments(db,context[0],ORIGIN,context[2],now)
@@ -112,7 +113,7 @@ def add_hint(db,scope,name,peer,source):
 
 
 def waiting(book,context):
-    with closing(sqlite3.connect(store(book).as_uri()+'?mode=ro',uri=True,timeout=.5))as db:
+    with closing(_connect_db(store(book).as_uri()+'?mode=ro',uri=True,timeout=.5))as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='peer_history_candidates'").fetchone():
             return set()
         return {name for name, in db.execute(

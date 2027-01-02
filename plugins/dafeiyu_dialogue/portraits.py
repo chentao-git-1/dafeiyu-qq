@@ -2,7 +2,6 @@
 import asyncio
 from collections import Counter
 from contextlib import suppress
-from datetime import datetime
 import json
 import logging
 import re
@@ -10,7 +9,7 @@ import time
 
 from dafeiyu.life import friends, friend_verify as guard, portrait_book as store, portrait_traits as traits, peer_looks
 from dafeiyu.life.personal import ORIGIN, OWNER
-from . import friend_recovery, peer_history
+from . import friend_recovery, portrait_history
 
 LOG=logging.getLogger(__name__)
 LOOK="dafeiyu_verified_peer_card"
@@ -59,19 +58,6 @@ def proposal(text,batch):
     return result
 
 
-def history_page(text,number,cutoff,until):
-    if not text or text.startswith("[E_"):raise ValueError("history")
-    today=datetime.now(friends.BEIJING).date()
-    for line in text.splitlines():
-        header=peer_history.HEADER.fullmatch(line.strip())
-        if header and header[1]!="你" and header[1].rpartition("#")[2]!=number:
-            raise ValueError("history identity")
-    records,cursor=peer_history.read_page(text,number,today)
-    if not records and (cursor or "> " in text):raise ValueError("history shape")
-    for row in records:
-        stamp=datetime.fromisoformat(str(row.day)+"T"+row.clock).replace(tzinfo=friends.BEIJING).timestamp()
-        if cutoff<=stamp<=until+60:yield stamp,row.own,row.text
-    yield cursor
 
 
 def accept_card(p,record,stamp):
@@ -136,9 +122,10 @@ def observe(plugin,event,args,raw):
         worker=identify(event,getattr(plugin,"peer_portraits",None))
         if not worker:return
         m=re.fullmatch(r"[^#\s]{0,20}#(\d{1,12})",str(args["fish"]))
-        if not m or m[1] not in worker.people:return
+        if not m:return
         record=traits.card(friend_recovery.text_page(raw),m[1])
-        if not record:return
+        if not record or not record[1]:return
+        if m[1] not in worker.people and not traits.usable_name(record[0]):return
         now=time.time()
         fresh=event.get_extra(LOOK) or {}
         fresh[m[1]]=(record,now)
@@ -179,6 +166,7 @@ class Painter:
         self.stats=Counter()
         self.summary={}
         self.observed={}
+        self.seen_labels={}
         self.ideas={}
         self.encounters=set()
         self.byref={}
@@ -196,16 +184,24 @@ class Painter:
                     known=len(mine),complete=sum(not planned(p,time.time())for p in mine.values()),
                     cards=sum(p.get("card_revision")==CARD_REVISION for p in mine.values()),
                     with_looks=sum("外貌"in p["card"]for p in mine.values()),
-                    historical=sum(bool(p["history_at"])for p in mine.values()),
+                    historical=sum(bool(p["history_at"]) and not p.get("history_problem") for p in mine.values()),
+                    history_pending=sum(bool(p.get("history_problem")) for p in mine.values()),
                     designed=sum(bool(p["design"])for p in mine.values()),counters=dict(self.stats),
                     live_outfits=True,visual_interpretations=len(self.ideas),
                     **self.summary)
 
     def note(self,n,record,stamp):
+        if traits.usable_name(record[0]):self.seen_labels[n]=record[0]
         previous=self.observed.get(n)
         if previous and previous[2]>=stamp:return
         self.observed[n]=(n,record,stamp)
         self.wake.set()
+
+    def observe_labels(self,labels):
+        for tag in labels:
+            match=friends.SPEAKER.fullmatch(tag) if isinstance(tag,str) else None
+            if match and traits.usable_name(match[1]):
+                self.seen_labels[match[2]]=match[1]
 
     def busy(self):
         album=getattr(self.plugin,"memory_album",None)
@@ -217,6 +213,7 @@ class Painter:
         if ctx!=self.scope:
             self.scope=None
             self.observed.clear()
+            self.seen_labels.clear()
             self.ideas.clear()
             self.encounters.clear()
             self.people={}
@@ -272,7 +269,7 @@ class Painter:
             self.next_read=time.monotonic()+3.8
             # Never use a second MCP connection. The registered wrapper keeps attached mail.
             result=await asyncio.wait_for(entry.call(ContextWrapper(context=None,tool_call_timeout=10),**args),14)
-            text=friend_recovery.text_page(result)
+            text=portrait_history.text(result) if tool=="world_history" else friend_recovery.text_page(result)
             await asyncio.to_thread(guard.check,self.book,self.scope)
             self.reader.tools(tool)
             self.stats[tool]+=1
@@ -311,30 +308,26 @@ class Painter:
     async def history(self,n):
         # A privacy barrier must never be worked around by a fresh historical import.
         if self.scope[2] or self.scope[1]!=0:return
-        cursor,seen,temp,until=self.history_work.get(n,("",set(),store.empty(),time.time()))
+        stream=self.history_work.get(n)
+        if not stream:
+            stream=portrait_history.Archive(n,self.scope[2])
+            self.history_work[n]=stream
         while True:
             args={"fish":"#"+n}
-            if cursor:args["before"]=cursor
-            page=await self.city("world_history",args)
-            *lines,cursor=history_page(page,n,self.scope[2],until)
-            for stamp,own,words in lines:
-                store.absorb(temp,n,"history",stamp,words,direct=not own)
-            if not cursor:break
-            if cursor in seen:
-                self.history_work.pop(n,None)
-                raise ValueError("history cursor")
-            seen.add(cursor)
-            self.history_work[n]=(cursor,seen,temp,until)
-        p=dict(self.people[n])
-        p.update(history_at=until,history_count=temp["counts"].get("history",0),
-                 history_themes=temp["themes"],history_told=temp["told"])
-        p["themes"]=sorted(set(p["themes"]+temp["themes"]))
-        p["counts"]=dict(p["counts"],history=p["history_count"])
-        p["told"]=p["told"].copy()
-        for k,v in temp["told"].items():
-            if v["at"]>p["told"].get(k,{}).get("at",0):p["told"][k]=v
+            if stream.cursor:args["before"]=stream.cursor
+            try:
+                page=await self.city("world_history",args)
+            except (Pause,PermissionError):raise
+            except Exception as exc:
+                stream.issue="transport_"+type(exc).__name__
+                break
+            if not stream.page(page):break
+        p=await asyncio.to_thread(stream.merge,self.book,self.scope,self.people[n])
         await self.commit({n:p})
         self.history_work.pop(n,None)
+        self.stats["history_partial" if stream.issue else "history_complete"]+=1
+        LOG.info("[portraits] archive=%s city=%d local=%d other=%d unmatched=%d pages=%d",
+                 stream.issue or "complete",stream.native,stream.local,stream.other,stream.unknown,stream.pages)
 
     async def imagine(self,numbers):
         await asyncio.to_thread(guard.check,self.book,self.scope)
@@ -394,9 +387,14 @@ class Painter:
             changes={}
             for n,r,stamp in list(self.observed.values()):
                 self.observed.pop(n,None)
-                if n not in self.people or self.people[n]["card_at"]>stamp:continue
-                p=dict(self.people[n])
+                if n not in self.people:
+                    if not traits.usable_name(r[0]) or not r[1]:continue
+                    p=store.empty(r[0],"verified_card")
+                else:
+                    if self.people[n]["card_at"]>stamp:continue
+                    p=dict(self.people[n])
                 accept_card(p,r,stamp)
+                p["header_checked"]=True
                 changes[n]=p
             await self.commit(changes)
         if self.busy():raise Pause
@@ -441,7 +439,7 @@ class Painter:
         for n in order:
             p=self.people[n]
             for task,due,fn in (("card",p.get("card_revision")!=CARD_REVISION or time.time()-p["card_at"]>=7*86400,self.profile),
-                                ("history",not p["history_at"] and self.scope[1]==0 and not self.scope[2],self.history)):
+                                ("history",portrait_history.due(p,time.time()) and self.scope[1]==0 and not self.scope[2],self.history)):
                 if not due or self.last_failure.get((task,n),0)>now:continue
                 try:await fn(n)
                 except (PermissionError,Pause):raise
@@ -476,6 +474,7 @@ class Painter:
                 self.ideas.clear()
                 self.index=traits.Index({})
                 self.observed.clear()
+                self.seen_labels.clear()
                 self.encounters.clear()
                 self.byref.clear()
                 self.history_work.clear()

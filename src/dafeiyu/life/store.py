@@ -7,6 +7,7 @@ from pathlib import Path
 import random
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 
 TZ = dt.timezone(dt.timedelta(hours=8))
@@ -41,7 +42,8 @@ class LifeStore:
         self.path.chmod(0o600)
     @contextmanager
     def db(self):
-        c=sqlite3.connect(str(self.path),timeout=3);c.row_factory=sqlite3.Row
+        # Agenda transactions ATTACH self_journal.db and require rollback journals for atomic cross-DB commits.
+        c=_connect_db(str(self.path),timeout=3,wal=False);c.row_factory=sqlite3.Row
         try:
             with c:yield c
         finally:c.close()

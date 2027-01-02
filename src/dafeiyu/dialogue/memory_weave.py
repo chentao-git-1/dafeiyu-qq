@@ -92,6 +92,52 @@ def anchors(text):
             ('的时候','就是说','你知道','什么呀','我觉得','我想要','不知道','你觉得','可以吗','怎么了')}
 
 
+_PAIR = re.compile(r'咱俩|我俩|我们俩|我们两个|我[跟和]你一起|你[跟和]我一起|你陪我|我陪你')
+_AMEND = re.compile(r'说错|记错|更正|不是|没[有去做]|不曾|从没|取消|作废|撤回|弄错|认错|别再提')
+_PAST = re.compile(r'^(?:上次|那次|那天|当时|以前|昨天|第一次|后来|还记得|[，, ]){0,5}'
+                   r'(?:' + _PAIR.pattern + r').{0,28}(?:过|了|那次|那天)')
+_RECALL = re.compile(r'最早|头一?[回次]|第一次|首次|最初|还记得|记不记得|那次|那回')
+
+
+def joint_topic(query):
+    """An explicit, concrete question about the pair. A name is not a participant ID."""
+    if (not _PAIR.search(query) or not _RECALL.search(query)
+            or not days.safe(query) or forget_spec(query) or days.FICTION.search(query)
+            or days.THIRD_PARTY.search(query) or days.NO_PIN.search(query) or _AMEND.search(query)
+            or days.PLAN.search(query) or query.lstrip().startswith(('/','!','！'))):
+        return ''
+    words=re.sub(r'一起|什么时候|在哪天|是哪天|哪一次|那时候|那一天|想起来|的事|吗|呢|那天',
+                 ' ',_RECALL.sub(' ',_PAIR.sub(' ',query)))
+    # Require the actual object, not a shared syllable in two similar names.
+    parts=[re.sub(r'^(?:去了?|做了?|画了?|折了?|看了?|玩了?|拍了?|捡了?)','',s)
+           for s in re.findall(r'[\u3400-\u9fff]{3,}',words)]
+    concrete=[s for s in parts if anchors(s)]
+    return concrete[0] if len(concrete)==1 else ''
+
+
+def first_joint(index,topic):
+    """Only a pointer to an eligible, confirmed exchange. The caller re-reads the source."""
+    if not topic or not index.get('joint'):return None
+    keys=anchors(topic)
+    if not keys:return None
+    hits=set.intersection(*(index['tokens'].get(term,set()) for term in keys))
+    options=hits.intersection(index['joint'])
+    if not options:return None
+    key=min(options,key=lambda k:(index['labels'][k][1],k))
+    at=index['labels'][key][1]
+    if any(k in index['amended'] and index['labels'][k][1]>=at for k in hits):return None
+    return key,at,index['joint'][key]
+
+
+def newer_correction(rows,topic,at):
+    # A correction can arrive after the most recent background index rebuild.
+    for row in rows:
+        if row.item.kind=='exchange' and row.item.recorded_at>=at:
+            human=json.loads(row.item.text)['human']
+            if topic in human and _AMEND.search(human):return True
+    return False
+
+
 def private_index(root,now,privacy,*,memory_path=None,pause=None):
     """Scan off the request path. All databases are opened read-only and separately scoped."""
     pd=Path(root)/'plugin_data'
@@ -115,13 +161,18 @@ def private_index(root,now,privacy,*,memory_path=None,pause=None):
         JOIN learning_sources s ON s.id=v.source_id JOIN learned l ON l.id=v.entity_id
         WHERE s.owner=? AND s.origin=? AND s.revoked=0 AND s.at>? AND s.at<=?
         AND l.owner=s.owner AND l.origin=s.origin AND v.version<l.version ORDER BY v.updated''',(*pair,after,now))
-    retired={r['mid'] for r in old}-{r['mid'] for r in latest}
+    # Active facts from a mixed source survive, but its entire quote may be stale.
+    retired={r['mid'] for r in old}
+    if private_read(learning,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='retired_quote_sources'",()):
+        retired.update(r['mid'] for r in private_read(learning,'''SELECT s.mid FROM learning_sources s
+            JOIN retired_quote_sources q ON q.source_id=s.id WHERE s.owner=? AND s.origin=?''',pair))
     counts=Counter()
     styles=defaultdict(Counter)
     samples=Counter()
     style_days=defaultdict(set)
     subjects_by_day=defaultdict(set)
     sources={};labels={};bridges=defaultdict(lambda:defaultdict(list))
+    joint={};amended=set()
     tokens=defaultdict(set)
     timeline=[]
     def add(key,kind,at,text,reference,*,important=False,emotive=False,phase=''):
@@ -155,8 +206,13 @@ def private_index(root,now,privacy,*,memory_path=None,pause=None):
         mid=r['message_id'];h=r['human'];a=r['reply']
         src=valid.get(mid)
         if (not src or mid in retired or r['facet']==days.OLD or src['human_hash']!=digest(h)
-                or not safe_pair(h,a)):continue
+                or src['id']!='source:'+digest([who,where,mid]) or not safe_pair(h,a)):continue
         key='exchange:'+str(r['id'])
+        if _AMEND.search(h):
+            amended.add(key)
+        elif (r['facet']=='共同经历' and _PAST.search(h) and not days.QUESTION.search(h)
+              and not days.PLAN.search(h) and not re.search(r'差点|可能|想要|本来|准备|打算|希望|要是|想象|梦里|也许|没|还要|将来',h)):
+            joint[key]=(src['id'],digest([h,a]))
         reference=ref('memory-',r['id'])
         sources[src['id']]=reference
         mode=situation(h)
@@ -195,7 +251,7 @@ def private_index(root,now,privacy,*,memory_path=None,pause=None):
     rhythms=rhythms_for(styles,style_days,samples)
     panel=dict(statistics=counts,topics={k:dict(v) for k,v in bridges.items()},
                styles=rhythms,changes=timeline)
-    return panel,dict(privacy=privacy,labels=labels,styles=rhythms,sources=sources,
+    return panel,dict(privacy=privacy,labels=labels,styles=rhythms,sources=sources,joint=joint,amended=amended,
                       frequency={k:len(v) for k,v in subjects_by_day.items()},tokens=dict(tokens))
 
 

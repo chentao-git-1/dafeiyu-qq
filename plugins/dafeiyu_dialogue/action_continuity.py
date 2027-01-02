@@ -1,10 +1,14 @@
 """Make autonomous FishWorld calls reflect the activity and social option the fish chose."""
 import asyncio
 from dafeiyu.dialogue.free_expression import fact, plain
+from dafeiyu.runtime import diagnostics as reply_diag
+from dafeiyu.runtime.flow import private_message
+from dafeiyu.memory.owner_days import ORIGIN as OWNER_ORIGIN
 import copy
 import hashlib
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 from collections import deque
 from contextlib import closing
@@ -27,283 +31,55 @@ from dafeiyu.world import event_receipts
 from dafeiyu.world import shared_actions, drink_receipts
 from dafeiyu.world.wardrobe import Wardrobe
 from .trade_memory import ownership_time
-from .world_observation import binding_scope
+from .world_observation import binding_scope, personal_fields
 from dafeiyu.life import vehicle_trades
 from dafeiyu.world.experience_context import Experience
 from .world_receipts import COMMANDS, LABELS, ledger_for
 from . import peer_language, peer_plans
-
-
-KEY = "dafeiyu_world_action_turn"
-LOCAL = "dafeiyu_local_action_notice"
-CHOSEN = "dafeiyu_resolved_world_argument"
-RIDE = "dafeiyu_continued_ride"
-SINGLE = "dafeiyu_omitted_default_count"
-FIELDS = {"world_do":"id", "world_go":"place", "world_find":"region"}
-RECENT = 30 * 60  # Suppress short-term retries, without imposing a daily limit.
-PEER = re.compile(r"^(?:[^#\s]+)?#(\d{1,12})$")
-JOIN = re.compile(r"结伴|正式(?:的)?邀请|同行邀请|发(?:出|了|的)?.{0,3}邀请|接受.{0,6}邀请|答应跟.{0,4}(?:去|走)|一起(?:出门|走)了[吗没]")
-QUESTION = re.compile(r"[？?]|吗|了没|有没有|是不是|能确认|到底|是否|了吧")
-CLAIM = re.compile(r"(?:已经|刚|现在|我们|我俩|我和.{1,12})(?:.{0,10})(?:结伴了|结伴成功|结伴[出同走]|接受.{0,5}邀请|发.{0,3}结伴邀请)|对方已答应|她答应跟我走了")
-HYPOTHETICAL = re.compile(r"昨天|前天|上次|上回|以前|那天|如果|假如|明天|下次|下回|改天|下周|下个月|以后|你说过|要是|比如")
-OUTING = re.compile(r"(?:一起|一块儿?|结伴|跟我)(?:出发|出门|出去|走|去|回|逛)|(?:出门|收书出去|出发|去吃|去逛|想去|准备去).{0,24}[，,。 ](?:要不要)?(?:一块儿?|一起)(?:呀|吗|吧|去|走)?[？?！!。]?$")
-LODGING = re.compile(r"过夜|留宿|留你住|留一晚|住一晚|住下|住我家|在我家睡|睡这儿|在我这儿?住|今晚.{0,6}(?:住|留)")
-ID_AT = re.compile(r"#(\d{1,12})(?!\d)")
-DAY_TERMINAL = re.compile(r"^\d\d:\d\d\s+邀请[^#\s]+#(\d+)一起出去逛[，,](.{1,100})$")
-
-
-def local_note(text):
-    # The runner shows this to the model, but the receipt/mood/learning hooks
-    # must never register a local observation as a successful world action.
-    return CallToolResult(content=[TextContent(type="text",text=text)], _meta={LOCAL: True})
-
-
-def is_local(result):
-    return bool((getattr(result,"meta",None) or {}).get(LOCAL))
-
-
-def failed(result):
-    error = result.get("isError") if isinstance(result,dict) else getattr(result,"isError",False)
-    return bool(error or raw_text(result).lstrip().lower().startswith(("[e_", "error:", "错误：", "错误:")))
-
-
-class ActionMemory:
-    """Current observations and scoped, durable receipts for this fish."""
-    def __init__(self, plugin, identity):
-        self.identity = identity
-        self.view = ActivityView()
-        self.checks = Conditions()
-        self.shared = shared_actions.Session()
-        self.wardrobe = Wardrobe()
-        self.experience = Experience()
-        self.reply_actions = deque(maxlen=64)
-        self.public_map = PublicMap()
-        self.lock = asyncio.Lock()
-        self.owner_order_lock = asyncio.Lock()
-        self.revision = 0
-        self.last_world_step = None
-        self.scene = None
-        self.last_body = ""
-        self.locker_offer = None
-        self.last_locker_result = None
-        self.trip_items = {}
-        self.last_food_event = 0
-        self.pending_food_event = 0
-        self.recheck_food = False
-        self.tidy_cancelled = 0
-        self.fridge_refusals = {}
-        self.order_replies = {}
-        self.scope_id = hashlib.sha256(repr(identity).encode()).hexdigest()
-        self.db = plugin.root / "plugin_data/dafeiyu_dialogue/world_invites.db"
-        home_tidy.load_storage_rules(self)
-        self.attempts = world_attempts.Attempts(self.db, self.scope_id)
-        self.checks.limits.update(self.attempts.limits)
-        self.availability=Evidence(say_day=self.attempts.limits.get("world_say",("",))[0])
-        self.shift_work = shift_work.ShiftWork(self.db,self.scope_id)
-        self.recent_activity = recent_activity.RecentActivity(self.db,self.scope_id)
-        self.recent_meal = recent_activity.RecentActivity(self.db,self.scope_id + "-meal")
-        self.orders = takeaway.Orders(self.db,self.scope_id)
-        self.invites = {}
-        if self.db.is_file():
-            try:
-                with closing(sqlite3.connect(self.db)) as con:
-                    self.invites = {i:(p,place,at) for i,p,place,at in con.execute(
-                        "SELECT peer,phase,place,at FROM invites WHERE scope=? AND at>=?",
-                        (self.scope_id,time.time()-RECENT))}
-            except sqlite3.Error:
-                # A send must still reserve successfully before using the network.
-                pass
-
-    def save(self, peer, phase, place, now, *, reserve=False):
-        self.db.parent.mkdir(parents=True,exist_ok=True)
-        with closing(sqlite3.connect(self.db)) as con, con:
-            con.execute("CREATE TABLE IF NOT EXISTS invites(scope TEXT,peer TEXT,phase TEXT,"
-                        "place TEXT,at REAL,PRIMARY KEY(scope,peer))")
-            con.execute("BEGIN IMMEDIATE")
-            con.execute("DELETE FROM invites WHERE at<?",(now-RECENT,))
-            if reserve:
-                previous=con.execute("SELECT phase,place,at FROM invites WHERE scope=? AND peer=?",
-                                     (self.scope_id,peer)).fetchone()
-                if previous and previous[0] in ("pending","unknown") and previous[1] in ("",place):
-                    self.invites[peer]=previous
-                    return False
-            con.execute("INSERT OR REPLACE INTO invites VALUES(?,?,?,?,?)",
-                        (self.scope_id,peer,phase,place,now))
-        self.invites = {p:row for p,row in self.invites.items() if row[2]>=now-RECENT}
-        self.invites[peer] = (phase,place,now)
-        return True
-
-    def recent(self, peer, now):
-        row = self.invites.get(peer)
-        return row if row and 0 <= now-row[2] <= RECENT else None
-
-    def see_now(self, text, now):
-        if not self.view.snapshot(text,now):
-            return
-        self.availability.overview(text,now)
-        if not home_tidy.HOME.fullmatch(self.view.place):
-            home_tidy.finish_check(self)
-            self.fridge_refusals.clear()
-        self.wardrobe.snapshot(text, now)
-        self.experience.snapshot(text, now)
-        self.recent_activity.snapshot(text,self.view,now)
-        self.recent_meal.snapshot(text,self.view,now)
-        self.scene = (self.revision, companion_scene.parse_scene(text,now))
-        # Only native timeline entries, never quoted chat. A signed result that
-        # an offer lapsed releases the deduplication even at the same location.
-        timeline = False
-        for line in text.splitlines():
-            if line == "上次看过之后：":
-                timeline = True
-                continue
-            if not timeline:
-                continue
-            if not re.match(r"^\d\d:\d\d\s+",line):
-                timeline = False
-                continue
-            item = DAY_TERMINAL.fullmatch(line)
-            if item and (row := self.recent(item[1],now)) and row[0] in ("pending","unknown"):
-                occurred = clock_at(line[:5],now)
-                if (occurred and (occurred.timestamp() >= row[2] or
-                                  (item[1] in self.view.away and occurred.timestamp()+60 > row[2]))
-                        and re.search(r"还没回你们就分开了|拒绝|没答应",item[2])):
-                    self.save(item[1],"ended",row[1],now)
-        return True
-
-
-def still_bound(plugin, event, turn):
-    current=getattr(plugin,"current_dialogue",None)
-    return ((not current or current() is plugin) and getattr(plugin,"world_action_memory",None) is turn["memory"]
-            and not event.get_extra("dafeiyu_semantic_forgetting") and
-            (binding_scope(plugin.context,event),event.get_extra("dafeiyu_context_epoch")) == turn["memory"].identity)
-
-
-def owner_progress(plugin, event):
-    """Only the current private turn may use its FishWorld observation."""
-    from dafeiyu.initiative.activity_progress import observations
-    turn = event.get_extra(KEY)
-    if not turn or not still_bound(plugin, event, turn):
-        return {}
-    memory = turn["memory"]
-    return {} if memory.lock.locked() else observations(memory, time.time())
-
-
-def begin(plugin,event,source):
-    if (event.get_extra(KEY) or event.get_extra("cron_job") or event.get_extra("cron_payload")
-            or event.get_extra("fishworld_manual_test") or event.get_extra("dafeiyu_semantic_forgetting")):
-        return
-    scope = binding_scope(plugin.context,event)
-    if not scope:
-        return
-    identity = (scope,event.get_extra("dafeiyu_context_epoch"))
-    mem = getattr(plugin,"world_action_memory",None)
-    if mem and mem.identity[0] == scope and mem.identity[1] != identity[1]:
-        if type(mem.identity[1]) is int and type(identity[1]) is int and mem.identity[1] > identity[1]:
-            return
-        plugin.owner_action_control = None
-        event.set_extra(owner_orders.MARK,None)
-    if mem is None or mem.identity != identity:
-        mem = plugin.world_action_memory = ActionMemory(plugin,identity)
-    order = owner_orders.capture(plugin,event,source.get("text"))
-    if not event.get_extra("fishworld_wake_id"):
-        if home_tidy.cancelled(source.get("text"),order):
-            mem.tidy_cancelled+=1
-            mem.recheck_food=False
-            home_tidy.finish_check(mem)
-    signals = recent_activity.genuine_signals(event)
-    now = time.time()
-    mem.experience.signals(signals, now)
-    mem.recent_activity.signals(signals, now)
-    mem.recent_meal.signals(signals, now)
-    if signals:
-        from .world_receipts import ledger_for
-        ledger_for(plugin).meal_signals(plugin.context, event, signals, now)
-    event.set_extra(KEY,dict(memory=mem, revision=mem.revision, wardrobe_start=mem.revision, order=order, tidy_version=mem.tidy_cancelled,
-                             decision_started=now,
-                             human=str(source.get("text") or ""),
-                             previous=str(source.get("previous_text") or ""), auto=bool(event.get_extra("fishworld_wake_id")),
-                             said={}, checked=None))
-    mem.shared.begin(event.get_extra(KEY))
-
-
-def before_read(event, tool, arguments=None):
-    turn = event.get_extra(KEY)
-    if not turn or getattr(tool,"mcp_server_name",None)!="fish-world":
-        return
-    if tool.name=="world_now":
-        turn["revision"] = turn["memory"].revision
-        if arguments is not None:
-            shared_actions.read_now(turn,arguments)
-            # Long polling needs the caller's own cursor. An ordinary read is
-            # still valid without it, and never borrows a heartbeat cursor.
-            if ("wait" in arguments and (arguments.get("after") is None or
-                    isinstance(arguments["after"],str) and not arguments["after"].strip())):
-                arguments.pop("wait")
-                arguments.pop("after",None)
-                world_precheck.mark("world_now","resolved","wait_without_cursor")
-            turn.setdefault("now_reads",{})[id(arguments)]=turn["revision"]
-    elif tool.name=="world_profile" and arguments=={}:
-        turn.setdefault("profile_reads",{})[id(arguments)]=turn["memory"].revision
-
-
-def observe(plugin,event,tool,result,arguments=None):
-    turn = event.get_extra(KEY)
-    if (not turn or getattr(tool,"mcp_server_name",None)!="fish-world" or not still_bound(plugin,event,turn)
-            or is_local(result)):
-        return
-    mem = turn["memory"]
-    # A newer action can supersede an old chat plan even when it failed.
-    # Keep a time and category only. A route preview is not a departure.
-    args = arguments if isinstance(arguments, dict) else {}
-    if raw_text(result).startswith("[E_RATE]"):
-        evidence(mem).observe(tool.name,args,raw_text(result),time.time())
-    if tool.name == "world_do" or (tool.name == "world_go" and args.get("by")):
-        action = str(args.get("id", ""))
-        kind = "move" if tool.name == "world_go" else "activity"
-        if failed(result):
-            kind = "room_full" if action.startswith("stay-") and "住满" in raw_text(result) else "failed"
-        mem.last_world_step = (time.time(), kind)
-        if kind == "activity" and shift_work.OPTION.fullmatch(action):
-            # Only this turn can attach a delivered story to this action.
-            turn["work_result"] = (mem.last_world_step[0], raw_text(result).partition("\n")[0])
-        mem.experience.action(action if tool.name == "world_do" else "", raw_text(result),
-                              failed(result), mem.last_world_step[0])
-    if tool.name=="world_now" and turn.get("now_reads",{}).pop(id(arguments),turn["revision"])==mem.revision:
-        text=raw_text(result)
-        now=time.time()
-        if not failed(result) and mem.see_now(text,now):
-            turn["native_overview"] = (mem.revision,text)
-            owner_orders.finish_cancelled_trip(event, turn, mem.view, now)
-            menu=NativeMenu(text,full=(arguments or {}).get("full") is True)
-            mem.checks.snapshot(text,menu,now)
-            turn["feast_slot"]=event_receipts.invitation(text,now)
-            record_body(turn,menu,mem.view)
-            turn["menu"]=(mem.revision,now,menu,set())
-            turn["carried_dishes"]=(mem.revision,now,menu.carried_counts())
-            if "wash-up" in menu.names.get("洗脸刷牙",{}):
-                mem.view.menu["wash-up"]="洗脸刷牙"
-            mem.recent_activity.signals(recent_activity.genuine_signals(event),now,mem.view)
-            turn["work_view"]=(mem.revision,now,shift_work.WorkView.from_now(text,now))
-        else:
-            turn["native_overview"] = (mem.revision,"")
-            turn.pop("menu",None)
-            turn.pop("carried_dishes",None)
-            turn.pop("work_view",None)
-    elif failed(result):
-        return
-    elif (tool.name=="world_profile" and arguments=={} and
-          turn.get("profile_reads",{}).pop(id(arguments),None)==mem.revision):
-        mem.checks.profile(raw_text(result),time.time())
-        if not turn["auto"]:
-            return
-        entries=inventory(raw_text(result))
-        turn["takeaway_bag"]=(mem.revision,time.monotonic(),takeaway.bag(raw_text(result),time.time()))
-        turn["stock_check"]=(mem.revision,time.monotonic(),entries)
-        turn["shown_stock"]=(mem.revision,set(entries or ()))
-    elif tool.name in ("world_go","world_update") and getattr(tool,"_action_turn",None) is not turn:
-        mem.revision+=1
-        mem.view.footer(raw_text(result),time.time())
-        turn["checked"]=None
+from .action_state import (
+    ActionMemory,
+    CHOSEN,
+    CLAIM,
+    DAY_TERMINAL,
+    FIELDS,
+    HYPOTHETICAL,
+    ID_AT,
+    JOIN,
+    KEY,
+    LOCAL,
+    LODGING,
+    OUTING,
+    PEER,
+    QUESTION,
+    RECENT,
+    RIDE,
+    SINGLE,
+    StatusReads,
+    before_read,
+    begin,
+    failed,
+    inventory,
+    is_local,
+    local_note,
+    observe,
+    owner_progress,
+    record_body,
+    still_bound,
+)
+from .action_wording import (
+    apply_owner_order,
+    companion_wording,
+    crew_wording,
+    formal_question,
+    inspection,
+    order_wording,
+    prepare_companions,
+    prepare_owner_order,
+    private_action_turn,
+    referred,
+    speech_wording,
+    verified_outfit,
+)
 
 
 async def immediate_now(turn,tool,context,/,**args):
@@ -316,7 +92,8 @@ async def immediate_now(turn,tool,context,/,**args):
     waiting=turn.get("resume_on") and cursor and set(args)=={"after"} and version==turn.get("wait_rev")
     if waiting and turn.get("empty_cursor")== (version,cursor):
         return local_note("相同进度的上次查看没有变化，后台还在等通知。可把要做的事写入待办直接结束，或继续做其他事；需核实新现场可直接查看。")
-    result=await tool.call(context,**args)
+    reads=turn.get("status_reads")
+    result=await reads.fetch(tool,context,args) if reads else await tool.call(context,**args)
     if waiting and version==mem.revision:
         raw=raw_text(result).strip()
         if ("\n" not in raw and raw.startswith("—— 现在") and not failed(result)
@@ -431,28 +208,6 @@ async def travel(plugin,event,turn,tool,context,args):
     return result
 
 
-def inventory(raw):
-    """The complete list in one's own default profile, including entries without an ID."""
-    lines=raw.strip().splitlines()
-    if not lines or not re.fullmatch(r"[^#\s]+#\d+",lines[0].strip()):
-        return None
-    fields=[s.removeprefix("东西：").strip() for s in lines if s.startswith("东西：")]
-    if len(fields)!=1 or not any(s.startswith("钱包：") for s in lines) or not FOOTER.fullmatch(lines[-1].strip()):
-        return None
-    field=fields[0]
-    if not field or field.endswith("、") or re.search(r"…|\.\.\.|另有|详见|见下页|等\s*\d+\s*(?:样|项|种)",field):
-        return None
-    if field.rstrip("。") in ("无","没有"):
-        return ()
-    # Parentheses contain storage/use details and may themselves contain separators.
-    entries=re.sub(r"（[^（）]*）", "", field)
-    if "（" in entries or "）" in entries:
-        return None
-    if not re.search(r"\s[a-z][a-z0-9-]*\s+\d+",entries):
-        return None
-    return tuple(part.strip() for part in entries.split("、"))
-
-
 async def completed_stock_note(plugin,event,turn,action,now):
     if not turn["auto"] or not isinstance(action,str):
         return None
@@ -495,16 +250,6 @@ def current_menu(turn, now):
     snapshot = turn.get("menu")
     if snapshot and snapshot[0] == turn["memory"].revision and 0 <= now - snapshot[1] <= 90:
         return snapshot[2]
-
-
-def record_body(turn, menu, view):
-    if not menu.body:
-        return
-    turn["memory"].last_body = menu.body
-    mark = turn.get("order")
-    if (mark and turn["auto"] and mark[1] >= mark[0].stopped.get("meal",-1) and
-            menu.body in ("饿了", "有点饿", "很饿", "肚子饿了") and not owner_orders.active("meal",view)):
-        mark[0].holding.discard("meal")
 
 
 async def read_order_view(plugin, event, turn):
@@ -570,6 +315,71 @@ async def call_once(tool, context, args):
     return result
 
 
+def shift_schedule(event, turn, fish, now):
+    mem = turn["memory"]
+    state = fish.store.data
+    plans = state.get("world_plans",()) if fish.config.get("plan_wakes",False) else ()
+    ctx = event.get_extra("dafeiyu_private_handover") or {}
+    meetings = ()
+    if (ctx.get("binding"),ctx.get("epoch"))==mem.identity:
+        meetings = ctx.get("shift_meetings",())
+    book = getattr(mem,"event_receipts",None)
+    return state,plans,meetings,book.upcoming(now) if book else ()
+
+
+def meal_shift_conflict(event, turn, fish, raw, place, now):
+    if event.get_extra("fishworld_due_p0") or event.get_extra("fishworld_plan_reminders", ([],[]))[0]:
+        return "已有到时的安排。"
+    route = turn["memory"].checks.route
+    if route.seen<=now<route.eta:
+        return "目前仍在赶路，先核实到达情况。"
+    schedule = shift_schedule(event,turn,fish,now)
+    if not schedule[2] and event.get_extra("dafeiyu_confirmed_meetings"):
+        return "已有临近的见面约定。"
+    return shift_work.conflict(raw,place,now,*schedule)
+
+
+def shift_choices(plugin, event, turn, now, *, initial=False):
+    """Only the current autonomous choice sees the comparison. No new tool calls."""
+    mem = turn["memory"]
+    view = mem.view
+    if (not turn.get("track_pay") or event.get_extra(KEY) is not turn or not view.fresh(now) or view.running
+            or event.get_extra("fishworld_manual_wake") or mem.checks.route.seen<=now<mem.checks.route.eta
+            or world_precheck.stopped(turn,event) or not still_bound(plugin,event,turn)):
+        return ""
+    if not initial and not turn.get("show_jobs"):
+        return ""
+    offers = {code:offer for code,(version,origin,seen,offer) in turn.get("job_quotes",{}).items()
+              if version==mem.revision and origin==view.place and 0<=now-seen<=90}
+    raw = current_overview(event,turn)
+    local = shift_work.job_offer(raw)
+    current = turn.get("work_view")
+    if (local and current and current[0]==mem.revision and 0<=now-current[1]<=90
+            and personal_fields(raw).get("你在")==view.place):
+        here = shift_work.job(view.place,"",local,True,vacancy=world_precheck.vacancy(local))
+        if here and (here.unavailable or here.price is not None or not any(o.shop==view.place for o in offers.values())):
+            offers = {code:o for code,o in offers.items() if o.shop!=view.place}
+            offers[""] = here
+    if not offers:
+        return ""
+    fish = fish_for(plugin,event,mem.identity[0])
+    if not fish:
+        return ""
+    schedule = shift_schedule(event,turn,fish,now)
+    note = shift_work.compare(offers.values(),mem.shift_work.earnings,now,schedule)
+    if event.get_extra("fishworld_due_p0") or event.get_extra("fishworld_plan_reminders", ([],[]))[0]:
+        note += "\n已有到时的安排。"
+    if not schedule[2] and event.get_extra("dafeiyu_confirmed_meetings"):
+        note += "\n已有临近的见面约定。"
+    return note
+
+
+def live_progress(plugin, event, turn):
+    activity = world_precheck.live_hint(plugin,event,turn)
+    jobs = shift_choices(plugin,event,turn,time.time())
+    return "\n".join(s for s in (activity,jobs) if s)
+
+
 async def dispatch(plugin, event, turn, tool, context, args):
     """Last check after every awaited lookup, immediately before the native write."""
     mem = turn["memory"]
@@ -620,12 +430,27 @@ async def dispatch(plugin, event, turn, tool, context, args):
             if (not meal or not meal.finished or (meal.action,meal.start)!=(anchored["action"],anchored["start"])
                     or meal.finished > time.time() or not view.snapshot(raw,time.time())
                     or not shift_work.can_start(raw,view,anchored["place"]) or not mem.view.fresh(time.time())
-                    or mem.view.place != view.place or mem.view.running):
+                    or mem.view.place != view.place or mem.view.running
+                    or mem.checks.route.seen<=time.time()<mem.checks.route.eta):
                 return local_note("饭后这班还没核实可以开始，先看吃完的回执、现在的身体和招工情况。")
             if getattr(tool.mcp_client,"session",None) is None:
                 return local_note("暂时连不上鱼世界，这次还没申请开班。")
-            if not await fish.change_meal_shift(event,row,reserve=True):
+            if turn["auto"] and (note:=meal_shift_conflict(event,turn,fish,raw,view.place,time.time())):
+                if planned or not world_attempts.new_plan(turn.get("new_intent")):
+                    event.set_extra("fishworld_shift_choice",row["id"])
+                    return local_note(note+"未自动开班。可以改期，若另有安排仍决定现在上班，可用 repeat_for 说明。")
+            revision = mem.revision
+            if not await fish.change_meal_shift(event,row,reserve=True,remaining=shift_work.remaining(raw)):
                 return local_note("饭后安排已经更新。")
+            reserved = fish.current_intention(event)
+            if (not still_bound(plugin,event,turn) or not reserved or reserved["id"]!=row["id"]
+                    or not reserved.get("attempted")):
+                return local_note("饭后安排或现场已更新，未提交开班。")
+            if (revision!=mem.revision or not mem.view.fresh(time.time()) or world_precheck.stopped(turn,event)
+                    or planned and (not fish._heartbeat_running(event,event.get_extra("fishworld_heartbeat_snapshot"))
+                                    or meal_shift_conflict(event,turn,fish,raw,view.place,time.time()))):
+                await fish.change_meal_shift(event,reserved,rejected=True)
+                return local_note("安排有变化，未自动开班。")
             turn["shift_attempted"] = True
             if "request_id" in tool.parameters.get("properties",{}):
                 args["request_id"] = "shift-" + shift_work.signature(row["id"],event.message_obj.message_id)[:36]
@@ -634,7 +459,7 @@ async def dispatch(plugin, event, turn, tool, context, args):
             except Exception:
                 return local_note("开班请求的结果还没核实，先看看鱼世界有没有在上班。")
             current = fish.current_intention(event)
-            if current and current["id"] == row["id"]:
+            if current == reserved and still_bound(plugin,event,turn):
                 raw = raw_text(reply)
                 if shift_work.started(raw) and not failed(reply):
                     await fish.change_meal_shift(event,current)
@@ -1006,8 +831,8 @@ async def execute(plugin,event,turn,tool,context,pack_revision=None,/,**args):
             step=mem.recent_activity.finished(now)
             again=bool(step and action==step.action and turn["auto"] and
                        (not mem.view.fresh(now) or step.in_place(mem.view.place)))
-            repeat=recent_activity.repeat_source(event,step) if again and repeat_for.strip() else ""
-            if again and (not repeat or repeat in str(step.repeated).split()):
+            repeat=recent_activity.repeat_source(event,step) if again and world_attempts.new_plan(repeat_for) else ""
+            if again and not repeat:
                 info=mem.recent_activity.summary(now)
                 plugin.review_stats["world_finished_step_reused"]+=1
                 return local_note(f'{info["完成时间"]} 已在{step.place}办完「{step.label}」。可以接着做原计划的下一步，或先歇会儿。')
@@ -1267,6 +1092,10 @@ def attach(plugin,event,req):
                if isinstance(t:=fish_tool(req.func_tool,name),MCPTool)]
     if isinstance(view_tool:=fish_tool(req.func_tool,"world_now"),MCPTool):
         originals.append(view_tool)
+        if (not turn.get('auto') and event.unified_msg_origin==OWNER_ORIGIN and private_message(event)
+                and reply_diag.reply_enabled(2)):
+            turn['status_reads']=StatusReads(plugin,event,turn)
+            req._dafeiyu_new_read_batch=turn['status_reads'].reset
     if not originals:
         return
     # Internal route previews run under the action lock. Keep the original
@@ -1353,7 +1182,7 @@ def attach(plugin,event,req):
     turn["tools"]=req.func_tool
     mem=turn["memory"]
     now=time.time()
-    req._dafeiyu_world_progress=partial(world_precheck.live_hint,plugin,event,turn)
+    req._dafeiyu_world_progress=partial(live_progress,plugin,event,turn)
     req._dafeiyu_city_inference=bool(turn["auto"] and event.get_extra("fishworld_heartbeat_snapshot")
                                      and not event.get_extra("fishworld_manual_wake"))
     if (not turn["auto"] and re.search(r"喝|茶|咖啡|饮料|口味|尝|什么味|苦不苦|甜不甜",turn["human"])
@@ -1387,6 +1216,8 @@ def attach(plugin,event,req):
         if event.get_extra("fishworld_idle_turn"):packet["本轮"]="空闲"
         menu=current_menu(turn,now)
         packet.update(world_precheck.decision_hints(event,turn,menu,fish,now))
+        if choices:=shift_choices(plugin,event,turn,now,initial=True):
+            packet["打零工"]=choices
         if door:=peer_plans.doorstep(mem,current_overview(event,turn),now):
             packet["做客与按铃"]=door
         if menu and menu.body in owner_orders.FULL:
@@ -1428,7 +1259,7 @@ async def resume_shift(plugin,event,req):
     row = fish.current_intention(event)
     anchor = shift_work.meal_anchor(row)
     step = mem.recent_meal.step
-    if not anchor:
+    if not anchor or mem.lock.locked():
         return
     raw = current_overview(event,turn)
     view = ActivityView()
@@ -1442,11 +1273,28 @@ async def resume_shift(plugin,event,req):
     if interrupted or view.place!=anchor["place"] or step and step.start>anchor["start"]:
         await fish.change_meal_shift(event,row)
         return
-    if (row.get("attempted") or not step or not step.finished or step.finished>now or
+    if row.get("attempted"):
+        status = shift_work.recheck(row,raw,view,now,signals)
+        if status:
+            # Retire this automatic continuation only. A later idle view does not
+            # prove rejection, so never resubmit the original request.
+            if not await fish.change_meal_shift(event,row):
+                return
+            turn["shift_attempted"] = True
+            note = {"running":"现状已确认在岗，无需重新开班。",
+                    "done":"已核对这班的下班回执，无需重新开班。",
+                    "idle":"后续现场未见在岗，今天可上班次数未变。原请求没有回执，已停止自动开班，之后可自行重新安排。"}[status]
+        else:
+            note = "上班请求仍未核实，没有重复提交。"
+        add_packet(req,"WORLD_FOLLOWUP",{"饭后安排":note})
+        return
+    if (not step or not step.finished or step.finished>now or
             (step.action,step.start,step.place)!=(anchor["action"],anchor["start"],anchor["place"])
             or not shift_work.can_start(raw,view,step.place)):
         return
-    if event.get_extra("fishworld_due_p0") or event.get_extra("fishworld_plan_reminders", ([],[]))[0]:
+    if note:=meal_shift_conflict(event,turn,fish,raw,step.place,now):
+        event.set_extra("fishworld_shift_choice",row["id"])
+        add_packet(req,"WORLD_FOLLOWUP",{"饭后安排":note+"没有自动开班，是否改期、先赶路或放下由你决定。"})
         return
     tool = fish_tool(req.func_tool,"world_do")
     if not tool or getattr(tool,"_action_turn",None) is not turn:
@@ -1466,372 +1314,3 @@ async def resume_shift(plugin,event,req):
     add_packet(req,"WORLD_FOLLOWUP",{"饭后安排的执行结果":raw_text(result).partition("\n")[0][:300]})
 
 
-def formal_question(human, previous=""):
-    if (not QUESTION.search(human) or HYPOTHETICAL.search(human)
-            or re.search(r"帮我|替我|去问|去邀|发一个|发个|能不能|要不要|要和|你应该|记得|你先",human)):
-        return False
-    return bool(JOIN.search(human) or (JOIN.search(previous) and re.search(r"[她他]答应[了没]|接受了[吗没]|同意了[吗没]",human)))
-
-
-def verified_outfit(plugin,event,text):
-    turn=event.get_extra(KEY)
-    if not turn or not still_bound(plugin,event,turn) or not isinstance(text,str):
-        return text
-    wardrobe=turn["memory"].wardrobe
-    since=turn.get("wardrobe_start",0)
-    if not any(row.rev>since for row in wardrobe.changes.values()):
-        return text
-    parts=re.split(r"([。！!?？\n])",text)
-    for i in range(0,len(parts),2):
-        if "⟦" in parts[i]:continue
-        result=wardrobe.contradiction(parts[i],since,time.time())
-        if result:
-            name,worn=result
-            parts[i]=fact("配饰",name+("仍戴着" if worn else "已摘下"),name,"戴" if worn else "摘下")
-    return "".join(parts)
-
-
-def inspection(event):
-    turn=event.get_extra(KEY)
-    return bool(turn and not turn["auto"] and (turn.get("managed") or turn.get("companion") or turn.get("speech_receipts")
-                or formal_question(turn["human"],turn["previous"])))
-
-
-def private_action_turn(plugin, event, tool):
-    if getattr(tool, "mcp_server_name", None) != "fish-world" or tool.name not in ("world_say", "world_go"):
-        return None
-    turn = event.get_extra(KEY)
-    if turn and not turn["auto"] and still_bound(plugin, event, turn):
-        return turn
-    return None
-
-
-def speech_wording(plugin, event, text):
-    turn = event.get_extra(KEY)
-    if (not turn or turn["auto"] or not (turn.get("speech_receipts") or turn.get("speech_check_movement"))
-            or not still_bound(plugin, event, turn)):
-        return text
-    fish = plugin.context.get_registered_star("astrbot_plugin_fishworld").star_cls
-    return speech_receipt.wording(turn, text, fish.store.data.get("talk_at") or {})
-
-
-async def prepare_companions(plugin,event,req):
-    turn=event.get_extra(KEY)
-    if not turn or turn["auto"] or not still_bound(plugin,event,turn):
-        return
-    fish=plugin.context.get_registered_star("astrbot_plugin_fishworld").star_cls
-    contacts=set(fish.store.data.get("talk_at") or {})
-    history=event.get_extra("jingjing_actual_chat",[]) or []
-    now=time.time()
-    mode=companion_scene.related_intent(turn["human"],turn["previous"],history,contacts,now)
-    if not mode or turn.get("companion"):
-        return
-    from . import fact_check
-    from .route_receipts import ROUTE
-    from .world_activity import FLOW
-    from .world_outing import read_world
-    mem=turn["memory"]
-    revision=mem.revision
-    scope=mem.identity[0]
-    scene=None
-    if mem.scene and mem.scene[0]==revision and mem.scene[1] and -5<=now-mem.scene[1]["at"]<=90:
-        scene=mem.scene[1]
-    view=None
-    for key in (fact_check.KEY,ROUTE,FLOW):
-        holder=event.get_extra(key) or {}
-        candidate=holder.get("view")
-        if (holder.get("scope")==scope and fresh(candidate,now)
-                and (mode not in ("escort","proximity") or "crew" in candidate and "activities" in candidate)):
-            view=candidate
-            break
-    if not view and mode in ("status","escort","proximity"):
-        candidate=await current_view(plugin,event,turn)
-        if fresh(candidate,time.time()):
-            view=candidate
-    if not still_bound(plugin,event,turn) or mem.revision!=revision:
-        return
-    def labels_for_scene():
-        labels=contacts | set((scene or {}).get("nearby",{})) | set((view or {}).get("crew") or [])
-        for task in (view or {}).get("activities",[]):
-            labels.update(task.get("with") or [])
-        return {n for n in labels if isinstance(n,str) and companion_scene.LABEL.fullmatch(n)}
-    labels=labels_for_scene()
-    target=companion_scene.subject(turn["human"],turn["previous"],history,labels,now)
-    plural=bool(re.search("你们|你俩|你两个",turn["human"]))
-    covered=view and (view.get("kind")=="trip" or plural and not target and companion_scene.known_joint(view)
-                      or target and (target in (view.get("crew") or [])
-                      or any(target in (a.get("with") or []) for a in view.get("activities",[]))))
-    if not scene and not covered and (target or mode not in ("escort","proximity")):
-        raw=await read_world(dict(tools=req.func_tool,context=plugin.context,event=event,scope=scope),"world_now",{})
-        if not still_bound(plugin,event,turn) or mem.revision!=revision:
-            return
-        scene=companion_scene.parse_scene(raw,time.time())
-        if scene:
-            mem.scene=(revision,scene)
-            labels=labels_for_scene()
-            target=companion_scene.subject(turn["human"],turn["previous"],history,labels,time.time())
-    if view and scene and view.get("text","").removeprefix("在")!=scene["place"].removeprefix("在"):
-        scene=None
-    single_peer=""
-    if mode in companion_scene.NEW_MODES and not target:
-        single_peer=companion_scene.single_escort_peer(turn["human"],turn["previous"],history,labels,now,view,mode)
-    quote=None
-    if mode=="escort":
-        from .handovers import recent_escort_quote
-        peer=target or single_peer
-        if peer:
-            quote=await recent_escort_quote(plugin,event,req.func_tool,peer)
-            if not still_bound(plugin,event,turn) or mem.revision!=revision:
-                return
-            if quote:
-                target=peer
-    data=companion_scene.packet(view,scene,target,plural=plural,mode=mode)
-    if not target and not single_peer:
-        data.pop("当前唯一同行的鱼友",None)
-    if quote:
-        data["近期送返原话"]=quote
-    turn["companion"]=dict(mode=mode,data=data,revision=revision,scene=scene,prepared=time.time())
-    add_packet(req,"WORLD_CONTINUITY",data)
-
-
-def companion_wording(plugin,event,text):
-    turn=event.get_extra(KEY)
-    record=turn.get("companion") if turn else None
-    if not record or not still_bound(plugin,event,turn):
-        return text
-    if record["revision"]!=turn["memory"].revision:
-        # A native action may have changed the scene after the prompt. Its own
-        # post-action receipt is authoritative; never reinsert the old scene.
-        return text
-    data=record["data"]
-    now=time.time()
-    if now-record["prepared"]>90 or record["scene"] and now-record["scene"]["at"]>90:
-        data=companion_scene.packet(None,None,data.get("正在聊的鱼友",""),mode=record["mode"])
-    current=turn["memory"].scene
-    if current and current[0]==record["revision"] and current[1]:
-        scene=current[1]
-        if scene is not record["scene"] and -5<=now-scene["at"]<=90:
-            # A tool read during this turn can supersede the earlier overview.
-            data=companion_scene.packet(None,scene,data.get("正在聊的鱼友",""),mode=record["mode"])
-    return companion_scene.wording(record["mode"],text,data)
-
-
-def referred(text, labels):
-    numbers=set(ID_AT.findall(text))
-    named={label.split("#")[0] for label in labels if PEER.fullmatch(label) and label.split("#")[0] in text}
-    named={n for n in named if not any(n!=other and n in other for other in named)}
-    ids={PEER.fullmatch(n)[1] for n in labels if PEER.fullmatch(n) and n.split("#")[0] in named}
-    return (ids & numbers if ids and numbers else ids or numbers), bool(ids or numbers)
-
-
-async def crew_wording(plugin,event,text):
-    """Check a claim about formal membership independently of conversational assent."""
-    turn=event.get_extra(KEY)
-    if not text or not turn or event.get_extra("dafeiyu_semantic_forgetting"):
-        return None
-    human=turn["human"] if not turn["auto"] else ""
-    direct=formal_question(human,turn["previous"])
-    def claims(s):
-        return not (HYPOTHETICAL.search(s) or re.search(r"打算|准备|希望|要不要|[？?]|你说[“「]",s)) and (CLAIM.search(s) or
-            (turn["said"] and re.search(r"(?:他|她|对方)(?:已经)?(?:答应|接受)了",s)))
-    parts=re.findall(r"[^。！？!?\n]+[。！？!?\n]*|[。！？!?\n]+",text)
-    if not direct and not any(claims(s) for s in parts):
-        return None
-    if not still_bound(plugin,event,turn):
-        return fact("结伴","会话已变更，无法核实",mode="未核实")
-    view=await current_view(plugin,event,turn)
-    if not still_bound(plugin,event,turn):
-        return fact("结伴","核实期间会话已变更",mode="未核实")
-    crew=crew_ids(view)
-    fish=plugin.context.get_registered_star("astrbot_plugin_fishworld").star_cls
-    labels=set(fish.store.data.get("talk_at") or {}) | set((view or {}).get("crew",[]))
-    def answer(subject):
-        ids, explicit=referred(subject,labels)
-        if not explicit and re.search(r"她|他|你们|我们|我俩|你俩",subject):
-            ids,_=referred(turn["previous"],labels)
-        if not ids and not explicit and len(turn["said"])==1:
-            ids=set(turn["said"])
-        if not ids and not explicit and direct and formal_question(human,turn["previous"]):
-            # With no named referent report only current membership.
-            if crew is not None:
-                names=[n.rpartition("#")[0] for n in view["crew"]]
-                return (fact("结伴","当前同队 "+"、".join(names),*names,mode="已确认")
-                        if names else fact("结伴","现在没有同队鱼友",mode="未完成"))
-        if len(ids)!=1:
-            return fact("结伴邀请","缺少可区分的鱼友线索",mode="待澄清")
-        peer=next(iter(ids))
-        label=next((n.rpartition("#")[0] for n in labels if n.endswith("#"+peer)),"这位鱼友")
-        row=turn["memory"].recent(peer,time.time())
-        phase=row[0] if row else turn["said"].get(peer)
-        if crew is not None and peer in crew:
-            return fact("结伴",label+" 当前已经结伴，同一支队",label,mode="已确认")
-        if phase=="pending":
-            detail="已发正式邀请，当前同行名单没有对方" if crew is not None else "已发正式邀请，是否结伴未核实"
-        elif phase=="ended":
-            return fact("结伴邀请",label+" 此前的邀请已经结束",label,"结束",mode="已确认")
-        elif phase=="joined":
-            detail="曾经结伴，现在不在同一队" if crew is not None else "当时在同一队，当前状态不明"
-        elif phase=="left":
-            detail="听澜先出发，那一趟没有同行证据"
-        elif phase=="unknown":
-            detail="正式邀请无回执，送达情况未知"
-        elif phase=="unsent":
-            return fact("结伴邀请",label+" 正式邀请发送失败",label,mode="未完成")
-        elif phase=="talk":
-            return fact("结伴邀请",label+" 只有口头提议，没发正式邀请",label,mode="未完成")
-        else:
-            detail="当前同行名单里没有此人，邀请是否接受未知" if crew is not None else "结伴状态未知"
-        return fact("结伴",label+" "+detail,label,mode="部分" if phase in ("joined","pending") else "未核实")
-    if direct:
-        return answer(human)
-    return "".join(answer(s) if claims(s) else s for s in parts)
-
-
-async def order_wording(plugin,event,text):
-    turn = event.get_extra(KEY)
-    if not turn or not turn.get("order") or turn["auto"] and not text:
-        return text
-    if not still_bound(plugin,event,turn):
-        return fact("托办事项","会话已变化，结果不明",mode="未核实") if turn.get("managed") else text
-    if turn.get("managed"):
-        return turn["managed"]["answer"]
-    stale = owner_orders.cancelled_draft(turn,text)
-    if stale:
-        return stale
-    mark = turn["order"]
-    for kind, pattern in owner_orders.STOP_CLAIM.items():
-        if kind in mark[0].holding and pattern.search(text or "") and not turn["auto"]:
-            async with turn["memory"].lock:
-                _, view, _ = await read_order_view(plugin,event,turn)
-            return owner_orders.stop_answer(kind,view)
-    return text
-
-
-async def prepare_owner_order(plugin, event, req):
-    """Only an explicit bound private instruction may initiate this work."""
-    turn = event.get_extra(KEY)
-    if (not turn or turn["auto"] or not turn.get("order") or turn.get("managed")
-            or not still_bound(plugin,event,turn)):
-        return
-    mem = turn["memory"]
-    control, seq, stop = turn["order"]
-    if control.scope != mem.identity[0]:
-        return
-    mid = str(getattr(getattr(event,"message_obj",None),"message_id","") or "")
-    if mid and mid in mem.order_replies:
-        turn["managed"] = {"answer": mem.order_replies[mid]}
-        return
-    last = mem.last_locker_result
-    contexts = getattr(req,"contexts",[]) or []
-    if last and re.fullmatch(r"(?:怎么样|好了没|放好了?吗|放完了吗|都收好了吗)[？?。！! ]*",turn["human"].strip()):
-        from .prompt_cache import previous_reply
-        if (0 <= time.time()-last[0] <= 900 and contexts and isinstance(contexts[-1],dict)
-                and (last[2] if len(last)>2 else last[1]) in previous_reply(contexts[-1])):
-            turn["managed"] = {"answer": last[1]}
-            return
-    offer = mem.locker_offer
-    options = offer[2:] if offer and offer[0]+1 == seq and 0 <= time.time()-offer[1] <= 900 else None
-    clock = event.get_extra("dafeiyu_clock_snapshot")
-    age = (clock[1][0].get("听澜上条消息",{}).get("距本条分钟") or 0) if clock and clock[1] else 0
-    intent = None if stop else locker.request(turn["human"],contexts,options,age)
-    if not stop and intent is None:
-        return
-    # An unrelated answer to our offer must stay an ordinary conversation turn.
-    if intent and intent[0] == "names" and not any(i.name in intent[1] or i.code in intent[1] for i in options[0]):
-        return
-    async with mem.owner_order_lock:
-        if not still_bound(plugin,event,turn) or turn.get("managed"):
-            return
-        if mid and mid in mem.order_replies:
-            turn["managed"] = {"answer": mem.order_replies[mid]}
-            return
-        await apply_owner_order(plugin,event,req,turn,mid,intent)
-
-
-async def apply_owner_order(plugin,event,req,turn,mid,intent):
-    from astrbot.core.agent.run_context import ContextWrapper
-    from types import SimpleNamespace
-    mem = turn["memory"]
-    control, seq, stop = turn["order"]
-    fallback = owner_orders.stop_answer(stop,None) if stop else fact("储物柜","随身清单未核实，未收纳",mode="未完成")
-    managed = turn["managed"] = {"answer": fallback}
-    tool = fish_tool(req.func_tool, "world_do")
-    ctx = ContextWrapper(context=SimpleNamespace(event=event), tool_call_timeout=6)
-    async with mem.lock:
-        raw, view, menu = await read_order_view(plugin,event,turn)
-        revision = mem.revision
-    if not view or not still_bound(plugin,event,turn):
-        return
-
-    async def perform(action, rev, **extra):
-        if not tool or getattr(tool,"_action_turn",None) is not turn:
-            return ""
-        managed.update(context=ctx,action=action,rev=rev)
-        arguments = dict(id=action,**extra)
-        if mid and "request_id" in tool.parameters.get("properties",{}):
-            key = repr((mem.scope_id,mid,action,extra.get("count"))).encode()
-            arguments["request_id"] = "owner-" + hashlib.sha256(key).hexdigest()[:36]
-        try:
-            tool_started(event)
-            reply = await tool.call(ctx,**arguments)
-        except Exception:
-            # A lost receipt may follow a successful write. Let the next request read stock afresh.
-            return ""
-        if not still_bound(plugin,event,turn) or is_local(reply) or failed(reply):
-            return ""
-        collect = getattr(plugin,"collect_tool_evidence",None)
-        if collect:
-            await collect(event,tool,arguments,reply)
-        return raw_text(reply)
-
-    if stop:
-        answer = owner_orders.stop_answer(stop,view)
-        choices = {code for label in owner_orders.CANCEL_LABELS[stop] for code, reason in menu.names.get(label, {}).items()
-                   if not reason and owner_orders.CANCEL_CODE.fullmatch(code) and code in menu.cancel_actions}
-        if len(choices) == 1 and owner_orders.active(stop,view):
-            receipt = await perform(next(iter(choices)),revision)
-            if receipt:
-                async with mem.lock:
-                    _, latest, _ = await read_order_view(plugin,event,turn)
-                if latest:
-                    answer = owner_orders.stop_answer(stop,latest,confirmed=not owner_orders.active(stop,latest))
-    else:
-        carried = locker.inventory(raw,view.place)
-        if carried is None:
-            managed["answer"] = fact("储物柜","随身或柜内清单不完整，未收纳",mode="未完成")
-            return
-        items, note = locker.selection(intent,carried)
-        if items is None:
-            candidates = tuple(carried.values())
-            if candidates:
-                names=[i.name for i in candidates]
-                scope="需指定物品" if note else "待确认是否全部存入储物柜"
-                answer=fact("储物柜","随身清单 "+"、".join(names)+"；"+scope,*names,mode="待澄清")
-                if control.sequence == seq:
-                    mem.locker_offer = (seq,time.time(),candidates,answer,not note)
-            else:
-                answer = fact("储物柜","需要明确要放的物品",mode="待澄清")
-        elif not items:
-            answer = note or fact("储物柜","未查到仍随身携带的指定物品，未重复存放",mode="未完成")
-        else:
-            moved = []
-            for item in items:
-                receipt = await perform("leave-"+item.code,revision,count=item.count)
-                if not locker.receipt(receipt,item):
-                    break
-                moved.append(item)
-                revision += 1
-            saved=[f"{i.count}{i.unit}{i.name}" for i in moved]
-            answer=fact("储物柜已存入","、".join(saved),*saved,mode="已确认") if saved else ""
-            if len(moved) != len(items):
-                remaining=[i.name for i in items[len(moved):]]
-                answer+=fact("储物柜","、".join(remaining)+" 存放未确认",*remaining,mode="未核实")
-            if still_bound(plugin,event,turn):
-                mem.last_locker_result = (time.time(),answer)
-    if still_bound(plugin,event,turn):
-        managed["answer"] = answer
-        if mid:
-            mem.order_replies[mid] = answer
-            if len(mem.order_replies) > 32:
-                del mem.order_replies[next(iter(mem.order_replies))]
-        add_packet(req,"WORLD_CONTINUITY",{"本人刚交代的事":plain(answer)})

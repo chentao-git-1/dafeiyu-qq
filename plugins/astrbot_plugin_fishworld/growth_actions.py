@@ -4,11 +4,15 @@ import json
 import re
 
 from dafeiyu.dialogue.growth import ATTEMPTS, OUTCOMES, WORLD_ACTIONS
+from dafeiyu.world import exercise_receipts as exercise
+from dafeiyu.world import fishing_receipts as fishing
+from dafeiyu.world import meal_receipts
 from .core import day_at
 
 
 ACTIVITIES = {
     "看书":"reading", "阅读":"reading", "自习":"study", "洗碗":"housework", "做运动":"exercise",
+    "游泳":"exercise", "跑步":"exercise",
     "在瑜伽垫上做瑜伽":"yoga", "瑜伽":"yoga", "做瑜伽":"yoga", "拉伸":"exercise",
     "钓鱼":"fishing", "打零工":"shift", "上班":"shift", "打工":"shift", "做饭":"cooking",
     "浇水":"garden", "施肥":"garden", "除草":"garden", "捉虫":"garden", "播种":"planting", "收获":"harvest",
@@ -82,10 +86,21 @@ def classify(kind,text):
                 return "visit"
         return None
     if kind!="done":return None
+    # The daily ledger retains only a tag and timestamp. Reject contradictory
+    # or prospective results before they can become a completed milestone.
+    if re.match(r"(?:做饭[：:]\s*)?(?:你)?做好了[：:]",text) and meal_receipts.DISPUTED_COOK.search(text):
+        return None
+    if re.match(r"下班了[：:]",text) and re.search(
+            r"[：:，,。；;（(]\s*(?:预计|计划|假如|如果|尚未|未能?完成|没[能有]?完成|(?:操作)?失败|已取消|已回滚)",text):
+        return None
     if re.fullmatch(r"下班了[：:]在[^：:\n]{1,35}(?:打零工|上了一班)(?:[（(，,。 ].*)?",text):
         return "shift"
     if re.fullmatch(r"做好了[：:]\s*[^，。；：:]{1,48}(?:[，。；].*)?",text):
         return "cooking"
+    if text.startswith(exercise.SPORTS):
+        result=exercise.outcome(text)
+        if not result:return None
+        return "exercise" if result[1]=="done" else "exercise:"+result[1]
     if re.fullmatch(r"你(?:决定|主动)(?:放弃|取消)了?(.{1,72})",text):
         label=re.sub(r"^你(?:决定|主动)(?:放弃|取消)了?","",text)
         k=_kind(label)
@@ -95,6 +110,7 @@ def classify(kind,text):
         if not k:return None
         if m[2] in ("失败了","没成功"):return k+":failed"
         if m[2] not in ("完成了","结束了"):return k+":interrupted"
+        if k in ("garden","planting") and m[2]!="完成了":return None
         # Merely finishing a cast does not prove a catch or a purchase.
         return None if k in ("fishing","purchase","harvest","meeting","visit","help") else k
     parts=re.split("[：:]",text,1)
@@ -102,34 +118,74 @@ def classify(kind,text):
     label,body=parts[0],parts[1].strip()
     k=_kind(label)
     if not k or not body or re.search(r"^(?:预计|将要|你准备|你开始|正在|打算|可以|别的鱼|朋友说)",body):return None
+    if k in ("reading","study","yoga","exercise","cooking","shift"):
+        if re.match(r"(?:你)?(?:计划|打算|预计|准备|如果|假如|假设|要是|可能|想要|未开始|尚未|明天|下次)",body):return None
+        if body in ("失败","未成功","未能完成","没完成"):return k+":failed"
+        if body in ("中断","中断了","被打断了"):return k+":interrupted"
     if re.match(r"(?:你)?(?:主动放弃|主动取消|决定放弃|决定不再继续)",body):return k+":abandoned"
+    if label in FIELD_VERBS and garden_action(body,label=label):return k
     if re.search(r"没做完就停了|还没等到鱼咬钩就收回了竿|提前收竿|被打断|中途停|提前结束",body):
         return k+":interrupted"
     if re.search(r"失败了|没成功|没有成功|没能完成|没能做成|未完成|没做完|没有完成|没能收获",body):
         return k+":failed"
     if k=="fishing":
-        if re.search(r"什么也没有|钩上空空|没(?:有)?钓到|鱼跑了|脱钩|空手|断线",body):return "fishing:failed"
-        return k if re.search(r"钓上来[一两三四五六七八九十\d]+条|钓到(?:了)?[一两三四五六七八九十\d]+条|得到\s*[1-9]\d*\s*条",body) else None
+        if fishing.UNCONFIRMED.search(body):return None
+        if fishing.EMPTY.search(body) or fishing.bycatch(text):return "fishing:failed"
+        return k if fishing.caught(body) else None
     if re.search(r"没(?:有|能|洗|吃|写|做|读|种|收)|无法|还没|尚未|取消了",body):return None
     if k=="meal" and label.endswith(("套餐","早餐","午餐","晚餐")):
         return k if re.search(r"吃完了|吃好了|吃光了|吃饱了|用完了|吃了个精光",body) else None
     # A signed completion can include a short sensory description, with
     # no literal '结束了'. No part of that prose is stored in growth.
-    if k in ("reading","study","yoga","exercise","foot_soak","walk","journal","tea","hygiene","cleaning","meal"):
+    if k in ("reading","study","yoga","foot_soak","walk","journal","tea","hygiene","cleaning","meal"):
         return k
     patterns={"housework":"洗干净了|洗好了|洗完了","laundry":"洗好了|洗完了|晾在",
-              "cooking":"做好了|做完了","garden":"浇了水|施了|拔掉了|捉了|除掉了",
-              "planting":"种下了|播下了","harvest":"收获了|得到了","meeting":"碰头了|会合了|见到了",
+              "cooking":"做好了|做完了","meeting":"碰头了|会合了|见到了",
               "purchase":"买到了|买了","help":"帮到了|帮忙完成了","game":"下完了|赢了|输了|和棋"}
     return k if k in patterns and re.search(patterns[k],body) else None
 
 
-def garden_action(body):
-    if re.match(r"^你(?:给|在|把|从)",body):
-        if re.search(r"号?畦.{0,35}(?:浇了水|施了|除掉了|捉了|拔掉了)",body):return "garden"
-        if re.search(r"号?畦.{0,28}种下了",body):return "planting"
-        if re.search(r"号?畦.{0,35}(?:收获了|收了|摘了)",body):return "harvest"
-    return None
+FIELD_VERBS={"浇水":"water","除草":"weed","捉虫":"bug","施肥":"fert","播种":"sow","收获":"pick"}
+FIELD_PREFIX=re.compile(r"你?[给在把从]?第?(?P<plot>[1-9]\d*)(?P<unit>号畦|畦地|畦)")
+FIELD_RESULTS={
+    "water":r"浇[好完]?了水",
+    "weed":r"(?:拔掉了|除掉了|清除了)\S{0,8}杂草|的杂草拔掉了",
+    "bug":r"捉了\S{0,10}虫",
+    "fert":r"施了\S{0,10}肥",
+    "sow":r"(?:种下了|播下了)[\u3400-\u9fff·]{1,28}",
+    "pick":r"(?:收获了|采收了|摘了|收了)(?:[1-9]\d*)?[\u3400-\u9fff·]{1,28}(?:[×x*][1-9]\d*|[1-9]\d*[棵颗根斤件个把])?",
+}
+
+
+def garden_action(body,code=None,*,label=None):
+    """Only the current result proves an activity. Later clauses can describe unripe remainders."""
+    if len(body)>320 or PRIVATE_MARKS.search(body):return None
+    first,*details=re.split(r"[，,。！；;（(]",body.replace(" ",""))
+    field=FIELD_PREFIX.match(first)
+    if not label and (not field or not first.startswith(("你给","你在","你从","你把"))):return None
+    result=first[field.end():] if field else first.removeprefix("你")
+    result=re.sub(r"^(?:这次|本次)?(?:已经|已)?(?:只|部分)?","",result)
+    if label=="收获" and re.match(r"得到了[1-9]\d*[棵颗根把]",result):
+        result="收获了"+result.removeprefix("得到了")
+    if re.search(r"没|未|失败|无法|上次|之前|预计|取消|预览|零|(?<!\d)0|经验|金币|贝壳",result):return None
+    verb=next((v for v,p in FIELD_RESULTS.items() if re.fullmatch(p,result)),None)
+    if not verb or label and FIELD_VERBS.get(label)!=verb:return None
+    if field and field["unit"]=="畦地" and verb in ("sow","fert","pick"):return None
+    for part in details:
+        if part.startswith(("剩","还剩","余下","其余","另外","其他","其它")):continue
+        other=FIELD_PREFIX.match(part)
+        if field and other and field["plot"]!=other["plot"]:continue
+        if re.search(r"上次|预览|失败|未完成|没成功|被打断|取消|回滚",part):return None
+        if verb=="pick" and re.search(r"没[有能]?收|(?:未|没)成?熟|^(?:共|实际|本次)?[0零](?!\d)",part):return None
+        if verb=="water" and re.search(r"没[有能]?浇|未浇",part):return None
+    if code is not None:
+        plot=field["plot"]
+        if verb=="sow":
+            if not re.fullmatch(rf"(?:sow-{plot}|seed)-[a-z][a-z0-9-]*",code):return None
+        elif verb in ("pick","fert"):
+            if code!=f"{verb}-{plot}":return None
+        elif code!=verb:return None
+    return {"sow":"planting","pick":"harvest"}.get(verb,"garden")
 
 
 def historical_action(text):
@@ -261,7 +317,7 @@ def receipt_action(tool,args,raw):
             r"^你在[\u3400-\u9fffA-Za-z0-9·（）() -]{1,38}卖出?了\s*(?:[1-9]\d*|[一两三四五六七八九十]+)"
             r"[^，。#@<>：:]{1,42}[，,]\s*(?:共)?(?:得到|获得|收到|卖得)\s*[1-9]\d*\s*贝",body)):
         return "sale"
-    if action:=garden_action(body):return action
+    if action:=garden_action(body,code):return action
     if code.startswith("help-") and re.match(r"^你(?:帮|协助).{1,32}(?:完成了|办好了)",body):return "help"
     if re.match(r"^你(?:自己|主动|决定)(?:放弃|取消)了?",body):
         return classify("done",body.replace("你自己","你主动",1))

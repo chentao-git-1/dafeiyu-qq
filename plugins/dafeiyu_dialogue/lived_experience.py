@@ -36,7 +36,7 @@ async def _timeline(context, tools, day):
 
 async def for_draft(context, fish, memory, current, clock, cutoff, subject, *,
                     view=None, tools=None, question_at=None, native=False, automatic=False,
-                    root=None, signals=()):
+                    root=None, signals=(), growth_rows=None):
     """A failed read leaves the original model choice available."""
     if not current():
         return {}
@@ -45,6 +45,8 @@ async def for_draft(context, fish, memory, current, clock, cutoff, subject, *,
         return {}
     journal = getattr(memory, "experience", None) or life.Experience()
     interests = life.topics(subject)
+    # Previous words can explain a follow-up, but must not replay an old milestone request.
+    kind = "" if automatic else life.recall_kind(subject.partition("\n")[0])
     revision = getattr(memory, "revision", None)
     today = datetime.fromtimestamp(now, SHANGHAI)
     midnight = today.replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
@@ -73,6 +75,8 @@ async def for_draft(context, fish, memory, current, clock, cutoff, subject, *,
             return None
 
     reads, found = {}, {}
+    if kind and kind != "board" and callable(growth_rows):
+        reads["growth"] = asyncio.to_thread(growth_rows)
     if root is not None:
         reads["spoken"] = asyncio.to_thread(spoken_memory.context, root, getattr(memory, "scope_id", ""),
                                              now, cutoff, signals, tuple(getattr(memory, "reply_actions", ())))
@@ -87,16 +91,21 @@ async def for_draft(context, fish, memory, current, clock, cutoff, subject, *,
             return {}
         found = dict(zip(reads, values))
         now = clock()
-        for day in days:
-            for item in life.history_events(found.get(day) or "", day, now):
-                if item.at > cutoff:
-                    journal.remember(item)
+        if needs_history:
+            # This is a replaceable read of dated history, separate from direct receipts.
+            # A corrected or no longer visible result must not survive as a second witness.
+            journal.refresh_history(days, (item for day in days
+                                          for item in life.history_events(found.get(day) or "", day, now)
+                                          if item.at > cutoff))
         if needs_history and all(found.get(day) for day in days):
             journal.history_at = now
             journal.history_version = version
         if found.get("watch"):
             view = found["watch"]
     packet = life.compose(journal, memory, view, now, cutoff, interests, question_at=question_at)
+    if kind and (hint := life.milestone(kind, journal, found.get("growth"), now, cutoff,
+                                       packet.get("经历时间线", ()))):
+        packet["经历线索"] = hint
     if found.get("spoken"):
         packet["已向爸爸分享"] = found["spoken"]
     return packet
@@ -159,9 +168,12 @@ async def attach(plugin, event, req, cutoff):
         # Synthetic wake text contains engine instructions, not a human request.
         subject = "" if turn["auto"] else turn["human"] + "\n" + turn["previous"]
         native = bool(action_continuity.current_overview(event, turn))
+        growth = getattr(plugin, "world_growth_rows", None)
+        if not callable(getattr(plugin, "growth_enabled", None)) or not plugin.growth_enabled():
+            growth = None
         packet = await for_draft(plugin.context, fish, memory, current, time.time, cutoff,
                                  subject, tools=req.func_tool, native=native, automatic=turn["auto"],
-                                 root=plugin.root, signals=genuine_signals(event))
+                                 root=plugin.root, signals=genuine_signals(event), growth_rows=growth)
         ledger = getattr(plugin, "world_receipts", None)
         if ledger and current() and ledger.scope == (*memory.identity[0], memory.identity[1]):
             if facts := ledger.evidence.packet(ledger.expenses, time.time(), cutoff=cutoff):

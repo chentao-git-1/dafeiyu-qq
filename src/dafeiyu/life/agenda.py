@@ -34,6 +34,58 @@ exploring可用自己选的搜索问题浏览公开结果摘要，在本次活�
 POLICY+='\nself_state提供项目目录和实际活动分布，详细旧反思只在选定相关项目执行时读取，不把目录当作待办清单。可以在顶层加入project_updates数组，自主暂停或恢复已有项目，每项为{"project_id":"真实编号","expected_version":当前版本,"status":"paused|active"}。不调整则省略或留空；暂停的项目不同时排入行程，恢复暂停项目需明确写active。新兴趣可以独立开始，不必继承旧项目的问题或表达形式。'
 
 
+def _cross_day(page,today):
+    cue=page["_stage"]
+    return cue["起于"]<today or ("原想时间" in cue and page["on_day"]>today)
+
+
+def _next_overlap(pages,today,now):
+    """Find one pair before the short menu can hide an explicit time conflict."""
+    first={}
+    pair=()
+    for page in pages:
+        at=page["due"]
+        if "原想时间" not in page["_stage"] or at//60<now//60:continue
+        if pair and at>=pair[0]["due"]:continue
+        other=first.setdefault(at,page)
+        if other is not page and (_cross_day(other,today) or _cross_day(page,today)):
+            pair=(other,page)
+    return pair
+
+
+def offer_goals(pages,selected,now,scene):
+    """Carry an existing option into a private wake. Never create a day plan."""
+    from .lifelines import entry
+    today=beijing_day(now)
+    ongoing={p["id"]:p for p in pages if p.get("_stage")}
+    if not ongoing:return
+    # Keep existing picks. A continuing project can otherwise disappear behind new ideas.
+    seen={row["id"] for row in selected}
+    extra=next((p for key,p in ongoing.items() if key not in seen and p["_stage"]["起于"]<today and
+                (p["kind"]=="goal" or p["path"].get("steps") or p["path"].get("progress"))),None)
+    if extra:
+        selected.append(entry(extra))
+        seen.add(extra["id"])
+    # Keep the original choices and their order, including older interests.
+    selected.extend(entry(p) for p in _next_overlap(ongoing.values(),today,now) if p["id"] not in seen)
+    busy=[k for k in ("在做","同时") if scene.get(k)]
+    slots={}
+    for row in selected:
+        page=ongoing.get(row["id"])
+        if not page:continue
+        cue=page["_stage"]
+        if _cross_day(page,today):
+            row["跨日线索"]=dict(cue)
+            if busy:row["跨日线索"]["同时要考虑"]=busy
+        if "原想时间" in cue and page["due"]//60>=now//60:
+            slots.setdefault(page["due"],[]).append(row)
+    for group in slots.values():
+        if len(group)>1:
+            for row in group:
+                if "跨日线索" in row:
+                    row["跨日线索"]["同一时间的其他想法"]=[r["id"] for r in group if r is not row]
+
+
 def materials(life, journal, day, start_hour, end_hour, balance, growth=None, now=None, allowed_kinds=None, owner_wishes=''):
     from dafeiyu.memory.self_profile import identity_profile
     now=time.time() if now is None else now

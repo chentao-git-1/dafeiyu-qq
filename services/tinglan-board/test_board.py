@@ -30,6 +30,14 @@ class Sample:
                            {"id": "night", "name": "烧烤", "region": "north", "hours": ["17:00", "02:00"]}]}
 
 
+def sample_ledger(feed, old=None):
+    world = Sample({**dict.fromkeys(records.SEARCH.values(), ""), **feed})
+    now = dt.datetime(2027, 1, 1, 16, 20, tzinfo=records.BEIJING)
+    with patch("records.dt.datetime", wraps=dt.datetime) as clock:
+        clock.now.return_value = now
+        return records.ledger(world, old)
+
+
 class BoardTest(unittest.TestCase):
     def test_wages(self):
         rows = ("· 菜园 garden（北山区 · 租地种菜、打零工 30 贝一班（07:00–17:00））步行 4 分钟\n"
@@ -65,6 +73,48 @@ class BoardTest(unittest.TestCase):
                 "coast": [{**day, "time": "17:33", "site": "南湾"}]}
         self.assertEqual([r["estimate"] for r in records.fishing(rows)], [0.8, 0.8, 3])
         self.assertIsNone(records.extract("catch", "钓鱼：裁判称重后放回海里"))
+
+    def test_filtered_purchase_page(self):
+        feed = {"买了": "今天 11:00 买了 1 盒牛奶，花了 3 贝\n—— 更早的还没查：before=p_1",
+                "p_1": "昨天 17:20 买了 1 盒鱼饵，花了 15 贝",
+                "打窝": "昨天 17:29 在防波堤边撒了 2 份玉米窝料打窝",
+                "开始：钓鱼": "昨天 17:30 开始：钓鱼（用鱼饵）",
+                "钓鱼：": "昨天 17:31 钓鱼：钩上空空的"}
+        full = sample_ledger(feed)
+        updated = sample_ledger(feed, sample_ledger({}))
+        self.assertEqual(updated, full)
+        self.assertEqual(sample_ledger(feed, updated), full)
+        data = updated["data"]
+        self.assertEqual(sum(r.get("paid", 0) for r in data["supplies"]), 15)
+        self.assertEqual(sum(r.get("estimate", 0) for r in data["supplies"] + data["catches"]), 3.5)
+
+    def test_duplicate_shift_receipts(self):
+        shift = "今天 00:20 下班了：在小店打零工（23:20–00:20），处理了 4 件活、没顾上 0 件，拿到 57 贝工钱，另外拿了 3 贝小费"
+        query = records.SEARCH["pay"]
+        feed = {query: shift + "\n—— 更早的还没查：before=s_1", "s_1": shift}
+        full = sample_ledger(feed)
+        pay = full["data"]["pay"]
+        self.assertEqual(sum(r["wage"] + r["tip"] for r in pay), 60)
+        other = shift.replace("00:20", "01:20").replace("23:20", "00:20")
+        distinct = "\n".join([shift.replace("今天", "昨天"), shift, shift.replace("小店", "菜园"), other])
+        self.assertEqual(len(sample_ledger({query: distinct})["data"]["pay"]), 4)
+        legacy = [dict(pay[0], date="2026-12-30")] * 2 + pay * 2
+        old = {"day": full["day"], "raw": {"pay": legacy}}
+        updated = sample_ledger({query: shift}, old)
+        self.assertEqual(updated["raw"]["pay"], [legacy[0], pay[0]])
+        self.assertEqual(updated["data"]["pay"], updated["raw"]["pay"])
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            sample_ledger({query: other + "\n" + other}, updated)
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            sample_ledger({query: shift + "\n" + shift.replace("57 贝", "47 贝")})
+
+    def test_filtered_page_still_checks_cursor_and_budget(self):
+        page = "今天 11:00 买了 1 盒牛奶，花了 3 贝\n—— 更早的还没查：before=p_1"
+        world = Sample({"买了": page, "p_1": page})
+        with self.assertRaisesRegex(ValueError, "repeated cursor"):
+            records.timeline(world, "purchase", dt.date(2027, 1, 1), "2026-12-31", [2])
+        with self.assertRaisesRegex(ValueError, "budget"):
+            records.timeline(world, "purchase", dt.date(2027, 1, 1), "2026-12-31", [1])
 
     def test_stale_snapshot(self):
         import source

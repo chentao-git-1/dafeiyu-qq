@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import unicodedata
 
 from dafeiyu.dialogue.privacy_cache import privacy_cutoff
@@ -96,7 +97,7 @@ def remember(root, scope, tag, receipts, work, now):
         return
     at, result = work or (0, "")
     action = result.removeprefix("好的，你") if result.startswith("好的，你") and after < at <= now else ""
-    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=rw", uri=True, timeout=.3)) as db, db:
+    with closing(_connect_db(path.resolve().as_uri()+"?mode=rw", uri=True, timeout=.3)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         for row in receipts:
             mid = str(row.get("message_id") or "")
@@ -135,7 +136,7 @@ def remember(root, scope, tag, receipts, work, now):
 def _notes(path, scope, after, now):
     if not scope or not path.is_file():
         return []
-    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True, timeout=.25)) as db:
+    with closing(_connect_db(path.resolve().as_uri()+"?mode=ro", uri=True, timeout=.25)) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_share_notes'").fetchone():
             return []
         return db.execute("""SELECT n.message_id,w.tag,n.voice,n.action_at,n.action_key,o.sent_at

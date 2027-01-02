@@ -7,11 +7,13 @@ import json
 import logging
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 import threading
 
 from dafeiyu.memory.owner_days import OWNER, ORIGIN, safe
-from . import avatar, friends, lifelines
+from dafeiyu.world import fishing_receipts, meal_receipts
+from . import agenda, avatar, direction, friends, lifelines
 
 BEIJING = timezone(timedelta(hours=8))
 LABELS = {"wish":"心愿", "goal":"长期目标", "together":"共同计划", "thread":"惦记的事",
@@ -101,7 +103,7 @@ def date_field(value,now):
 def rows(path,sql,args=()):
     if not path.is_file() or path.resolve()!=path:return []
     try:
-        with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=.7)) as db:
+        with closing(_connect_db(path.as_uri()+"?mode=ro",uri=True,timeout=.7)) as db:
             db.row_factory=sqlite3.Row
             db.execute("pragma query_only=on")
             return [dict(r)for r in db.execute(sql,args)]
@@ -282,8 +284,10 @@ def facts_from_world(tool,args,raw,now):
     if code.startswith("task-"):put("work","班上事件","已处理")
     elif code.startswith("cast-") and "甩出" in first:put("cast","抛竿","已抛出")
     elif code.startswith("cook-"):
-        if m:=re.search(r"(?:你开始做|你做好了|你做出了|开火做|炖上了|开始煮|你做了)([^，。！]{1,30})",first):
-            put("cooking",m[1],"完成" if re.search(r"做好了|做出了|做完",first)else "开火")
+        if m:=re.search(r"(你开始做|你做好了|你做出了|开火做|炖上了|开始煮|你做了)([^，。！]{1,30})",first):
+            finished=m[1] in ("你做好了","你做出了")
+            if not finished or not meal_receipts.DISPUTED_COOK.search(first):
+                put("cooking",m[2],"完成" if finished else "开火")
     elif code.startswith(("pick-","sow-","plant-","water","fert-")):put("garden","菜地",first[:70])
     elif code.startswith("read-"):put("read","阅读",first[:70])
     elif code in ("yoga","run","jog","workout"):put("exercise","锻炼",first[:70])
@@ -301,7 +305,8 @@ def facts_from_signals(events,now):
         at=stamp/1000 if stamp>1e12 else stamp
         if not 0<=now-at<86400:continue
         label=category=note=""
-        if (kind in ("done","fish","catch","fishing","bite","caught") and (m:=re.search(
+        if (kind in ("done","fish","catch","fishing","bite","caught") and e.get("from") is None
+                and fishing_receipts.possible(s) and (m:=re.search(
                 r"（得到\s*1\s*条([\u3400-\u9fff·]{1,14})）",s))):
             label,category,note=m[1],"fish","收竿"
         elif kind=="done" and (m:=re.fullmatch(
@@ -313,9 +318,11 @@ def facts_from_signals(events,now):
             label,category,note=m[1],"visit","到达"
         elif kind in ("done","fishing","fish","catch","hook","activity","result","caught","bite"):
             if m:=re.search(r"^(?:做好了|煮好了|做好饭了)[：:]\s*([^，。！]{1,32})",s):
+                if e.get("from") is not None or meal_receipts.DISPUTED_COOK.search(s):continue
                 label,category,note=m[1],"cooking","完成"
-            elif m:=re.search(r"(?:钓到|钓上来|收竿[：:]|收上来|咬钩[，！：:])(?:了)?\s*(?:\d+|一)?\s*条?\s*([\u3400-\u9fff]{1,10}鱼|鲈|鲳|鳗|虾|梭子蟹)",s):
-                if not re.search("没钓|未钓|差点|没上钩|空竿",s):label,category,note=m[1],"fish","收竿"
+            elif m:=re.search(r"(?:钓到|钓上来|收竿[：:]|收上来|咬钩[，！：:])了?\s*(?:"+fishing_receipts.NUMBER+
+                              r")?\s*条?\s*([\u3400-\u9fff]{1,10}鱼|鱼(?=$|[，。！（])|鲈|鲳|鳗|虾|梭子蟹)",s):
+                if e.get("from") is None and fishing_receipts.possible(s):label,category,note=m[1],"fish","收竿"
         if category and clean(label,48):
             out.append(dict(kind=category,label=label,detail=note,at=at,signal=key(kind,at,s)))
     return out
@@ -364,7 +371,7 @@ class Journal:
     @contextmanager
     def opened(self):
         self.db.parent.mkdir(mode=0o700,exist_ok=True,parents=True)
-        with closing(sqlite3.connect(self.db,timeout=2.5)) as conn,conn:
+        with closing(_connect_db(self.db,timeout=2.5)) as conn,conn:
             conn.row_factory=sqlite3.Row
             yield conn
 
@@ -542,6 +549,9 @@ class Journal:
                            WHERE p.origin=? AND p.kind IN ('wish','goal','interest','explore','thought','feeling','hunch','hearsay')
                            ORDER BY e.page,e.rev""",(ORIGIN,))
                 trails={mode:lifelines.history(edits,stamp,mode) for mode in (True,False)}
+            for page in pages:
+                if page["kind"] in direction.GOALS and page["state"] in ("open","idea"):
+                    page["_stage"]=direction.stage_clue(page,trails[True].get(page["id"],()),stamp)
             self.data=dict(pages=tuple(pages),direction=lifelines.direction(pages),word_index=index,
                            path_revisions=signature,trails=trails if signature else {},shifts=lifelines.shifts(moments,local),
                            moments=tuple(moments),game=game[0] if game else {},network=network,
@@ -566,7 +576,10 @@ class Journal:
         selected=[]
         for group in (PLANNING,{"interest","style","friend"},{"shared","joke","dream"}):
             selected.extend(item(r)for r in [n for n in woven if n["kind"] in group][:2])
+        if auto:
+            pages=[p for p in pages if p["kind"] not in direction.GOALS or p["state"] not in ("released","done")]
         lifelines.revisit(pages,selected,words,auto)
+        if auto:agenda.offer_goals(pages,selected,now,scene or {})
         packet={"可自主调整":selected} if selected else {}
         if re.search(r"以前|跟之前|最近怎么|为什么最近|变化|变了|越来越|这阵子|这段时间",q) and v.get("shifts"):
             packet["近期对照"]=v["shifts"]
@@ -731,6 +744,19 @@ class Journal:
             if prev:before=lifelines.mapping(prev[0])
             if not auto and before.get("share") in lifelines.HIDDEN:return
         path=lifelines.annotate(note,before,receipts or {},clean)
+        # A calendar day and explicit midnight share a timestamp. Keep the input
+        # precision on this revision, including edits that only change precision.
+        if k in direction.GOALS and "when" in note:
+            if day:path["when_precision"]="minute" if " " in note["when"] else "day"
+            else:path.pop("when_precision",None)
+        if old and k in direction.GOALS:
+            step=direction.revise_steps(old,before,note,path,step)
+            if state=="done" and old["state"]!="done":
+                proof=None
+                if path.get("via") in (receipts or {}):
+                    proof=db.execute("SELECT label,detail,at FROM moments WHERE origin=? AND source=? AND id=?",
+                                     (ORIGIN,source,path["via"])).fetchone()
+                if not direction.supported_finish(old,before,note,path,proof):state=old["state"]
         if old and path==before and (title,step,state,due)==(old["title"],old["step"],old["state"],old["due"]):return
         edit=dict(kind=k,title=title,step=step,state=state,date=day)
         if path:edit["path"]=path

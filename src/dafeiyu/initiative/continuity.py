@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 import unicodedata
 import weakref
@@ -13,6 +14,7 @@ import weakref
 from dafeiyu.dialogue.privacy_cache import privacy_cutoff
 from dafeiyu.memory.owner_days import OWNER, ORIGIN
 from dafeiyu.memory.interaction import SENSITIVE
+from dafeiyu.world import fishing_receipts
 from . import activity_progress, repeated_updates
 
 LOG = logging.getLogger(__name__)
@@ -176,7 +178,7 @@ def _read(path,sql,args):
     if not path.is_file():
         return []
     try:
-        with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.25)) as db:
+        with closing(_connect_db(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=.25)) as db:
             db.execute('PRAGMA query_only=ON')
             return db.execute(sql,args).fetchall()
     except (OSError,sqlite3.Error) as exc:
@@ -709,6 +711,7 @@ def shared_events(history,now):
                 # A short "got it" alone cannot prove what was obtained.
                 labels.append("已简短说过接上或抢到了")
             for label,pattern in _SPOKEN_EVENTS:
+                if label=="有鱼获" and not fishing_receipts.possible(text):continue
                 if re.search(pattern,text) and label not in labels:labels.append(label)
         if not labels:continue
         item=dict(说过的时间=f"{minute//60:02d}:{minute%60:02d}",提过=labels)

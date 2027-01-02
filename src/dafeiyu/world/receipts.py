@@ -8,6 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import logging
 logger = logging.getLogger(__name__)
 
@@ -376,7 +377,7 @@ class WorldReceipts:
         try:
             self.path.parent.mkdir(parents=True,exist_ok=True)
             scope=sha256(repr(self.scope).encode()).hexdigest()
-            with closing(sqlite3.connect(self.path,timeout=1)) as db, db:
+            with closing(_connect_db(self.path,timeout=1)) as db, db:
                 db.execute('CREATE TABLE IF NOT EXISTS actions(scope TEXT, day TEXT, action TEXT, item TEXT, '
                            'at REAL, occurred TEXT, command TEXT, UNIQUE(scope,day,action,item,occurred,command))')
                 self.path.chmod(0o600)
@@ -428,7 +429,7 @@ class WorldReceipts:
             return [self._expense_fact(e) for e in reversed(self.expenses)]
         if not re.fullmatch(r'\d{4}-\d{2}-\d{2}',day) or self.path is None or not self.path.is_file():
             return []
-        with closing(sqlite3.connect(self.path,timeout=1)) as db:
+        with closing(_connect_db(self.path,timeout=1)) as db:
             return [self._expense_fact(e) for e in self._expense_query(db,day)]
 
     def _expense_fact(self, entry):
@@ -483,7 +484,7 @@ class WorldReceipts:
             if found:=unpack(entry):return found
         if command and self.path and self.path.is_file():
             scope=sha256(repr(self.scope).encode()).hexdigest()
-            with closing(sqlite3.connect(self.path.resolve().as_uri()+"?mode=ro",uri=True,timeout=1)) as db:
+            with closing(_connect_db(self.path.resolve().as_uri()+"?mode=ro",uri=True,timeout=1)) as db:
                 row=db.execute("SELECT occurred,place,command,amount,note,fingerprint FROM expenses "
                                "WHERE scope=? AND command=? ORDER BY occurred DESC,rowid DESC LIMIT 1",(scope,command)).fetchone()
             if row:return unpack(world_expenses.Expense(*row))

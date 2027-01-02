@@ -3,6 +3,7 @@ import asyncio
 from contextlib import closing
 import importlib
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 from astrbot.api import logger
 
@@ -55,7 +56,7 @@ def classify(error):
     return 'QZONE_READ'
 
 def claim(config,post,action):
-    with closing(sqlite3.connect(config.db_path, timeout=5)) as connection, connection:
+    with closing(_connect_db(config.db_path, timeout=5)) as connection, connection:
         connection.execute('''CREATE TABLE IF NOT EXISTS social_actions (
             uin INTEGER,tid TEXT,action TEXT,status TEXT,updated_at INTEGER,
             PRIMARY KEY(uin,tid,action))''')
@@ -83,7 +84,7 @@ def claim(config,post,action):
         return cursor.rowcount==1
 
 def finish(config,post,action,status):
-    with closing(sqlite3.connect(config.db_path, timeout=5)) as connection, connection:
+    with closing(_connect_db(config.db_path, timeout=5)) as connection, connection:
         connection.execute('UPDATE social_actions SET status=?,updated_at=? WHERE uin=? AND tid=? AND action=?',
             (status,int(time.time()),post.uin,post.tid,action))
 

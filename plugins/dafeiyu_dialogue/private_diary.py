@@ -234,10 +234,14 @@ def pages(event):
     return getattr(event.get_extra('dafeiyu_native_request',None),'_dafeiyu_diary_pages',()) or ()
 
 
+def has_owner_pages(req):
+    notes = getattr(req, '_dafeiyu_diary_pages', None) or ()
+    return any(isinstance(p, dict) and p.get('scope') == 'owner' and p.get('text') for p in notes)
+
+
 def private_tools(kwargs,req):
-    notes=getattr(req,'_dafeiyu_diary_pages',None) or ()
     registry=kwargs.get('func_tool')
-    if not registry or not any(p.get('scope')=='owner' and p.get('text') for p in notes):return kwargs
+    if not registry or not has_owner_pages(req):return kwargs
     tools=[t for t in registry.tools if t.name not in PUBLIC_TOOLS]
     if len(tools)==len(registry.tools):return kwargs
     scoped=copy.copy(registry);scoped.tools=tools

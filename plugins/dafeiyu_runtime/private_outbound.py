@@ -96,6 +96,11 @@ class PrivateOutbound:
                             and parts[0].get('data',{}).get('file')):
                         stamp['rejected']=True
                         return False
+                    # Validate the original single-image payload first. Only this
+                    # fixed caption can travel in the same owner photo message.
+                    if (stamp.get('fresh_draw') is True and stamp.get('clothing_note') is True
+                            and target==continuity.OWNER and not stamp.get('album') and not stamp.get('qq_sticker')):
+                        params['message'] = [parts[0], {'type':'text','data':{'text':'衣服可能和实际穿着有出入。'}}]
                     started=time.monotonic()
                 if stamp.get('qq_sticker'):
                     # AstrBot converts Image to file-only data. Restore the QQ

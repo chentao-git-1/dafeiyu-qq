@@ -17,15 +17,27 @@ KEY = 'dafeiyu_turn_diagnostics'
 CURRENT = contextvars.ContextVar('dafeiyu_diagnostic_turn', default=None)
 PHASES = {'preparation', 'merge_wait', 'follow_up_wait', 'session_wait', 'first_response',
           'history', 'memory', 'schedule', 'agent', 'model', 'tools', 'vision', 'tts',
-          'bubble_gap', 'send', 'first_reply', 'history_bind', 'catalog', 'index'}
+          'bubble_gap', 'send', 'first_reply', 'history_bind', 'catalog', 'index',
+          'status_read', 'status_wait', 'first_model', 'next_model', 'model_primary', 'model_backup',
+          'http_headers', 'review', 'grounding', 'expression', 'first_interim', 'picture_handoff'}
 METRICS = {'recall_candidates', 'recall_selected', 'recall_time_filter', 'recall_synonym_matches', 'schedule_selected', 'schedule_unavailable',
            'prompt_characters', 'context_messages', 'context_characters', 'extra_characters'}
 CALLS = {'agent_runs', 'reported_agent_runs', 'vision', 'tts', 'tools', 'tts_characters',
-         'model', 'bubble_accelerated'}
+         'model', 'bubble_accelerated', 'status_reused', 'status_joined', 'status_prefetched',
+         'http_requests', 'new_connections', 'preview_hits', 'expression_skipped', 'picture_jobs',
+         'expression_calls', 'early_words', 'duplicate_blocks'}
 OUTCOMES = {'reply', 'partial', 'timeout', 'delivery_failed', 'notice', 'no_reply', 'cancelled'}
 CONTENT_STATES={'untracked','accepted','recovered','unavailable'}
 GENERATION_STAGES={'format','source','learning','privacy','review','context'}
-TIMING_VERSION='0.4.18'
+TIMING_VERSION='0.4.19'
+# Independent fallback switches for this deployment. They do not gate user actions.
+_DISABLED = frozenset(k.strip() for k in os.getenv('DAFEIYU_REPLY_DISABLED', '').split(','))
+
+
+def reply_enabled(item):
+    return str(item) not in _DISABLED
+
+
 BOUNDS_MS=(1,10,50,100,300,500,1000,2000,3000,5000,8000,10000,15000,20000,30000,60000,120_000)
 DAILY_COUNTERS={'turns','replies','timeouts','delivery_failed','partial','cancelled','model_calls','accelerated'}
 
@@ -92,7 +104,25 @@ def phase(name, event=None, characters=None):
         raise
     finally:
         if turn and not turn.closed and name in PHASES:
-            turn.phases[name] = turn.phases.get(name, 0) + max(0, time.monotonic() - started) * 1000
+            elapsed = max(0, time.monotonic() - started) * 1000
+            turn.phases[name] = turn.phases.get(name, 0) + elapsed
+            if name == 'model':
+                record_ms('first_model' if turn.calls['model'] == 1 else 'next_model', elapsed, event)
+
+
+def increment(name, event=None, amount=1):
+    turn = active(event)
+    if turn and name in CALLS and number(amount) and amount and reply_enabled(12):
+        turn.calls[name] = turn.calls.get(name, 0) + amount
+
+
+def record_ms(name, ms, event=None, *, first=False):
+    turn = active(event)
+    if turn and name in PHASES and number(ms) and reply_enabled(12):
+        if first:
+            turn.phases.setdefault(name, ms)
+        else:
+            turn.phases[name] = turn.phases.get(name, 0) + ms
 
 
 def report_usage(usage, source='vision', event=None):
@@ -293,7 +323,10 @@ class Journal:
                 'coverage': 'main=core cumulative reported usage; vision=separate caption calls; TTS=characters, not tokens; no price estimate',
                 'timing': ('Milliseconds. preparation includes merge_wait, follow_up_wait, session_wait and context reads. '
                            'follow_up_wait includes ticket resolution and activation in arrival order. '
-                           'model sums main provider calls. first_response includes any preceding tool rounds. '
+                           'model sums primary and fallback calls. first_model and next_model separate the first and later attempts. '
+                           'http_headers measures HTTP request to response headers, not time to first token. '
+                           'review includes grounding and expression. first_interim is an optional delivered opening only. '
+                           'first_response includes any preceding tool rounds. '
                            'first_reply runs from arrival to the first confirmed reply, excluding progress notices. '
                            'bubble_gap counts actual waits between paced text segments. Phases overlap.'),
                 'persist_interval_seconds': 120, 'contains_chat_content': False}

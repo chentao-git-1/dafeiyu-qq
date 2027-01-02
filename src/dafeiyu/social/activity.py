@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 import uuid
 from .inspiration import PublicInspiration
@@ -77,7 +78,7 @@ class ActivityStore(PublicInspiration):
 
     @contextmanager
     def connect(self):
-        db = sqlite3.connect(str(self.path), timeout=3)
+        db = _connect_db(str(self.path), timeout=3)
         db.row_factory = sqlite3.Row
         try:
             with db:
@@ -203,11 +204,15 @@ class ActivityStore(PublicInspiration):
         """Erase revoked, unpublished drafts; never touch confirmed public posts."""
         if not Path(qzone_path).is_file():
             return
-        with closing(sqlite3.connect(str(qzone_path), timeout=3)) as db, db:
+        with closing(_connect_db(str(qzone_path), timeout=3)) as db, db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='qzone_editorial_candidates'").fetchone():
                 return
-            rows = db.execute('SELECT text_key,plan FROM qzone_editorial_candidates').fetchall()
-            for key, raw in rows:
+            rows = db.execute('SELECT rowid,text_key,plan FROM qzone_editorial_candidates').fetchall()
+            revoked = []
+            for revision, key, raw in rows:
                 plan = json.loads(raw)
                 if plan.get('chat_topics') and not self.topics_valid(plan['chat_topics']):
-                    db.execute('DELETE FROM qzone_editorial_candidates WHERE text_key=?', (key,))
+                    revoked.append((revision, key, raw))
+            # Permission checks read a separate store. The writer may have replaced a draft meanwhile.
+            db.executemany('DELETE FROM qzone_editorial_candidates WHERE rowid=? AND text_key=? AND plan=?',
+                           revoked)

@@ -89,6 +89,39 @@ def occasion(row):
     return row['episode']
 
 
+def independent(rows):
+    return (len({occasion(r) for r in rows})>=3 and len({r['day'] for r in rows})>=2
+            and max(r['at'] for r in rows)-min(r['at'] for r in rows)>=86400)
+
+
+def context_only(details,scope):
+    """Judge provenance, not the wording of a subjective note or reaction."""
+    nature=details.get('nature')
+    if details.get('kind'):
+        return not (scope=='relationship' and details['kind']=='confirmed_interaction_preference')
+    if nature=='noticed_public_wording':return scope!='global'  # Expression only.
+    if nature=='verified_fishworld_action':
+        return scope!='global' or details.get('outcome') not in ('completed','abandoned')
+    # Older digital work records may predate the nature field.
+    return not (nature in (None,'verified_digital_work_not_physical_experience')
+                and details.get('activity') in ('reading','writing','drawing','exploring')
+                and details.get('outcome')=='completed')
+
+
+def related_counters(rows,fresh,traits):
+    """A prior exception is a comparison, never a new vote for a trait."""
+    contrasts=[t for t in traits if t.get('counter_ids')]
+    if not contrasts:return set()
+    topics={classify(json.loads(row['payload'])) for row in fresh}
+    by_id={row['id']:row for row in rows}
+    priority=set()
+    for trait in contrasts:
+        refs=(*trait['evidence_ids'],*trait['counter_ids'])
+        if any(key in by_id and classify(json.loads(by_id[key]['payload'])) in topics for key in refs):
+            priority.update(trait['counter_ids'])
+    return priority
+
+
 def affinity(payload):
     """A private preference needs a shared subject or distinctive words, never just a shared owner."""
     text=' '.join(str(payload.get(k) or '') for k in ('summary','condition','thought','note'))
@@ -96,10 +129,15 @@ def affinity(payload):
     return classify(payload), exact, payload.get('activity'), payload.get('nature')
 
 
-def review_context(rows,fresh,held_ids,room):
+def review_context(rows,fresh,held_ids,room,*,reserve=0):
     """Find eligible past cases per fresh anchor. Keep contrasts and distant dates reachable."""
     if not fresh or not room:return [],{}
-    features={r['id']:affinity(json.loads(r['payload'])) for r in rows if r['id'] in held_ids}
+    features={}
+    for row in rows:
+        if row['id'] not in held_ids:continue
+        payload=json.loads(row['payload'])
+        if not context_only(payload,'global' if row['scope']=='global' else 'relationship'):
+            features[row['id']]=affinity(payload)
     proposals=defaultdict(list)
     by_id={r['id']:r for r in rows}
     for f in fresh:
@@ -126,6 +164,10 @@ def review_context(rows,fresh,held_ids,room):
             seen.add(slot);selected[key]=by_id[key]
             if len(selected)>=room:break
         if len(selected)>=room:break
+    # Make room for prior exceptions only after preserving the gate for this
+    # review. A comparison can never help meet the independence requirement.
+    while selected and len(selected)+reserve>room and independent(fresh+list(selected.values())[:-1]):
+        selected.popitem()
     links={f:[item[-1] for item in options if item[-1] in selected] for f,options in pools.items()}
     return list(selected.values()),{k:v for k,v in links.items() if v}
 

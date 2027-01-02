@@ -45,6 +45,7 @@ def read(path,sql,*args):
     if not path.is_file() or path.resolve()!=path:return []
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=1.6))as con:
         con.row_factory=sqlite3.Row
+        con.execute("pragma busy_timeout=1600")
         con.execute("pragma query_only=on")
         return [dict(row)for row in con.execute(sql,args)]
 
@@ -618,6 +619,7 @@ def private_bonds(who):
     if not db.is_file() or db.resolve()!=db:raise PermissionError("invalid learning database")
     with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=1.6)) as con:
         con.row_factory=sqlite3.Row
+        con.execute("PRAGMA busy_timeout=1600")
         con.execute("PRAGMA query_only=ON")
         con.execute("BEGIN")
         profiles=con.execute("SELECT owner,summary,timeline FROM qq_bond_profiles "
@@ -715,6 +717,7 @@ def kitchen(who,origin,wf):
     if not path.is_file() or path.resolve()!=path:return {"ready":False}
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=1.6))as db:
         db.row_factory=sqlite3.Row
+        db.execute("PRAGMA busy_timeout=1600")
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         row=db.execute("SELECT payload,updated FROM kitchen_home WHERE scope=? AND epoch=?",(scope,version)).fetchone()
@@ -881,6 +884,11 @@ def bookmarks(section,ref,enabled,who,origin):
     if not any(r["ref"]==ref for r in valid):raise ValueError("unknown id")
     if not BOOK.is_file() or BOOK.resolve()!=BOOK:raise ValueError("not ready")
     with closing(sqlite3.connect(BOOK.as_uri()+"?mode=rw",uri=True,timeout=2)) as con,con:
+        con.execute("PRAGMA busy_timeout=2000")
+        row=con.execute("PRAGMA journal_mode").fetchone()
+        if not row or str(row[0]).lower()!="wal":
+            try:con.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.Error:pass
         if enabled:con.execute("INSERT OR REPLACE INTO bookmarks VALUES(?,?,?)",(ref,section,time.time()))
         else:con.execute("DELETE FROM bookmarks WHERE ref=?",(ref,))
     return {"pinned":sorted(labels())}

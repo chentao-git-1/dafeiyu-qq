@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 from collections import Counter,defaultdict
 from contextlib import closing
@@ -11,7 +12,7 @@ from dafeiyu.dialogue.growth import GLOBAL,relation
 from dafeiyu.memory.interaction import SENSITIVE
 from . import friends,friend_archive as archive,friend_verify as guard
 from .personal import OWNER,ORIGIN
-from .portrait_traits import Index,THEMES,BLOCK,cue,personal,usable_name,effective
+from .portrait_traits import Index,THEMES,BLOCK,cue,personal,usable_name,effective,in_frame
 
 SCHEMA="""CREATE TABLE IF NOT EXISTS peer_portraits(
     scope TEXT NOT NULL REFERENCES scopes(scope) ON DELETE CASCADE,
@@ -22,7 +23,7 @@ VERSION=1
 
 def read(path,sql,params=()):
     if not path.is_file() or path.resolve()!=path:return []
-    with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=.6)) as db:
+    with closing(_connect_db(path.as_uri()+"?mode=ro",uri=True,timeout=.6)) as db:
         db.execute("PRAGMA query_only=ON")
         return db.execute(sql,params).fetchall()
 
@@ -77,7 +78,7 @@ def roster(book,context,now):
                              if usable_name(n) and n not in p["name"].split("/") and n!=p["name"]})
         people[number]=p
     for n,p in saved.items():
-        if n not in people and p.get("basis")=="directory":people[n]=p
+        if n not in people and p.get("basis") in ("directory","verified_card"):people[n]=p
     guard.check(book,context)
     return people,moments,len(byref)
 
@@ -163,7 +164,7 @@ def evidence(book,context,people,moments,now):
         for clause in re.split(r"[。！？；\n]",text):
             matches=list(index.mentions(clause))
             for i,(n,start,end) in enumerate(matches):
-                if n not in people:continue
+                if n not in people or not in_frame(clause,start,end):continue
                 tail=clause[end:matches[i+1][1] if i+1<len(matches)else None]
                 # Keep only this person's immediate descriptor, never a companion's or the narrator's.
                 head=re.split(r"听澜|爸爸|旁边|对面|同伴|女孩|男孩|朋友|我们|[你我他她]|[，,](?:看见|看到|跟|和|与|把)",tail,1)[0]

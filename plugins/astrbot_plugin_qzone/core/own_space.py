@@ -1,11 +1,13 @@
 """Read only the bot's own space; expose real pictures to the native vision path."""
 import asyncio
 import base64
+from contextlib import closing
 from datetime import datetime,timezone,timedelta
 import io
 import json
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 from collections import OrderedDict
 from urllib.parse import urlsplit,urlunsplit
@@ -78,7 +80,7 @@ class OwnSpace:
         if comments:row['comments']=[{'author_qq':str(c.uin),'text':c.content[:180],'parent_id':c.parent_tid,'comment_id':c.tid} for c in post.comments[-8:]]
         return row
     def local_records(self,pos,count):
-        with sqlite3.connect('file:'+str(self.plugin.cfg.db_path)+'?mode=ro',uri=True) as c:
+        with closing(_connect_db('file:'+str(self.plugin.cfg.db_path)+'?mode=ro',uri=True)) as c:
             rows=c.execute("SELECT tid,text,images,create_time FROM posts WHERE uin=? AND tid IS NOT NULL AND tid<>'' AND status='approved' ORDER BY create_time DESC LIMIT ? OFFSET ?",(BOT,count,pos)).fetchall()
         return [{'tid':r[0],'uin':BOT,'text':r[1][:1500],'images':json.loads(r[2])[:9],'image_count':len(json.loads(r[2])),
             'time_beijing':datetime.fromtimestamp(r[3],TZ).isoformat()} for r in rows]

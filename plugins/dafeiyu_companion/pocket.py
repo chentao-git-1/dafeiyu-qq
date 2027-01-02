@@ -6,6 +6,7 @@ There is no payment API, card, bank account, or merchant token in this module.
 from contextlib import closing
 import datetime as dt
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 
 TZ = dt.timezone(dt.timedelta(hours=8))
@@ -168,7 +169,7 @@ def admin(root, request):
     path = root / 'orders.db'
     if path.is_symlink() or not path.is_file():
         raise WalletError('请先启动点餐服务。')
-    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=rw', uri=True, timeout=4)) as db, db:
+    with closing(_connect_db(path.resolve().as_uri() + '?mode=rw', uri=True, timeout=4)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute('BEGIN IMMEDIATE')
         now = int(time.time())

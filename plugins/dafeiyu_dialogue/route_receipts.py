@@ -89,23 +89,29 @@ def state_fields(data, now):
             "arrive": label(where, "arrive"), "carry": label(where.get("carry"), "name")}
 
 
-async def current_route(context, event, scope, *, details=False):
+async def current_route(context, event, scope, *, details=False, photo_recheck=False):
     if not scope or binding_scope(context, event) != scope:
         return None
     fish = context.get_registered_star("astrbot_plugin_fishworld").star_cls
-    return await read_route(fish, lambda: binding_scope(context, event) == scope, details=details)
+    return await read_route(fish, lambda: binding_scope(context, event) == scope,
+                            details=details, photo_recheck=photo_recheck)
 
 
-async def read_route(fish, still_bound, *, details=False, wallet=False):
+async def read_route(fish, still_bound, *, details=False, wallet=False, photo_recheck=False):
     """Read the watch-only view for a binding already checked by the caller."""
     key = str(fish.config.get("watch_key") or "")
     session = getattr(fish, "session", None)
     if not key.startswith("fwr_") or session is None:
         return None
+    # Only the detached job can wait longer for the final read. Never retry a
+    # render, send, or game action when this read cannot confirm the scene.
+    timeout = aiohttp.ClientTimeout(total=8 if photo_recheck else 3, ceil_threshold=10)
     try:
         async with session.get(VIEW_URL, headers={"Authorization": "Bearer " + key}, allow_redirects=False,
-                               timeout=aiohttp.ClientTimeout(total=3)) as response:
+                               timeout=timeout) as response:
             if response.status != 200:
+                if photo_recheck:
+                    logger.info("[world-route] photo recheck status=%d", response.status)
                 return None
             data = await response.json(content_type=None)
         if still_bound():

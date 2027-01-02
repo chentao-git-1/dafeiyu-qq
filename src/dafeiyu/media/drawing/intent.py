@@ -60,6 +60,7 @@ RESULT_NEGATION = re.compile(
 REVISION = re.compile(
     r"再来(?:一)?(?:张|幅|个)|再生成|重新生成|重画|再画|换(?:成|个|一种|一下|一张)|"
     r"改成|改为|变成|调整|沿用|还是上一张|(?:把|让).{0,25}(?:换|改|变)|"
+    r"^(?:再拍一张|换(?:一?个|一?种)?(?:视角|机位|构图|表情|神态)|同一个人再拍)|"
     r"(?:亮|暗|可爱|清楚|清晰|大|小|近|远|自然)(?:一点|一些)|"
     r"^(?:都行|随便(?:你)?|你决定|你来定|你选|按你喜欢的|就这个|就这样)(?:吧|呀|啊)?$"
 )
@@ -98,6 +99,8 @@ def detect_intent(text, previous=False):
             decision = "new"
         elif DISCUSS.search(clause):
             continue
+        elif previous and re.fullmatch(r"再拍一张(?:吧|呀|啊)?[！？!?]?", clause):
+            decision = "continue"
         elif (
             NEW.search(clause)
             or RESULT_REQUEST.search(clause)
@@ -130,39 +133,74 @@ class IntentContext:
         self.records.pop(key, None)
         return ""
 
-    def remember(self, key, prompt):
-        self.records[key] = {"at": self.clock(), "prompt": str(prompt)[:1500]}
+    def remember(self, key, prompt, work_id="", features=None):
+        self.records[key] = {"at": self.clock(), "prompt": str(prompt)[:1500],
+                             "work_id": work_id, "features": features or {}}
         self.records.move_to_end(key)
         while len(self.records) > 128:
             self.records.popitem(last=False)
 
+    def discard(self, key):
+        self.records.pop(key, None)
+
     def observe(self, key, text):
         previous = self.get(key)
         mode = detect_intent(text, bool(previous))
-        if mode in ("new", "continue"):
-            self.remember(key, previous if mode == "continue" else text)
-        else:
-            # An unrelated turn or refusal ends the drawing continuation.
-            self.records.pop(key, None)
-        return {"mode": mode, "previous_prompt": previous if mode == "continue" else ""}
+        record = self.records.get(key)
+        if mode == "continue" and record and record["prompt"] == previous:
+            self.remember(key, previous, record["work_id"], record["features"])
+            return {"mode": mode, "previous_prompt": previous, "previous_id": record["work_id"],
+                    "previous_features": record["features"]}
+        # A request is not a delivered picture. Only the send/record path can seed a new shot.
+        self.discard(key)
+        return {"mode": "none" if mode == "continue" else mode, "previous_prompt": ""}
 
 
-def continue_prompt(previous, change, organized):
+def adjacent_work(intent, works):
+    """Check the latest item in this actor's scoped gallery, including after selective forgetting."""
+    if not works or not intent.get("previous_id"):
+        return None
+    work = works[0]
+    if (work.get("id") == intent["previous_id"] and work.get("delivery") == "sent"
+            and work.get("description") == intent["previous_prompt"]):
+        return work
+    return None
+
+
+CURRENT_BRIEF = "\n本轮完整画面描述："
+
+
+def latest_brief(description):
+    """Never promote an earlier revision or a proposed camera position to observed scene data."""
+    current = description.rpartition(CURRENT_BRIEF)[-1]
+    if current.startswith("取景建议：") and "\n" in current:
+        current = current.partition("\n")[2]
+    return current
+
+
+def continue_prompt(previous, change, organized, *, keep_scene=True):
     """Preserve the scene while applying a current explicit revision.
 
     Args:
         previous: The prior accepted scene description.
         change: The user's current modification request.
         organized: The model's complete description for the new generation.
+        keep_scene: Retain the previous composition for artwork or an explicit reprise.
 
     Returns:
         A bounded text prompt for a new generation, not a pixel-level image edit.
     """
-    return (
-        "延续上一张的主体与场景："
-        + str(previous)[:650]
-        + "\n本轮用户修改要求（与旧描述冲突时以此为准）："
-        + str(change)[:300]
-        + "\n本轮完整画面描述："
-        + str(organized)[:450]
-    )[:1500]
+    current = latest_brief(str(organized or "")).strip()
+    old = latest_brief(str(previous)).strip()
+    if not current:
+        # A short retry may have no new draft. There is no competing scene in this case.
+        current, old = old, ""
+    # The new complete brief has priority, including details near the end of a long scene.
+    revision = "本轮用户修改要求（与旧描述冲突时以此为准）：" + str(change)[:300] + CURRENT_BRIEF
+    budget = 1500 - len(current) - len(revision)
+    if budget < 0:
+        return current[:1500]
+    prefix = "延续上一张的主体与场景："
+    if keep_scene and old and budget > len(prefix) + 1:
+        revision = prefix + old[:min(650, budget - len(prefix) - 1)] + "\n" + revision
+    return revision + current

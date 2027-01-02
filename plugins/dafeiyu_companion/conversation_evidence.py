@@ -11,7 +11,8 @@ from dafeiyu.dialogue.catalog import MemoryCatalog
 from dafeiyu.dialogue.retrieval import json_object
 from dafeiyu.dialogue.review import structured_result
 from dafeiyu.initiative.spontaneous_policy import (
-    INITIATIVE_REVIEW_POLICY, comparison_sources_hint, parse_initiative_review, repeats_share, review_initiative as review_other,
+    INITIATIVE_REVIEW_POLICY, comparison_sources_hint, parse_initiative_review, repeats_share, review_declined,
+    review_initiative as review_other,
 )
 from dafeiyu.memory.interaction import SENSITIVE, privacy_time
 from dafeiyu.memory.owner_days import CHANGE, FEELING, FICTION, PLAN, TZ, safe
@@ -129,6 +130,7 @@ def chasing_owner(body):
 
 def verdict(raw, source, body, previous):
     obj=json_object(raw)
+    if review_declined(obj):return False
     link=obj.pop("attribution",None)
     if not isinstance(link,dict) or set(link)!={"subject","owner_quote"}:
         raise ValueError("Missing conversation speaker attribution")
@@ -230,4 +232,6 @@ async def review_initiative(provider,source,body,recent,previous,progress=None):
                    "后续行动（含失败和满房）优先于旧对话。预计到达或结束时间不证明已经完成。"
                    "当前进度缺少依据、与最新状态冲突或把旧计划当成新进展时，facts_supported=false。"
                    "明确回忆、提问或表达感受无需伪装成最新进展。")
-    return await structured_result(call,packet,policy,lambda raw:verdict(raw,source,body,previous),25)
+    budget = getattr(type(provider), "decision_timeout", None)
+    timeout = budget(provider) if callable(budget) else 25
+    return await structured_result(call,packet,policy,lambda raw:verdict(raw,source,body,previous),timeout)

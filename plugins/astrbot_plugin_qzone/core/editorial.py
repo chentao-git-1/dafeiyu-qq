@@ -3,8 +3,11 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import secrets
 import time
+from contextvars import ContextVar
 from datetime import datetime
+from typing import NamedTuple
 
 import aiosqlite
 from .daily_facts import DailyFacts
@@ -16,6 +19,46 @@ BOT = 7000000002
 
 def text_key(text):
     return hashlib.sha256(str(text).strip().encode('utf-8')).hexdigest()
+
+
+class _Draft(NamedTuple):
+    key: str
+    revision: int
+    plan_key: str
+
+
+class _Run(NamedTuple):
+    """An automatic job may use its own write or an unchanged pre-existing draft only."""
+    day: str
+    initial: frozenset[tuple[str | None, _Draft]]
+    issued: _Draft | None = None
+
+    def owns(self, stamp, plan):
+        if self.issued is not None:
+            return self.issued == stamp
+        return (plan.get('topic') or '', stamp) in self.initial
+
+    def can_save(self, key, topic, latest):
+        # Other topics and dates are independent, except when the exact body key collides.
+        def relevant(drafts):
+            return {draft for name, draft in drafts if name == topic or draft.key == key}
+        return relevant(latest) == relevant(self.initial)
+
+
+async def _candidate(db, key):
+    row = await (await db.execute('SELECT rowid,plan FROM qzone_editorial_candidates WHERE text_key=?', (key,))).fetchone()
+    return (_Draft(key, row[0], text_key(row[1])), row[1]) if row else (None, None)
+
+
+async def _drafts(db, day, key=None):
+    # The body key isn't known until writing completes. Keep only stamps and same-day diary topics.
+    await db.create_function('plan_key', 1, text_key)
+    rows = await (await db.execute('''SELECT text_key,rowid,plan_key(plan),
+        CASE WHEN json_valid(plan) THEN CASE WHEN json_extract(plan,'$.diary')=1
+            AND json_extract(plan,'$.day')=? THEN coalesce(json_extract(plan,'$.topic'),'') END END AS topic
+        FROM qzone_editorial_candidates WHERE ? IS NULL OR text_key=? OR topic IS NOT NULL''',
+        (day, key, key))).fetchall()
+    return frozenset((topic, _Draft(body, revision, digest)) for body, revision, digest, topic in rows)
 
 
 def normalized(text):
@@ -43,6 +86,17 @@ class EditorialPolicy:
         self.context = context
         self.ready = False
         self.daily_facts = DailyFacts(self.db_path)
+        self._run = ContextVar('qzone_diary_owner', default=None)
+
+    async def begin_diary(self, day):
+        # The draft can be replaced while the writer is running. Do not hold a DB lock across it.
+        await self.initialize()
+        async with aiosqlite.connect(self.db_path) as db:
+            initial = await _drafts(db, day)
+        return self._run.set(_Run(day, initial))
+
+    def end_diary(self, token):
+        self._run.reset(token)
 
     async def initialize(self):
         if self.ready:
@@ -180,20 +234,50 @@ class EditorialPolicy:
     async def ensure_current(self, text, now=None):
         now = time.time() if now is None else now
         await self.initialize()
+        today = datetime.fromtimestamp(now, TZ)
+        day = today.date().isoformat()
+        key = text_key(text)
+        run = self._run.get()
         async with aiosqlite.connect(self.db_path) as db:
-            row = await (await db.execute('SELECT plan FROM qzone_editorial_candidates WHERE text_key=?', (text_key(text),))).fetchone()
-        if not row:
-            raise DiaryCancelled('日记草稿已清除')
-        plan = json.loads(row[0])
-        if (not plan.get('diary') or plan.get('day') != datetime.fromtimestamp(now,TZ).date().isoformat()
-                or not self.daily_facts.topics_valid(plan.get('chat_topics', []))):
-            await self.discard_candidate(text)
-            raise DiaryCancelled('日记日期或素材许可已失效')
+            stamp, raw = await _candidate(db, key)
+            if not stamp:
+                raise DiaryCancelled('日记草稿已清除')
+            plan = json.loads(raw)
+            if run and (run.day != day or not run.owns(stamp, plan)):
+                raise DiaryCancelled('日记草稿已换新')
+            if not plan.get('diary') or plan.get('day') != day:
+                raise DiaryCancelled('当前草稿不属于本次日记')
+            if not self.daily_facts.topics_valid(plan.get('chat_topics', [])):
+                # The permission check uses a separate store. Never erase a replacement.
+                await db.execute('DELETE FROM qzone_editorial_candidates WHERE text_key=? AND rowid=? AND plan=?',
+                                 (key, stamp.revision, raw))
+                await db.commit()
+                raise DiaryCancelled('日记素材许可已失效')
+            # Match has_diary in the same read that rechecks the draft after the permission lookup.
+            midnight = int(today.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+            current = await (await db.execute('''SELECT 1 FROM qzone_editorial_candidates
+                WHERE text_key=? AND rowid=? AND plan=? AND NOT EXISTS (
+                    SELECT 1 FROM qzone_editorial_posts WHERE created_at>=? AND created_at<?
+                    AND (json_extract(plan,'$.diary')=1 OR json_extract(plan,'$.kind')='当天小记'))''',
+                (key, stamp.revision, raw, midnight, midnight + 86400))).fetchone()
+            if not current:
+                raise DiaryCancelled('日记已发布或草稿已失效')
+        if run and run.issued is None:
+            self._run.set(_Run(day, frozenset(), stamp))
         return plan
 
     async def discard_candidate(self, text):
+        run = self._run.get()
+        key = text_key(text)
         async with aiosqlite.connect(self.db_path) as db:
-            await db.execute('DELETE FROM qzone_editorial_candidates WHERE text_key=?', (text_key(text),))
+            if run:
+                stamp, raw = await _candidate(db, key)
+                if not stamp or stamp != run.issued:
+                    return
+                await db.execute('DELETE FROM qzone_editorial_candidates WHERE text_key=? AND rowid=? AND plan=?',
+                                 (key, stamp.revision, raw))
+            else:
+                await db.execute('DELETE FROM qzone_editorial_candidates WHERE text_key=?', (key,))
             await db.commit()
 
     async def own_image(self, text, now=None):
@@ -206,18 +290,42 @@ class EditorialPolicy:
 
     async def remember_candidate(self, text, plan):
         await self.initialize()
+        key = text_key(text)
+        raw = json.dumps(plan, ensure_ascii=False)
+        day = plan.get('day') if plan.get('diary') else None
+        run = self._run.get()
+        # Allocate a fresh SQLite row identity even for identical text and same-second recreation.
+        # Ordinary posts keep their existing rowid. No change to the plan format or table schema.
+        revision = -1 - secrets.randbits(62) if day else None
         async with aiosqlite.connect(self.db_path) as db:
-            await db.execute('''INSERT INTO qzone_editorial_candidates(text_key,text,plan,created_at)
-                VALUES(?,?,?,?) ON CONFLICT(text_key) DO UPDATE SET plan=excluded.plan,created_at=excluded.created_at''',
-                (text_key(text), text, json.dumps(plan, ensure_ascii=False), int(time.time())))
+            if day:
+                topic = plan.get('topic') or ''
+                if run and run.day == day and run.issued is None:
+                    await db.execute('BEGIN IMMEDIATE')
+                    if not run.can_save(key, topic, await _drafts(db, day, key)):
+                        raise DiaryCancelled('写作期间日记草稿已变更')
+                # Supersede only the same day's diary for the same topic. Do not remove its material.
+                await db.execute('''UPDATE qzone_editorial_candidates SET plan=json_set(plan,'$.diary',json('false'))
+                    WHERE text_key<>? AND json_valid(plan) AND json_extract(plan,'$.diary')=1
+                    AND json_extract(plan,'$.day')=? AND coalesce(json_extract(plan,'$.topic'),'')=?''',
+                    (key, day, topic))
+            await db.execute('''INSERT INTO qzone_editorial_candidates(rowid,text_key,text,plan,created_at)
+                VALUES(?,?,?,?,?) ON CONFLICT(text_key) DO UPDATE SET
+                rowid=coalesce(?,rowid),plan=excluded.plan,created_at=excluded.created_at''',
+                (revision, key, text, raw, int(time.time()), revision))
             await db.commit()
+        if run and run.day == day and run.issued is None:
+            self._run.set(_Run(day, frozenset(), _Draft(key, revision, text_key(raw))))
 
     async def candidate_plan(self, text):
         await self.initialize()
+        key = text_key(text)
         async with aiosqlite.connect(self.db_path) as db:
-            cursor = await db.execute('SELECT plan FROM qzone_editorial_candidates WHERE text_key=?', (text_key(text),))
-            row = await cursor.fetchone()
-        return json.loads(row[0]) if row else {}
+            stamp, raw = await _candidate(db, key)
+        run = self._run.get()
+        if run and run.issued and run.issued.key == key and stamp != run.issued:
+            raise DiaryCancelled('取景草稿已变更')
+        return json.loads(raw) if stamp else {}
 
     async def world_cover_timeline(self, text):
         """Read the public events already approved for this exact draft."""
@@ -278,10 +386,19 @@ class EditorialPolicy:
     async def record_published(self, post):
         if not post.tid or int(post.uin) != BOT:
             return
-        plan = await self.visual_plan(post.text)
+        run = self._run.get()
+        key = text_key(post.text)
+        owned = run and run.issued and run.issued.key == key
+        if not owned:
+            plan = await self.visual_plan(post.text)
         async with aiosqlite.connect(self.db_path) as db:
+            if owned:
+                # A confirmed write can outlive its draft. Keep the receipt, never a successor's topics.
+                stamp, raw = await _candidate(db, key)
+                plan = (json.loads(raw) if stamp == run.issued else
+                        {'diary': True, 'day': run.day, 'kind': '晚间日记'})
             await db.execute('INSERT OR IGNORE INTO qzone_editorial_posts(tid,text_key,plan,created_at) VALUES(?,?,?,?)',
-                (str(post.tid), text_key(post.text), json.dumps(plan, ensure_ascii=False), int(post.create_time)))
+                (str(post.tid), key, json.dumps(plan, ensure_ascii=False), int(post.create_time)))
             await db.commit()
 
     async def review_image(self, text, path):

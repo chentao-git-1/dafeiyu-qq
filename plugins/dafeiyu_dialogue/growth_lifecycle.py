@@ -12,6 +12,7 @@ from astrbot.api import logger
 from dafeiyu.dialogue.growth import GrowthStore,GLOBAL,own_experiences,world_experiences,preference_experiences,relation,perspective,supported_state,feeling_context
 from dafeiyu.dialogue.growth_policy import assess as assess_growth
 from dafeiyu.dialogue import growth_archive as archive
+from . import review_commitments
 
 
 class _GrowthYield(Exception):
@@ -195,6 +196,8 @@ class GrowthLifecycle:
                     claim['packet']['stable_profile']=identity_profile()
                     if scope['scope']==GLOBAL:
                         await asyncio.to_thread(store.review_feelings,claim,self.world_reflections())
+                    elif progress:=await review_commitments.check(self,scope,claim['packet']):
+                        claim['packet'][review_commitments.FIELD]=progress
                     async def call(prompt,policy):
                         return await self._growth_text(provider,prompt,policy,catchup)
                     proposal,accepted=await assess_growth(claim['packet'],call)
@@ -203,7 +206,20 @@ class GrowthLifecycle:
                     if state.get('world_unavailable'):raise ValueError('FishWorld evidence unavailable during consolidation')
                     if scope['scope']==GLOBAL:
                         await asyncio.to_thread(store.review_feelings,claim,self.world_reflections(),verify=True)
-                    return int(await asyncio.to_thread(store.finish,claim,proposal,accepted))
+                    elif accepted and review_commitments.FIELD in claim['packet']:
+                        # A later receipt or withdrawal invalidates the comparison. No extra evaluation.
+                        accepted=await review_commitments.verify(self,scope,claim['packet'],proposal)
+                    applied=await asyncio.to_thread(store.finish,claim,proposal,accepted)
+                    if topic:=claim.get('revisited_topic'):
+                        # A hold leaves the trait revision intact. Suppress just the obsolete hint
+                        # until the next ordinary network refresh, without evicting other contexts.
+                        views=getattr(self,'_growth_views',{})
+                        situations=views.get(GLOBAL,{}).get('situations',{})
+                        if topic in situations:
+                            revised=dict(situations[topic])
+                            revised.pop('曾想试试（可改变）',None)
+                            self._growth_views={**views,GLOBAL:dict(views[GLOBAL],situations={**situations,topic:revised})}
+                    return int(applied)
                 except asyncio.CancelledError:
                     await asyncio.to_thread(store.finish,claim,error='CancelledError')
                     raise

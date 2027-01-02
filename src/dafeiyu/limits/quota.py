@@ -5,6 +5,7 @@ Only identifiers and timestamps are stored; no message bodies or credentials.
 
 import datetime as dt
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -71,7 +72,7 @@ class ReplyLedger:
 
     @contextmanager
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=5)
+        db = _connect_db(self.path, timeout=5)
         try:
             with db:
                 yield db

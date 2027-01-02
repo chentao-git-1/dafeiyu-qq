@@ -56,7 +56,7 @@ RULES = '''
 from dafeiyu.memory.content import content_text
 
 
-@register('dafeiyu_natural_chat', 'Local', '有主见的自然相处与有据可查的往来片段', '0.11.4')
+@register('dafeiyu_natural_chat', 'Local', '有主见的自然相处与有据可查的往来片段', '0.11.5')
 class NaturalChat(Star):
     dialogue_context_protocol = 4
 
@@ -474,38 +474,85 @@ class NaturalChat(Star):
 
     @filter.after_message_sent()
     async def remember_delivered_reply(self, event):
-        if event.get_extra('dafeiyu_semantic_forgetting',False):return
-        if event.get_extra('dafeiyu_generation_contract',False) and not event.get_extra('dafeiyu_generation_valid',False):return
-        if not event.get_extra('jingjing_style_prepared', False):
-            return
+        # Bound privacy checks before queueing. This clock never supplies a QQ receipt.
+        hook_at=time.time()
+
+        def eligible():
+            return (not event.get_extra('dafeiyu_semantic_forgetting',False)
+                    and (not event.get_extra('dafeiyu_generation_contract',False)
+                         or event.get_extra('dafeiyu_generation_valid',False))
+                    and event.get_extra('jingjing_style_prepared',False))
+
+        if not eligible():return
         try:
             uid = self.actor(event)
         except ValueError:
             return
         receipts=confirmed_receipts(event)
-        if len(receipts)<=event.get_extra('jingjing_receipts_seen',0):return
+        count=len(receipts)
+        if count<=event.get_extra('jingjing_receipts_seen',0):return
         text=reply_text(receipts, event)
         if not text:return
+        # The live receipt list and runner tickets may change during a write.
+        # Resolve them on the QQ loop before yielding. Workers get only values.
+        origin=event.unified_msg_origin
         mid = str(getattr(event.message_obj, 'message_id', '') or '')
         raw=getattr(event.message_obj,'raw_message',{}) or {};stamp=raw.get('time')
-        observed=stamp if type(stamp) in (int,float) and 0<stamp<=time.time()+300 else None
-        self.interaction_store().record_reply(uid, event.unified_msg_origin, mid, text,observed_at=observed)
-        if not event.get_extra('fishworld_wake_id'):
+        observed=stamp if type(stamp) in (int,float) and 0<stamp<=hook_at else hook_at
+        # Retries and later bubbles include earlier text from this same event.
+        # Keep its earliest privacy bound separate from the delivery evidence.
+        prior=event.get_extra('jingjing_receipts_privacy_at')
+        if type(prior) in (int,float) and 0<prior<=observed:
+            observed=prior
+        else:
+            event.set_extra('jingjing_receipts_privacy_at',observed)
+        wake=bool(event.get_extra('fishworld_wake_id'))
+        if not wake:
             extra=event.get_extra('dafeiyu_native_followups') or {}
             # Only the native runner knows which tickets it consumed. Others
             # receive their own reply and must not be recorded a second time.
             followups=[(key,words,at) for key,(ticket,words,at) in extra.items()
                        if ticket.consumed and any(r.get('kind')=='reply' and r.get('text')
                        and (r.get('at') or 0)>=at for r in receipts)]
-            store=self.exchange_store()
-            args=(uid,event.unified_msg_origin,mid,self.input_snapshot(event)['text'],text)
-            if followups:
-                await asyncio.to_thread(store.record,*args,append=True,observed_at=observed,confirmed=True,followups=followups)
-            else:
-                stored=store.record(*args,append=True,observed_at=observed,confirmed=True)
-                if stored and event.get_extra('dafeiyu_qq_markdown') and getattr(self,'_markdown',None):
-                    self._markdown.submit(event,args[3])
-        event.set_extra('jingjing_receipts_seen',len(receipts))
+            human=self.input_snapshot(event)['text']
+
+        def write_reply():
+            self.interaction_store().record_reply(uid,origin,mid,text,observed_at=observed)
+
+        def write_exchange():
+            options={'followups':followups} if followups else {}
+            return self.exchange_store().record(uid,origin,mid,human,text,append=True,
+                                                observed_at=observed,confirmed=True,**options)
+
+        # Both stores use interaction.db. Keep delivery order across hooks,
+        # including the seen check and Markdown submission on the QQ loop.
+        if not hasattr(self,'_receipt_lock'):
+            self._receipt_lock=asyncio.Lock()
+
+        async def commit():
+            async with self._receipt_lock:
+                if count<=event.get_extra('jingjing_receipts_seen',0) or not eligible():return
+                await asyncio.to_thread(write_reply)
+                if not wake:
+                    if not eligible():return
+                    stored=await asyncio.to_thread(write_exchange)
+                    if (stored and not followups and eligible() and event.get_extra('dafeiyu_qq_markdown')
+                            and getattr(self,'_markdown',None)):
+                        self._markdown.submit(event,human)
+                event.set_extra('jingjing_receipts_seen',count)
+
+        # A cancelled hook cannot stop SQLite. Finish even a queued delivery
+        # before propagating cancellation, without leaving an unobserved task.
+        pending=asyncio.create_task(commit())
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError as cancelled:
+            while not pending.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait((pending,))
+            if not pending.cancelled() and pending.exception() is not None:
+                raise cancelled from pending.exception()
+            raise
 
     @filter.on_llm_tool_respond(priority=-sys.maxsize)
     async def remember_tool_delivery(self,event,tool,arguments,result):
@@ -719,7 +766,7 @@ class NaturalChat(Star):
             counts={r['kind']:r['n'] for r in c.execute('SELECT kind,count(*) n FROM episodes GROUP BY kind')}
         with self.interaction_store().connect() as c:
             preference_count=c.execute('SELECT count(*) FROM preferences').fetchone()[0]
-        return json_response({'enabled':True,'version':'0.11.4','self_profile_version':self_profile()['version'],
+        return json_response({'enabled':True,'version':'0.11.5','self_profile_version':self_profile()['version'],
             'scoped_expiring_facts':True,'current_tool_receipts_required':True,
             'confirmed_delivery_only':True,'exchange_cleanup':self.exchange_store().cleanup_status(),
             'exchange_cleanup_error':getattr(self,'maintenance_error',None),

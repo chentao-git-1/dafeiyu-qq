@@ -6,6 +6,7 @@ import json
 import math
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 
 from dafeiyu.world.photo_threads import digest
 from . import friend_archive as archive
@@ -106,7 +107,7 @@ def remember(db,ctx,peer,name,at,own,channel):
 
 def attributed(path,scope,actor,origin,cutoff,now):
     if not path.is_file() or path.resolve()!=path:return []
-    with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=.35)) as db:
+    with closing(_connect_db(path.as_uri()+"?mode=ro",uri=True,timeout=.35)) as db:
         db.execute("PRAGMA query_only=ON")
         tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "scopes" not in tables or not db.execute(

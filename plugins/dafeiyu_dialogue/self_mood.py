@@ -113,6 +113,16 @@ async def validated_evidence(plugin, event, audience=""):
     _, _, current = await describe(plugin, event, context["offered_view"])
     if current != offered or fish_instance(plugin) is not fish or fish.mood_scope(event) != context["scope"]:
         raise ValueError("Mood evidence was withdrawn or corrected")
+    # Keep the original f1/f2 keys even if the order of live strengths changed.
+    # Omit already faded causes before review, and invalidate an in-flight
+    # review if a cause it actually received subsequently disappeared.
+    live=fish.read_self_mood(event,context["scope"])
+    active={(f.get("source"),f.get("tone"),f.get("at")) for f in (live or {}).get("feelings",())}
+    for i,f in enumerate(context["offered_view"].get("feelings",()),1):
+        if (f.get("source"),f.get("tone"),f.get("at")) not in active:
+            current.pop("mood:f"+str(i),None)
+    if context.setdefault("reviewed_feelings",frozenset(current))!=frozenset(current):
+        raise ValueError("Mood evidence changed during review")
     return current
 
 
@@ -153,6 +163,9 @@ async def prepare(plugin, event, human):
         event.set_extra(TURN, {"scope": scope, "turn": turn, "sources": sources, "receipts": {}, "mid": message_id,
                                "available": available, "tone": view["tone"], "evidence": evidence,
                                "origin": event.unified_msg_origin, "offered_view": view})
+    if verified_wake and events and message_id:
+        from . import mood_links
+        await mood_links.prepare_history(plugin,event)
     packet = {"听澜自己的心情": view["score"], "感受": details or view["tone"], "本轮来源": offered}
     if offered:
         packet["本轮选择"] = "这件事让你有了什么感受？在 self_mood.feelings 写下你的选择，心情如常填空数组。"
@@ -175,6 +188,17 @@ def record_action(event, name, args, text):
             ("好的，","好的。","你买了","你付了","你花了","你打包了","你把",
              "你换","换上","开始","你吃","你喝","你洗","你睡","你穿","你做","已换","已完成","已更新","已经换")):
         return
+    if name == "world_update":
+        from dafeiyu.world.wardrobe import ACK, worn_item
+        # Check the unabridged receipt before a quote can omit the actor or a failure.
+        head = lines[0].strip()
+        if (not isinstance(args.get("outfit"), str) or not args["outfit"].strip() or not worn_item(head)
+                or re.search(r"失败|没成功|未成功|未完成|未生效|还没换好|分钟后换好", text)):
+            return
+        end = ACK.match(head).end()
+        text = head[:end + 1] if head[end:].startswith(("。", "！", "!")) else head[:end]
+        if len(text) > 64 or not text.isprintable():
+            return
     if name=="world_say":
         from .handovers import SAY_RECEIPT
         if not SAY_RECEIPT.match(lines[0]) and not lines[0].startswith(("已说出","已发送","留言已送达")):
@@ -272,6 +296,9 @@ def grounded_change(context, choice, legacy):
     if key == "chat":
         cause = {"kind": "chat", "mid": context["mid"], "start": start, "size": len(quote),
                  "digest": excerpt_digest(source[0], source[2], quote)}
+    elif key.startswith("world_update:"):
+        # Keep the verified action even if the selected excerpt names only the garment.
+        cause = {"kind": "world_update", "text": source[2]}
     else:
         cause = {"kind": "event" if key.startswith(("event","encounter")) else key.partition(":")[0], "text": quote}
     change = {"source": source[0], "at": source[1], "tone": choice.get("tone"), "delta": delta,
@@ -311,8 +338,21 @@ def reported_feeling(plugin, event, context, spoken):
     fish = fish_instance(plugin)
     if not callable(getattr(fish, "follow_scope", None)) or fish.follow_scope(event) != context["scope"]:
         return None
-    statements = {m[1] for sentence in re.split(r"[。！!；;\n]", spoken)
-                  if not NON_CURRENT.search(sentence) and (m := SELF_REPORT.search(sentence))}
+    from dafeiyu.dialogue.qq_bonds import direct_evidence
+    statements = set()
+    for sentence in re.split(r"[。！!；;\n]",spoken):
+        sentence=sentence.strip()
+        if (not sentence or NON_CURRENT.search(sentence) or
+                re.search(r"前几天|前两天|那天|上周|上次|一开始|过去|曾经|当初|之前|方才",sentence)):
+            continue
+        report=SELF_REPORT.search(sentence)
+        if not direct_evidence(sentence,report[0] if report else sentence):continue
+        if re.search(r"(?:我|现在|这会儿)(?:已经|早就|完全|真的|一点也)*"
+                     r"(?:不(?:再)?(?:气|生气|难过|委屈|失落|开心|紧张|烦躁|低落)|没事|缓过来|平静下来)了",sentence):
+            statements.clear()
+        if report:
+            if re.search(r"现在|这会儿",report[0]):statements.clear()
+            statements.add(report[1])
     if len(statements) != 1:
         return None
     tone = statements.pop()

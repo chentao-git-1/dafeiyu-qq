@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 from dafeiyu.ports import TextProvider
 
@@ -36,7 +37,8 @@ class SelfJournal:
     @contextmanager
     def db(self):
         self.root.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(str(self.path), timeout=3)
+        # Attached by agenda.finish_plan in a cross-DB super-journal transaction; keep rollback journal.
+        db = _connect_db(str(self.path), timeout=3, wal=False)
         db.row_factory = sqlite3.Row
         try:
             with db:

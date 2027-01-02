@@ -73,6 +73,22 @@ def photo_intent(text):
 _GARMENT = r"[厚薄]?(?:毛衣|卫衣|睡衣|棉服|外套|开衫|衬[衣衫]|上衣|(?:长|短|牛仔)裤|裤子|连衣裙|裙子)"
 _BARE_GARMENT = re.compile(rf"(?:[深浅青{_COLORS}]{{1,3}}(?:色的?)?)?{_GARMENT}")
 _FULL_FRAME = re.compile(r"(?:全身|腿和脚|从头到脚)(?:(?:都|完整)?(?:入镜|出镜|取景|构图|镜头|特写|照)|$)")
+_PEER_CHANGE = re.compile(r"^(?:给|让|帮|替)?([\w·/-]{1,20}?)(#[1-9]\d{0,11})?(?:本人)?(?:换成|换了身|改穿|换穿)")
+
+
+def _peer_costume(part, request):
+    """Keep an unnumbered change only for a sitter the viewer actually named."""
+    match = _PEER_CHANGE.match(part)
+    if not match or "听澜" in match[1]:
+        return False
+    if match[2]:
+        return True
+    name = match[1]
+    if name in ("我", "你", "自己", "本人", "这里", "现在", "今天", "衣服", "把衣服"):
+        return False
+    target = re.compile(rf"(?:给|让|帮|替|^){re.escape(name)}(?:本人)?(?:换成|换上|穿上|改穿|换穿|换一身)")
+    return any(target.search(clause) and not re.search(r"不用|不要|不必|别|取消|不想", clause)
+               for clause in re.split(r"[，,。；;！？!?\n]", request))
 
 
 def portrait_prompt(prompt, worn):
@@ -95,18 +111,27 @@ def portrait_prompt(prompt, worn):
         if re.search(r"自拍|正脸|看向镜头", prompt or ""):
             prompt = "从听澜的视角取景"
         return ("听澜此刻看到的景物。" + ((place + "。") if place else "") + (prompt or ""))[:1500]
+    if worn.get("photographer_only"):
+        # Keep the sitter's layers together until their own card has been checked.
+        return (prompt or "")[:1500]
     look = worn.get("look") or ""
     names = sorted({s for s in (*worn.get("wardrobe_names", ()), worn.get("name"), look) if isinstance(s,str) and s},
                    key=len, reverse=True)
     legacy = rf"(?:[\u3400-\u9fff]{{1,3}}色的?|[\u3400-\u9fff]?[青{_COLORS}])?{_GARMENT}"
     item = "(?:" + "|".join([*map(re.escape, names), legacy]) + ")"
     outfit = item + r"(?:(?:搭配|和|与|配|、)" + item + ")*"
-    wearing = re.compile(r"(^[她我]?|陈听澜|听澜)(?:正?穿着|身穿|穿的是|穿了|以前的|原先的)" + outfit)
+    # Bare 穿 also occurs in the planner's own portrait drafts. Only extend the
+    # match when the subject is explicit, not e.g. a friend or a doll she holds.
+    wearing = re.compile(r"(^[她我]?|陈听澜|听澜)(?:正?穿着|身穿|穿的是|穿了|以前的|原先的|(?<=听澜)穿(?!上|回|过|的))" + outfit)
     equipped = worn.get("accessories") or ()
     scene = []
     for part in re.split(r"[，,。；;\n]+", str(prompt or "")):
         part = part.strip()
         if not part or part in names or _BARE_GARMENT.fullmatch(part):
+            continue
+        if _peer_costume(part, worn.get("costume_request", "")):
+            # A named resident's requested look is not a stale edit to Tinglan's wardrobe.
+            scene.append(part)
             continue
         if re.search(r"换成|换了身|改穿|换穿|这里换|是家里的", part) and re.search(_GARMENT + r"|阔腿裤|拖鞋", part):
             continue
@@ -452,9 +477,14 @@ async def guard_draw(plugin,event,*,sending=False):
     active=plugin.active_portraits.get(scope)
     if sending and active is not event:
         return None,"照片任务状态=已结束"
-    if sending and event.get_extra("dafeiyu_background_picture"):
-        latest=await current_route(plugin.context,event,scope,details=True)
-        if not fresh(latest,time.time()) or not fish_for(plugin,event,scope) or f.get("cancelled"):
+    if sending and (job:=event.get_extra("dafeiyu_background_picture")):
+        event.set_extra("dafeiyu_photo_recheck_unavailable",False)
+        latest=await current_route(plugin.context,event,scope,details=True,photo_recheck=True)
+        if (plugin.active_portraits.get(scope) is not event or not fish_for(plugin,event,scope)
+                or f.get("cancelled") or not job.live()):
+            return None,"照片任务状态=请求或会话已变化，未发送"
+        if not fresh(latest,time.time()):
+            event.set_extra("dafeiyu_photo_recheck_unavailable",True)
             return None,"照片任务状态=当前场景未核实，未发送"
         f["view"]=latest
         f["photo_lookup_at"]=time.time()

@@ -9,6 +9,7 @@ import sqlite3
 
 from dafeiyu.memory import owner_days as days
 from dafeiyu.memory.exchanges import forget_spec
+from dafeiyu.memory.quote_evidence import checked_quotes
 from .catalog import MemoryCatalog
 from .contracts import MemoryItem
 from .old_quotes import context_first, usable_reply
@@ -161,7 +162,7 @@ def exchange_moments(root, now, after, *, ids=(), dates=None, cues=(), keys=(), 
     path = Path(root)/'plugin_data/dafeiyu_natural_chat/interaction.db'
     args = [days.OWNER, days.ORIGIN, after, now, now-days.DAYS*DAY]
     table = 'owner_daily' if highlights else 'owner_highlights'
-    sql = f'''SELECT e.id,e.human,e.reply,e.at,h.day,h.facet,h.importance
+    sql = f'''SELECT e.id,e.message_id,e.human,e.reply,e.at,h.day,h.facet,h.importance
               FROM {table} h JOIN exchanges e ON e.id=h.exchange_id
               WHERE e.qq=? AND e.origin=? AND e.confirmed=1 AND e.at>? AND e.at<=?
               AND (e.at>=? OR h.importance>=9) AND e.message_id NOT GLOB 'fishworld_*' '''
@@ -188,7 +189,8 @@ def exchange_moments(root, now, after, *, ids=(), dates=None, cues=(), keys=(), 
         sql += 'ORDER BY h.day DESC,h.importance DESC,e.at DESC LIMIT 540'
     else:
         sql += 'ORDER BY h.importance DESC,e.at DESC LIMIT 180'
-    for row in _read(path, sql, tuple(args)):
+    rows = _read(path, sql, tuple(args))
+    for row in checked_quotes(path, rows, days.ORIGIN, actor=days.OWNER):
         human, reply = row['human'], row['reply']
         if (not days.safe(human) or not days.safe(reply) or not usable_reply(reply) or days.FICTION.search(human)
                 or days.THIRD_PARTY.search(human) or row['facet']==days.OLD):

@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 
 from astrbot.core.agent.mcp_client import MCPClient, MCPTool
@@ -50,7 +51,7 @@ class Attempts:
         if not db.is_file():
             return
         try:
-            with closing(sqlite3.connect(db, timeout=.25)) as con:
+            with closing(_connect_db(db, timeout=.25)) as con:
                 if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_pending'").fetchone():
                     for key, started, purpose in con.execute(
                             "SELECT key,started,purpose FROM action_pending WHERE scope=?", (scope,)):
@@ -68,7 +69,7 @@ class Attempts:
         self.pending[key] = started
         if purpose=="shift":self.shift_pending.add(key)
         self.db.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.db, timeout=1)) as con, con:
+        with closing(_connect_db(self.db, timeout=1)) as con, con:
             con.execute("CREATE TABLE IF NOT EXISTS action_pending(scope TEXT,key TEXT,started REAL,"
                         "purpose TEXT,PRIMARY KEY(scope,key))")
             con.execute("INSERT OR REPLACE INTO action_pending VALUES(?,?,?,?)",
@@ -77,7 +78,7 @@ class Attempts:
     def clear(self, key):
         if key not in self.pending:
             return
-        with closing(sqlite3.connect(self.db, timeout=1)) as con, con:
+        with closing(_connect_db(self.db, timeout=1)) as con, con:
             con.execute("DELETE FROM action_pending WHERE scope=? AND key=?", (self.scope, key))
         self.pending.pop(key, None)
         self.shift_pending.discard(key)

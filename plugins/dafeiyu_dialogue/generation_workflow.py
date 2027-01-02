@@ -10,6 +10,7 @@ import json
 from datetime import datetime
 from astrbot.api import logger
 from .experience import tool_started
+from dafeiyu.runtime import diagnostics as reply_diag
 from . import action_continuity, fact_check, private_diary, self_mood, turn_audit, turn_progress
 from dafeiyu.dialogue.review import review, verify_revision, packet_key, ReviewResult, UNAVAILABLE, SCHEMA_RETRY
 from dafeiyu.dialogue.self_state import self_state
@@ -103,7 +104,8 @@ def start_direct_reads(plugin,event,req,human):
               started=time.monotonic(),tool=tool)
     async def overview():
         if not world_prefetch.direct_valid(plugin,event,read):return None
-        return await asyncio.wait_for(tool.call(ContextWrapper(context=None,tool_call_timeout=5)),5)
+        with reply_diag.phase('status_read',event):
+            return await asyncio.wait_for(tool.call(ContextWrapper(context=None,tool_call_timeout=5)),5)
     read["overview"]=asyncio.create_task(overview())
     if (fact_check.progress.status_question(human) in ("activity","place")
             and not fact_check.OTHER_TASK.search(human) and not event.get_extra(fact_check.KEY)):
@@ -347,6 +349,7 @@ class GenerationWorkflow:
             event.set_extra(world_prefetch.LATEST,(scope,view.evidence()))
         if event.get_extra('dafeiyu_direct_now_question'):
             self.review_stats['private_current_first_round']+=1
+            reply_diag.increment('status_prefetched',event)
         if direct_read:
             direct_read["row"]=event.get_extra(world_prefetch.LATEST)[1]
             event.set_extra(world_prefetch.DIRECT_READ,direct_read)
@@ -752,8 +755,11 @@ class GenerationWorkflow:
                 if body != before_repair and body_changed_by == 'none':
                     body_changed_by = 'repair_spans'
                 before_grounded = body
-                body=await self.grounded_wording(event,body,final=True,memory=materials["memory"])
+                with reply_diag.phase('grounding',event):
+                    body=await self.grounded_wording(event,body,final=True,memory=materials["memory"])
                 body=turn_progress.without_city_echo(event,body)
+                if body and getattr(event.get_extra('dafeiyu_background_picture'),'detached',False):
+                    body=turn_progress.without_draw_echo(event,body) or body
                 if body and photo_reply.confirmed_image(event):
                     body=turn_progress.without_draw_echo(event,body)
                     if not body:
@@ -776,7 +782,7 @@ class GenerationWorkflow:
                         body=closing or fact("对话收尾","回应当前一句，不引出行程或额外安排",mode="闲聊")
                         if body_changed_by == 'none':
                             body_changed_by = 'travel_tail'
-                body=await express(self,event,body)
+                body=await express(self,event,body,draft=before_grounded if turn.origin==continuity.ORIGIN else None)
             f=event.get_extra(FLOW)
             if not sent and turn.origin==continuity.ORIGIN:
                 body=continuity.public_text(body)

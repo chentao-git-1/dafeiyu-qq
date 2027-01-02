@@ -1,17 +1,24 @@
-"""Reconcile only recent, unanswered, trusted private QQ turns after a reconnect."""
+"""Reconcile trusted private QQ arrivals, interrupted follow-ups and reconnects."""
 import asyncio
 from collections import Counter
 from contextlib import closing
+from dataclasses import dataclass
 import hashlib
 import json
 import logging
+import math
 import re
 import sqlite3
+from dafeiyu.storage import connect as _connect_db
 import time
 import weakref
 
+from dafeiyu.dialogue.companionship import closes_previous_topic
+from dafeiyu.media.drawing.intent import detect_intent
 from dafeiyu.memory.continuity import OWNER, BOT
+from dafeiyu.memory.exchanges import forget_request
 from dafeiyu.memory.interaction import SENSITIVE, privacy_time
+from dafeiyu.memory.state import forbidden
 from dafeiyu.runtime.outbound import PREFIX
 
 LOG = logging.getLogger(__name__)
@@ -29,6 +36,33 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS inbox_receipts (
     CREATE INDEX IF NOT EXISTS inbox_receipt_time ON inbox_receipts(received);"""
 # Monotone so a delayed background write can never reopen a settled turn.
 OPEN, CLAIMED, UNSAFE, DONE = 1, 2, 3, 4
+
+# A consumed tool-loop ticket may have no answer. Keep ordinary discussion
+# separate from requests to operate something, including another paid render.
+OPERATION = re.compile(r'帮我|替我|给我|生成|重发|发送|转发|买|卖|送给|打车|出发|换上|报名|领取|预约|'
+                       r'取消|执行|调用|开工|接单|下厨|收菜|https?://|world_|dafeiyu_|\[SYSTEM|<!--|'
+                       r'【当前消息】|【资料结束】|```|^\s*[/!！#.]', re.I | re.M)
+FOLLOWUP_WINDOW = 300
+
+
+@dataclass(repr=False)
+class Unanswered:
+    parent: str
+    epoch: int
+    notes: dict[str, tuple[str, float]]
+    offered_to: str = ''
+
+    def texts(self):
+        # Withdrawals and expiry still apply between tool calls on the same turn.
+        now = time.time()
+        return tuple(text for text, at in self.notes.values() if 0 <= now-at < FOLLOWUP_WINDOW)
+
+
+def private_barrier(event):
+    text = getattr(event,'message_str','') or ''
+    return (event.get_extra('dafeiyu_semantic_forgetting') or event.get_extra('agent_stop_requested')
+            or event.get_extra('dafeiyu_privacy_action') not in (None, 'none')
+            or forbidden(text) or forget_request(text) is not None or SENSITIVE.search(text))
 
 
 def ticket(mid):
@@ -103,18 +137,23 @@ class Inbox:
         self.online_at=0
         self.revision=0
         self.enabled=False
+        self.captures={}
+        self.withdrawn=set()
+        self.current_request=None
+        self.unanswered=None
+        self.expiry=None
 
     def install(self):
         self.path.parent.mkdir(parents=True,exist_ok=True)
         if self.path.resolve()!=self.path:raise ValueError('invalid inbox path')
-        with closing(sqlite3.connect(self.path,timeout=3))as db,db:
+        with closing(_connect_db(self.path,timeout=3))as db,db:
             db.executescript(SCHEMA)
             db.execute('DELETE FROM inbox_receipts WHERE received<?',(time.time()-7*86400,))
         self.path.chmod(0o600)
         self.enabled=True
 
     def store(self, keys, state):
-        with closing(sqlite3.connect(self.path,timeout=3))as db,db:
+        with closing(_connect_db(self.path,timeout=3))as db,db:
             db.executemany("""INSERT INTO inbox_receipts VALUES(?,?,?)
                  ON CONFLICT(ticket) DO UPDATE SET state=max(state,excluded.state)""",
                  [(ticket(k),time.time(),state)for k in keys])
@@ -139,10 +178,105 @@ class Inbox:
         self.live.add(mid)
         event.set_extra(TOKEN,event.get_extra(RECOVERY) or (mid,))
         self.record(event,OPEN)
+        text=getattr(event,'message_str','') or ''
+        if self.unanswered or self.captures:
+            if forbidden(text) or forget_request(text) is not None or '撤回' in text:
+                self.clear_unanswered()
+                self.captures.clear()
+
+    def withdrawn_message(self,raw):
+        if (raw.get('post_type')!='notice' or raw.get('notice_type')!='friend_recall'
+                or str(raw.get('self_id'))!=BOT or str(raw.get('user_id'))!=OWNER or raw.get('group_id')):
+            return
+        mid=str(raw.get('message_id',''))
+        if not MID.fullmatch(mid):return
+        if mid in self.live:self.withdrawn.add(mid)
+        self.captures.pop(mid,None)
+        for children in self.captures.values():children.pop(mid,None)
+        if self.unanswered:
+            self.unanswered.notes.pop(mid,None)
+            if not self.unanswered.notes or mid in (self.unanswered.parent,self.unanswered.offered_to):
+                self.clear_unanswered()
+
+    def captured(self,event,capture):
+        """Bind the framework ticket to an independently authenticated arrival."""
+        parent=getattr(capture,'target_run_id',None)
+        mid=eligible_event(event)
+        if (mid and mid!=parent and parent in self.live and getattr(capture,'umo',None)==ORIGIN
+                and mid not in self.withdrawn and parent not in self.withdrawn
+                and event.get_extra(TOKEN)==(mid,) and not event.get_extra(RECOVERY)
+                and not event.get_extra('cron_payload') and not private_barrier(event)):
+            self.captures.setdefault(parent,{})[mid]=capture.ticket
+
+    def clear_unanswered(self):
+        if self.expiry:
+            self.expiry.cancel()
+            self.expiry=None
+        if self.unanswered:self.unanswered.notes.clear()
+        self.unanswered=None
+
+    def prepare_followups(self,event,request):
+        # The next actual owner request gets one opportunity. Never re-enqueue
+        # the old messages or present them as new user input, evidence or consent.
+        request._dafeiyu_interrupted_followups=None
+        if not self.enabled or self.closed or event.get_extra('cron_payload'):return
+        mid=eligible_event(event)
+        if not mid or event.get_extra(TOKEN)!=(mid,) or event.get_extra(RECOVERY):return
+        pending=self.unanswered
+        self.current_request=mid
+        if not pending:return
+        epoch=event.get_extra('dafeiyu_context_epoch')
+        if (pending.offered_to or type(epoch) is not int or pending.epoch!=epoch
+                or mid==pending.parent or mid in pending.notes or mid in self.withdrawn
+                or not event.get_extra('dafeiyu_generation_contract')
+                or event.get_extra('dafeiyu_native_request') is not request
+                or not getattr(request,'_dafeiyu_companion_turn',False)
+                or private_barrier(event) or COMMAND.search(event.message_str or '')):
+            self.clear_unanswered()
+            return
+        pending.offered_to=mid
+        request._dafeiyu_interrupted_followups=pending.texts
+        self.stats['followups_offered']+=len(pending.texts())
+
+    def remember_unanswered(self,event,state,receipts,captured):
+        epoch=event.get_extra('dafeiyu_context_epoch')
+        if (self.closed or not state or not state.get('reply_expected')
+                or not (state.get('expired') or state.get('delivery_failed') or not state.get('completed'))
+                or type(epoch) is not int or not event.get_extra('dafeiyu_generation_contract')
+                or self.current_request!=eligible_event(event) or event.get_extra(RECOVERY)
+                or private_barrier(event)):return
+        replies=[r for r in receipts if r.get('kind')=='reply' and (r.get('text') or r.get('media_types'))]
+        if any(type(r.get('at')) not in (int,float) or not math.isfinite(r['at']) for r in replies):return
+        last=max((r['at'] for r in replies),default=0)
+        now=time.time()
+        notes={}
+        available=1200  # Same text budget as a private exchange, keep entire messages only.
+        followups=event.get_extra('dafeiyu_native_followups') or {}
+        for mid,(ticket,text,at) in reversed(followups.items()):
+            if (captured.get(mid) is not ticket or not ticket.consumed or not ticket.resolved.is_set()
+                    or ticket.text!=text or not last<at<=now or now-at>=FOLLOWUP_WINDOW):
+                continue
+            if closes_previous_topic(text):break
+            if (not 0<len(text)<=available or COMMAND.search(text) or OPERATION.search(text)
+                    or SENSITIVE.search(text) or forbidden(text) or forget_request(text) is not None
+                    or detect_intent(text,previous=True)!='none'):
+                continue
+            notes[mid]=(text,at)
+            available-=len(text)
+        if notes:
+            self.clear_unanswered()
+            self.unanswered=Unanswered(self.current_request,epoch,dict(reversed(notes.items())))
+            self.stats['followups_interrupted']+=len(notes)
+            remaining=FOLLOWUP_WINDOW-(now-max(at for _,at in notes.values()))
+            self.expiry=asyncio.get_running_loop().call_later(remaining,self.clear_unanswered)
 
     def finish(self,event,cancelled,state):
         if not event.get_extra(TOKEN):return
-        self.live.discard(str(event.message_obj.message_id))
+        mid=str(event.message_obj.message_id)
+        self.live.discard(mid)
+        self.withdrawn.discard(mid)
+        if self.unanswered and self.unanswered.offered_to==mid:self.clear_unanswered()
+        captured=self.captures.pop(mid,None)
         receipts=event.get_extra('dafeiyu_confirmed_delivery') or ()
         if any(x.get('kind')=='reply' for x in receipts):
             self.record(event,DONE)
@@ -151,10 +285,12 @@ class Inbox:
         elif not cancelled:
             # Intentional quiet, duplicate/malformed and merged turns aren't lost work.
             self.record(event,DONE)
+        if captured and not cancelled:
+            self.remember_unanswered(event,state,receipts,captured)
 
     def _read(self,path,sql,args):
         if not path.is_file() or path.resolve()!=path:raise ValueError('missing store')
-        with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=2))as db:
+        with closing(_connect_db(path.as_uri()+'?mode=ro',uri=True,timeout=2))as db:
             return {str(r[0])for r in db.execute(sql,args)}
 
     def gaps(self,rows,start,stop,online):
@@ -170,7 +306,7 @@ class Inbox:
         unrelated=self._read(self.initiative,"SELECT mid FROM share_dispatches WHERE started>=? AND outcome='delivered'",(start-1,))
         revoked=self._read(self.data/'dafeiyu_dialogue/learning.db',
             'SELECT mid FROM learning_sources WHERE owner=? AND origin=? AND revoked=1',(OWNER,ORIGIN))
-        with closing(sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True,timeout=2))as db:
+        with closing(_connect_db(self.path.as_uri()+'?mode=ro',uri=True,timeout=2))as db:
             states=dict(db.execute("SELECT ticket,state FROM inbox_receipts WHERE received>=?",(start-1,)))
         boundary=max((t for t,who,mid,_ in rows if who==BOT and mid not in unrelated),default=floor)
         pending={}
@@ -188,7 +324,7 @@ class Inbox:
         return list(pending.values())
 
     def claim(self,keys):
-        with closing(sqlite3.connect(self.path,timeout=2))as db,db:
+        with closing(_connect_db(self.path,timeout=2))as db,db:
             db.execute('BEGIN IMMEDIATE')
             if any(db.execute("SELECT 1 FROM inbox_receipts WHERE ticket=? AND state>=?",
                               (ticket(k),CLAIMED)).fetchone()for k in keys):
@@ -281,6 +417,9 @@ class Inbox:
 
     async def close(self):
         self.closed=True
+        self.captures.clear()
+        self.withdrawn.clear()
+        self.clear_unanswered()
         if self.job and not self.job.done():
             self.job.cancel()
             await asyncio.gather(self.job,return_exceptions=True)

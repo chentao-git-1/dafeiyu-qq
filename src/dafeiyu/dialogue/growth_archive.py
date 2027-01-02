@@ -4,7 +4,7 @@ import json
 import re
 
 from .growth import GLOBAL, digest, experience_id, relation
-from .growth_links import observation, subjects, directions, ANGLES
+from .growth_links import observation, subjects, directions, classify, ANGLES
 from .memory_weave import days, prepare, private_index, ref
 
 OWNER_SCOPE=relation(days.OWNER,days.ORIGIN)
@@ -18,7 +18,8 @@ def record_insight(db,claim,proposal,now):
     """Retain the speaker's optional review separately. A thought is never recycled as evidence."""
     note=proposal.get('reflection',{})
     ids=note.get('evidence_ids') or proposal.get('evidence_ids') or claim['packet']['new_evidence_ids']
-    if not ids:return
+    # Old rows can be shown for contrast. A note citing only those rows is a replay.
+    if not set(ids).intersection(claim['packet']['new_evidence_ids']):return
     details=[r.get('details',{}) for r in claim['packet']['experiences']]
     if any(d.get('nature')=='noticed_public_wording' for d in details):return
     safe={}
@@ -29,14 +30,20 @@ def record_insight(db,claim,proposal,now):
                 for d in details for v in (d.get('summary',''),d.get('condition','')) if isinstance(v,str)):continue
         safe[field]=text
     if safe:
-        db.execute('INSERT OR IGNORE INTO growth_insights VALUES(?,?,?,?,?,?)',
-            (claim['id'],claim['scope'],now,proposal['decision'],encode(ids),encode(safe)))
+        added=db.execute('INSERT OR IGNORE INTO growth_insights VALUES(?,?,?,?,?,?)',
+            (claim['id'],claim['scope'],now,proposal['decision'],encode(ids),encode(safe))).rowcount
+        if added and claim['scope']==GLOBAL and ('changed_mind' in safe or 'next_time' in safe):
+            topics={classify(r['details']) for r in claim['packet']['experiences'] if r['id'] in ids}
+            if len(topics)==1:claim['revisited_topic']=topics.pop()
 
 
-def earlier_thoughts(db,scope,rows,fresh):
+def earlier_thoughts(db,scope,rows,fresh,traits=()):
     """Revisit a previous intention when a related outcome arrives. Not an evidence ID."""
-    from .growth_links import classify
-    recent={classify(json.loads(r['payload'])) for r in fresh}
+    recent={}
+    for row in fresh:
+        subject=classify(json.loads(row['payload']))
+        recent[subject]=max(row['at'],recent.get(subject,0))
+    countered={key for trait in traits for key in trait.get('counter_ids',())}
     lookup={r['id']:r for r in rows}
     out={}
     for r in db.execute("SELECT at,note,links FROM growth_insights WHERE scope=? ORDER BY at DESC",(scope,)):
@@ -45,12 +52,18 @@ def earlier_thoughts(db,scope,rows,fresh):
         note=json.loads(r['note'])
         brief={k:note[k] for k in ('situation','next_time','changed_mind','alternative') if note.get(k)}
         if not brief:continue
-        for key in ids:
-            subject=classify(json.loads(lookup[key]['payload']))
-            if subject in recent and subject!='见闻' and any(row['at']>r['at'] and
-                    classify(json.loads(row['payload']))==subject for row in fresh):
-                out.setdefault(subject,dict(记录日=lookup[key]['day'],**brief))
-        if recent<=out.keys():break
+        details=[json.loads(lookup[key]['payload']) for key in ids]
+        topics={classify(d) for d in details}
+        if len(topics)!=1:continue
+        subject=topics.pop()
+        if subject=='见闻' or recent.get(subject,0)<=r['at'] or subject in out:continue
+        if countered.intersection(ids):
+            brief.pop('next_time',None)
+            brief['已有反例']=True
+        outcomes=list(dict.fromkeys(OUTCOME.get(d['outcome'],'未确定') for d in details if d.get('outcome')))
+        if outcomes:brief['所据结果']=outcomes
+        out[subject]=dict(记录日=max(lookup[key]['day'] for key in ids),**brief)
+        if recent.keys()<=out.keys():break
     return out
 
 
@@ -101,16 +114,22 @@ def materialize(store,scope,feelings,*,private=None,privacy=-1):
                 nodes=graph['nodes'],index=index,updated=now,public=public)
     situations=result['situations']=directions(graph['nodes'])
     by_id={x['id']:x for x in graph['nodes']}
+    decided=set()
     for thought in thoughts:
         refs=json.loads(thought['links'])
         if not refs or not set(refs)<=by_id.keys():continue
         note=json.loads(thought['note'])
         # Keep next steps situational. Never replay private wording into a
         # world decision, a public prompt or a different relationship.
-        if scope!=GLOBAL or not (idea:=note.get('next_time')):continue
+        if scope!=GLOBAL or not (note.get('next_time') or note.get('changed_mind')):continue
         themes={by_id[x]['topic'] for x in refs}
-        if len(themes)==1 and next(iter(themes)) in situations:
-            situations[next(iter(themes))].setdefault('曾想试试（可改变）',idea)
+        if len(themes)!=1:continue
+        topic=themes.pop()
+        if topic in decided or topic not in situations:continue
+        # A correction without a replacement is still a decision. Keep the history.
+        decided.add(topic)
+        if note.get('next_time') and not any(by_id[x].get('qualifies') for x in refs):
+            situations[topic]['曾想试试（可改变）']=note['next_time']
     result['projected']=projection(graph['nodes'])
     return result
 
