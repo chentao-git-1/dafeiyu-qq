@@ -805,12 +805,30 @@ class ProviderContracts:
                         if has_owner_pages(private_chat.private_request) and (proposed_names & PUBLIC_TOOLS):
                             _log_usage(response, nonce, started, call_scope, window=window, prefix=frame)
                             raise ValueError('Hidden public tool proposed with private diary context')
+                    if (frame and getattr(frame, 'shadowed_tools', None)
+                            and (set(getattr(response, 'tools_call_name', None) or ()) & frame.shadowed_tools)):
+                        # Discard any proposal referencing a wire-shadowed tool before the runner
+                        # sees it, and re-query once with only the real narrowed live tool set.
+                        _log_usage(response, nonce, started, call_scope, window=window, prefix=frame)
+                        frame.disabled = True
+                        frame.draw_schema_reused = False
+                        frame.shadowed_tools = frozenset()
+                        if private_chat and private_chat.private_request is not None:
+                            private_chat.private_request._dafeiyu_wire_shadow_tools = {}
+                        response = await call_provider(options)
+                        frame.observe(response)
+                        frame.mode = 'shadow_fallback'
+                        return response, call_scope
                     if (frame and frame.mode == 'draw_receipt'
                             and 'dafeiyu_draw' in (getattr(response, 'tools_call_name', None) or ())):
                         # Discard the entire unexecuted proposal. Re-query once with
                         # just the remaining live tools, before the runner sees it.
                         _log_usage(response, nonce, started, call_scope, window=window, prefix=frame)
                         frame.disabled = True
+                        frame.draw_schema_reused = False
+                        frame._compound_draw = None
+                        if getattr(frame, 'window', None) is not None:
+                            frame.window._compound_draw_schema = None
                         response = await call_provider(options)
                         frame.observe(response)
                         frame.mode = 'draw_fallback'

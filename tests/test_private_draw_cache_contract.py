@@ -257,7 +257,7 @@ class DrawHandoff(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(self.drawer.works.path)) as db:
             self.assertEqual(db.execute("SELECT state FROM drawing_jobs").fetchall(), [("rendering",)])
 
-    async def continue_turn(self, *, calls=2, allow_tool=False):
+    async def continue_turn(self, *, calls=2, allow_tool=False, receipt=False):
         events = [part async for part in self.runner.step()]
         self.outputs = [part.data["chain"].get_plain_text() for part in events if part.type == "llm_result"]
         self.assertEqual(len(self.packets), calls)
@@ -270,14 +270,18 @@ class DrawHandoff(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.live_draw, [True] + [False] * (calls - 1))
         for i, packet in enumerate(self.packets[1:], 1):
             if DRAW in names(packet):
-                self.assertEqual(i, 1)
-                self.assertEqual(self.frames[i], ("draw_pending", True))
-                self.assert_aligned(packet)
+                if allow_tool or receipt:
+                    self.assertEqual(self.frames[i], ("draw_receipt", True))
+                    self.assertEqual(packet["tool_choice"], "auto")
+                    self.assertEqual(json.dumps(packet["tools"], ensure_ascii=False),
+                                     json.dumps(self.packets[0]["tools"], ensure_ascii=False))
+                else:
+                    self.assertEqual(i, 1)
+                    self.assertEqual(self.frames[i], ("draw_pending", True))
+                    self.assert_aligned(packet)
             elif self.frames[i][0] == "draw_pending":
                 self.assertEqual(self.frames[i], ("draw_pending", False))
                 self.assertEqual(packet["tool_choice"], "none")
-            if allow_tool:
-                self.assertNotIn(DRAW, names(packet))
         self.assert_sdk_receipt(self.packets[1])
         return self.packets[1]
 
@@ -551,6 +555,7 @@ class PrivateDrawCache(DrawHandoff):
     async def test_a_second_task_keeps_normal_tool_selection(self):
         await self.start(words=REQUEST + "，" + FOLLOWUP)
         second = await self.check_other_action()
+        self.assertEqual(self.frames[1:], [("draw_receipt", True), ("draw_receipt", True)])
         self.assertIn(FOLLOWUP, str(second["messages"]))
 
     async def test_native_followup_survives_the_draw_receipt(self):
@@ -559,6 +564,7 @@ class PrivateDrawCache(DrawHandoff):
         self.assertTrue(self.ticket.consumed)
         self.assertTrue(self.event.get_extra("dafeiyu_native_followups"))
         second = await self.check_other_action()
+        self.assertNotIn(DRAW, names(second))
         self.assertIn(FOLLOWUP, str(second["messages"][-1]))
 
 

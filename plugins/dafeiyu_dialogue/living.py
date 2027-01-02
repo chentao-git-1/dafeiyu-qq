@@ -97,9 +97,10 @@ def avatar_context(context,book,event,req,ctx,page,observed,mood,body):
     if wearing and not observed.get("穿着") and not page.get('与本轮穿搭相符的表情'):
         same=stickers.wardrobe_options(context,wearing)
         if same:info['同款可选']=same
-    req.system_prompt+=avatar.POLICY
+    policy_text=avatar.POLICY
     if not event.get_extra(stickers.READY) and stickers.MENU not in req.system_prompt:
-        req.system_prompt+="\n手记Q版图名为"+stickers.MENU+"。"
+        policy_text+="\n手记Q版图名为"+stickers.MENU+"。"
+    req.system_prompt+="\n<!-- BEGIN_DAFEIYU_AVATAR_POLICY -->\n"+policy_text.lstrip("\n")+"\n<!-- END_DAFEIYU_AVATAR_POLICY -->"
     page["手记头像"]=info
     ctx["avatar_offered"]=True
 

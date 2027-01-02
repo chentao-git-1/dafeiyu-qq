@@ -51,6 +51,47 @@ def _draw_allowed(event):
     return _draw_schema_eligible(event) and allow_draw_line(event.message_str)
 
 
+def _decorate_tool_schema(event, original, threshold, req, *, record_flags=True):
+    tool = original
+    background = (tool.name == 'dafeiyu_draw' and event.unified_msg_origin==continuity.ORIGIN
+                  and event.get_extra("dafeiyu_generation_contract")
+                  and type(event.get_extra("dafeiyu_context_epoch")) is int)
+    # Keep the SDK tool schema stable across ordinary wording shifts (e.g.
+    # "只发图片"). Runtime silence is still enforced in before() and started().
+    if tool.name == 'dafeiyu_draw' and (not _draw_schema_eligible(event) or
+            (background and not (diag.reply_enabled(3) and diag.reply_enabled(5) and diag.reply_enabled(6)))):
+        return original
+    if tool.name in CITY_STEPS and not _city_schema_eligible(event, tool):
+        return original
+    if (tool.name=='world_go' and event.unified_msg_origin==continuity.ORIGIN
+            and diag.reply_enabled(5) and not _draw_schema_eligible(event)):
+        return original
+    action = _action_schema_eligible(event, tool) and eligible('world_do',threshold)
+    if action or (eligible(tool.name, threshold) and (tool.name != 'world_go' or getattr(tool,'mcp_server_name',None) == 'fish-world')):
+        tool = copy.copy(original)
+        tool.parameters = copy.deepcopy(original.parameters or {'type':'object','properties':{}})
+        tool.parameters.setdefault('properties', {})['interim_text'] = {
+            'type':'string', 'description':'可留空。若想在动手前先跟当前聊天的人说句话，自己写一句简短的过渡语，只说打算。'}
+        if tool.name in CITY_STEPS:
+            tool.parameters['properties']['interim_text']['description'] = CITY_HINT
+        if action:
+            tool.parameters['properties']['interim_text']['description'] = ACTION_HINT
+        if tool.name == 'dafeiyu_draw':
+            props = tool.parameters['properties']
+            props['interim_text']['description'] = ('可省略。若想先回应这一句，写自己的想法或取景打算。'
+                '只在任务实际开始后告诉对方，画面和送达等回执确认。' if background else DRAW_HINT)
+            # Put the short spoken field before the long visual brief, on this turn's copy.
+            tool.parameters['properties'] = {'interim_text': props['interim_text'], **props}
+            required = [k for k in tool.parameters.get('required') or () if k != 'interim_text']
+            tool.parameters['required'] = required if background else ['interim_text', *required]
+            if record_flags:
+                req._dafeiyu_background_draft = bool(background)
+                req._dafeiyu_draw_line = True
+        if record_flags and (action or background):
+            req._dafeiyu_reply_fields.append({'interim_text':tool.parameters['properties']['interim_text']})
+    return tool
+
+
 def prepare(event, req, threshold):
     req._dafeiyu_progress_event = None
     req._dafeiyu_draw_line = False
@@ -60,49 +101,14 @@ def prepare(event, req, threshold):
             or any(event.get_extra(k) for k in ('fishworld_wake_id','cron_job','cron_payload'))):
         return
     tools = copy.copy(req.func_tool)
-    tools.tools = []
-    for original in req.func_tool.tools:
-        tool = original
-        background = (tool.name == 'dafeiyu_draw' and event.unified_msg_origin==continuity.ORIGIN
-                      and event.get_extra("dafeiyu_generation_contract")
-                      and type(event.get_extra("dafeiyu_context_epoch")) is int)
-        # Keep the SDK tool schema stable across ordinary wording shifts (e.g.
-        # "只发图片"). Runtime silence is still enforced in before() and started().
-        if tool.name == 'dafeiyu_draw' and (not _draw_schema_eligible(event) or
-                (background and not (diag.reply_enabled(3) and diag.reply_enabled(5) and diag.reply_enabled(6)))):
-            tools.tools.append(original)
-            continue
-        if tool.name in CITY_STEPS and not _city_schema_eligible(event, tool):
-            tools.tools.append(original)
-            continue
-        if (tool.name=='world_go' and event.unified_msg_origin==continuity.ORIGIN
-                and diag.reply_enabled(5) and not _draw_schema_eligible(event)):
-            tools.tools.append(original)
-            continue
-        action = _action_schema_eligible(event, tool) and eligible('world_do',threshold)
-        if action or (eligible(tool.name, threshold) and (tool.name != 'world_go' or getattr(tool,'mcp_server_name',None) == 'fish-world')):
-            tool = copy.copy(original)
-            tool.parameters = copy.deepcopy(original.parameters or {'type':'object','properties':{}})
-            tool.parameters.setdefault('properties', {})['interim_text'] = {
-                'type':'string', 'description':'可留空。若想在动手前先跟当前聊天的人说句话，自己写一句简短的过渡语，只说打算。'}
-            if tool.name in CITY_STEPS:
-                tool.parameters['properties']['interim_text']['description'] = CITY_HINT
-            if action:
-                tool.parameters['properties']['interim_text']['description'] = ACTION_HINT
-            if tool.name == 'dafeiyu_draw':
-                props = tool.parameters['properties']
-                props['interim_text']['description'] = ('可省略。若想先回应这一句，写自己的想法或取景打算。'
-                    '只在任务实际开始后告诉对方，画面和送达等回执确认。' if background else DRAW_HINT)
-                # Put the short spoken field before the long visual brief, on this turn's copy.
-                tool.parameters['properties'] = {'interim_text': props['interim_text'], **props}
-                required = [k for k in tool.parameters.get('required') or () if k != 'interim_text']
-                tool.parameters['required'] = required if background else ['interim_text', *required]
-                req._dafeiyu_background_draft = bool(background)
-                req._dafeiyu_draw_line = True
-            if action or background:
-                req._dafeiyu_reply_fields.append({'interim_text':tool.parameters['properties']['interim_text']})
-        tools.tools.append(tool)
+    tools.tools = [_decorate_tool_schema(event, original, threshold, req, record_flags=True)
+                   for original in req.func_tool.tools]
     req.func_tool = tools
+    # Apply identical schema decoration to wire-shadowed tools (without adding them to req.func_tool).
+    shadowed = getattr(req, '_dafeiyu_wire_shadow_tools', None)
+    if isinstance(shadowed, dict) and shadowed:
+        for name, tool in list(shadowed.items()):
+            shadowed[name] = _decorate_tool_schema(event, tool, threshold, req, record_flags=False)
     req._dafeiyu_progress_event = event
 
 

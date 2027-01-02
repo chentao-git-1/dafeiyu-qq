@@ -847,7 +847,11 @@ class FishWorldPlugin(HeartbeatTasks, Followthrough, Star):
         self.board_game.attach(event, request)
         if (not event.get_extra("fishworld_manual_test") and not event.get_extra("fishworld_manual_wake")
                 and (event.get_extra("dafeiyu_self_mood_turn") or event.get_extra("fishworld_growth_events"))):
-            personal_context+="\n"+growth_actions.reflection_invitation()+"\n"
+            personal_context += (
+                "\n<!-- BEGIN_FISHWORLD_REFLECTION -->\n"
+                + growth_actions.reflection_invitation()
+                + "\n<!-- END_FISHWORLD_REFLECTION -->\n"
+            )
         previous = getattr(request, "_fishworld_personal_context", "")
         if previous:
             request.system_prompt = request.system_prompt.replace(previous, "", 1)

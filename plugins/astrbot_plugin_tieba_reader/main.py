@@ -31,8 +31,10 @@ class TiebaReader(Star):
             if session.learns_wording():
                 event.set_extra("fishworld_witnessed_wording", session.witnessed_wording)
                 event.set_extra("fishworld_witnessed_trial", partial(session.witnessed_wording, trial=True))
-                return OPTION + WORDING_OPTION
-            return OPTION
+                body = OPTION + WORDING_OPTION
+            else:
+                body = OPTION
+            return "\n<!-- BEGIN_FISHWORLD_TIEBA_OPTION -->\n" + body.strip() + "\n<!-- END_FISHWORLD_TIEBA_OPTION -->"
         session.enabled = False
         if selected:
             request.func_tool = copy(tools)

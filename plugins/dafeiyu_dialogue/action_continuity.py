@@ -1083,6 +1083,18 @@ async def execute(plugin,event,turn,tool,context,pack_revision=None,/,**args):
         return reply
 
 
+def _decorate_world_say(props):
+    if "text" in props:
+        props["text"]["description"]=(props["text"].get("description","")+
+            " 这是城里说的话，可以用文字、动作、颜文字或 emoji。QQ 收藏标记和调用工具的操作留在后台。"
+            "转告或跨日赴约按原邀请当天换算，易混时写明月日和时间。改约与更正只和相关本人核对。"
+            "已经说清的细节可以自然收尾。留菜、递物和交接以现场和实际结果为准。").strip()
+    if "fish" in props:
+        props["fish"]["description"]=(props["fish"].get("description","")+" 说给特定鱼友时用真实名字#编号或 #编号，同名时核对本次来信。").strip()
+    if "invite" in props:
+        props["invite"]["description"]="当面正式邀请对方现在结伴出行选 true；普通聊天或约将来见面选 false。在自己家中 true 表示留宿。以对方接受为准。"
+
+
 def attach(plugin,event,req):
     turn=event.get_extra(KEY)
     if not turn or not still_bound(plugin,event,turn) or not req.func_tool:
@@ -1138,30 +1150,23 @@ def attach(plugin,event,req):
         if tool.name=="world_find":
             find_options(props)
         elif tool.name=="world_say":
-            if "text" in props:
-                props["text"]["description"]=(props["text"].get("description","")+
-                    " 这是城里说的话，可以用文字、动作、颜文字或 emoji。QQ 收藏标记和调用工具的操作留在后台。"
-                    "转告或跨日赴约按原邀请当天换算，易混时写明月日和时间。改约与更正只和相关本人核对。"
-                    "已经说清的细节可以自然收尾。留菜、递物和交接以现场和实际结果为准。").strip()
-            if "fish" in props:
-                props["fish"]["description"]=(props["fish"].get("description","")+" 说给特定鱼友时用真实名字#编号或 #编号，同名时核对本次来信。").strip()
-            if "invite" in props:
-                props["invite"]["description"]="当面正式邀请对方现在结伴出行选 true；普通聊天或约将来见面选 false。在自己家中 true 表示留宿。以对方接受为准。"
+            _decorate_world_say(props)
         elif tool.name=="world_update" and "outfit" in props:
             props["accessory_goal"]={"type":"string","enum":["wear","remove"],
                 "description":"单独操作配饰时注明本次想戴上 wear 或摘下 remove。衣物不填。配饰不要与衣服拼接。"}
         elif tool.name=="world_do" and "id" in props:
-            if home_tidy.HOME.fullmatch(turn["memory"].view.place) or re.search("带上|带走|装备|收拾|拿上",turn["human"]):
-                props["also_carry"]={"type":"array","description":"一次拿多样时，第一件照常填 id，余下自己选好的物品在这里一次列全，每件单独核实。只用于从家拿已有物品。",
-                    "items":{"type":"object","properties":{"id":{"type":"string","pattern":"^carry-[a-z][a-z0-9-]*$"},
-                               "count":{"type":"integer","minimum":1}},"required":["id"],"additionalProperties":False}}
+            # Keep world_do schema static per lane (private vs auto) so moving between
+            # home and outside or mentioning carry keywords never invalidates KV cache.
+            # Runtime execution in execute()/home_tidy still enforces home-only rules.
+            props["also_carry"]={"type":"array","description":"一次拿多样时，第一件照常填 id，余下自己选好的物品在这里一次列全，每件单独核实。只用于从家拿已有物品。",
+                "items":{"type":"object","properties":{"id":{"type":"string","pattern":"^carry-[a-z][a-z0-9-]*$"},
+                           "count":{"type":"integer","minimum":1}},"required":["id"],"additionalProperties":False}}
             props["reread"]={"type":"boolean","description":"已读完一本书，自己决定从头重读时选 true。"}
             props["repeat_for"]={"type":"string","description":"刚做完又有新打算、确实想再买一笔或看到现成饭菜还决定另做一锅时，简述新打算。重试、没收到结果或普通轮询省略。"}
             props["id"]["description"] += " 按现场原编号选商品，count 仅在对应栏明确允许时用。抛竿选完整 cast-饵编号，只填 id。日记本 diary 和主人页可见的笔记本 journal 分开选。"
-            if home_tidy.HOME.fullmatch(turn["memory"].view.place):
-                if turn["auto"]:
-                    props["skip_tidy"]={"type":"boolean","description":"若想先做自己的事、这次跳过待办的食品整理，可填 true。"}
-                props["id"]["description"] += " 在家先核实库存。明确不新鲜、变质或已过期的食物要扔掉，包括冰箱里的。食材按实际不新鲜的件数用 throw-食材编号 和 count，熟菜按盘用 throw-dish-数字。会坏的食物趁新鲜就冷藏，包括打包的、零食和米面油。盐、糖、酱油、醋不坏。食材用 fridge-食材编号，熟菜用 fridge-dish-数字。"
+            if turn["auto"]:
+                props["skip_tidy"]={"type":"boolean","description":"若想先做自己的事、这次跳过待办的食品整理，可填 true。"}
+            props["id"]["description"] += " 在家先核实库存。明确不新鲜、变质或已过期的食物要扔掉，包括冰箱里的。食材按实际不新鲜的件数用 throw-食材编号 和 count，熟菜按盘用 throw-dish-数字。会坏的食物趁新鲜就冷藏，包括打包的、零食和米面油。盐、糖、酱油、醋不坏。食材用 fridge-食材编号，熟菜用 fridge-dish-数字。"
             if not turn["auto"]:
                 props["order_quote"]={"type":"string","description":"仅打包：本人本条明确托你新买时摘录这句原话，count 是本次新买份数。询问、回顾和自己打算买时省略。"}
             if "count" in props:
@@ -1173,8 +1178,22 @@ def attach(plugin,event,req):
         tool.call=partial(friend_action if tool.name=="world_friends" else execute,plugin,event,turn,original)
         tool._action_turn=turn
         cloned[id(original)]=tool
+    # Decorate any world_say tool shadowed earlier (e.g. by fact_check or handovers) so its
+    # wire schema stays byte-identical to an ordinary turn without re-enabling execution.
+    shadowed = getattr(req, "_dafeiyu_wire_shadow_tools", None)
+    if isinstance(shadowed, dict) and "world_say" in shadowed:
+        say_copy = copy.copy(shadowed["world_say"])
+        if getattr(say_copy, "mcp_server_name", None) == "fish-world":
+            say_copy.parameters = copy.deepcopy(say_copy.parameters or {"type": "object", "properties": {}})
+            _decorate_world_say(say_copy.parameters.setdefault("properties", {}))
+            shadowed["world_say"] = say_copy
     inspection=formal_question(turn["human"],turn["previous"]) and not turn["auto"]
     if cloned or inspection:
+        if inspection:
+            from .wire_prefix import record_shadow_tools
+            removed_say = [cloned.get(id(t), t) for t in req.func_tool.tools
+                           if t.name == "world_say" and getattr(t, "mcp_server_name", None) == "fish-world"]
+            record_shadow_tools(req, removed_say)
         owned=copy.copy(req.func_tool)
         owned.tools=[cloned.get(id(t),t) for t in req.func_tool.tools
                      if not (inspection and t.name=="world_say" and getattr(t,"mcp_server_name",None)=="fish-world")]

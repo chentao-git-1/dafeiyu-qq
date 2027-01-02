@@ -207,6 +207,9 @@ def acknowledgement(event,human):
 def restrict_redraw(event,req,human):
     tools=getattr(req,"func_tool",None)
     if not tools or not acknowledgement(event,human) or not tools.get_tool("dafeiyu_draw"):return
+    from .wire_prefix import record_shadow_tools
+    removed=[t for t in tools.tools if t.name=="dafeiyu_draw"]
+    record_shadow_tools(req,removed)
     req.func_tool=copy.copy(tools)
     req.func_tool.tools=[t for t in tools.tools if t.name!="dafeiyu_draw"]
 
@@ -377,6 +380,17 @@ def cacheable_photo_handoff(request, human, content):
     return _photo_handoff(request, human, content, cache=True)
 
 
+def cacheable_draw_receipt(request, human, content=None):
+    """Strict admission for non-standalone background draw receipt schema reuse.
+
+    Never disables remaining live tools and never restores dafeiyu_draw to req.func_tool.
+    """
+    try:
+        return _check_handoff(request, human, content, cache=True, require_standalone=False)
+    except Exception:
+        return False
+
+
 def _photo_handoff(request, human, content, *, cache):
     try:
         return _check_handoff(request, human, content, cache=cache)
@@ -385,9 +399,10 @@ def _photo_handoff(request, human, content, *, cache):
         return False
 
 
-def _check_handoff(request, human, content, *, cache):
+def _check_handoff(request, human, content, *, cache, require_standalone=True):
     event = getattr(request, '_dafeiyu_progress_event', None)
-    if (not event or not private_owner(event) or not standalone_photo_request(human)
+    if (not event or not private_owner(event)
+            or (require_standalone and not standalone_photo_request(human))
             or event.get_extra('dafeiyu_native_followups')
             or event.get_extra('dafeiyu_native_request') is not request
             or event.get_extra('dafeiyu_draw_request') is not request
@@ -399,7 +414,7 @@ def _check_handoff(request, human, content, *, cache):
     if (getattr(job, 'event', None) is not event or not getattr(job, 'admitted', False)
             or not getattr(job, 'detached', False) or getattr(job, 'state', None) != 'rendering'
             or getattr(job, 'mid', '') or not isinstance(raw, str) or not raw
-            or not content_text(content).lstrip().startswith(raw)):
+            or (content is not None and not content_text(content).lstrip().startswith(raw))):
         return False
     try:
         status = json.loads(raw)
@@ -409,10 +424,10 @@ def _check_handoff(request, human, content, *, cache):
             or status.get('delivery') != 'pending' or status.get('generated') is not False
             or not callable(getattr(job, 'live', None)) or job.live() is not True):
         return False
-    if not cache and PHOTO_ONLY.fullmatch(human.strip()):
+    if not cache and require_standalone and PHOTO_ONLY.fullmatch(human.strip()):
         return True
-    return (raw == _PENDING_RECEIPT and _complete_handoff(event, raw, content)
-            and _current_handoff(request, event, job, human))
+    receipt_ok = True if content is None else _complete_handoff(event, raw, content)
+    return raw == _PENDING_RECEIPT and receipt_ok and _current_handoff(request, event, job, human)
 
 
 def confirmed_image(event):

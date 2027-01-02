@@ -302,6 +302,9 @@ async def prepare(plugin, event, req, source):
             personal_actions.restrict_request(req, check["personal"])
         if check["social"] and fish_tool(req.func_tool, "world_say"):
             # Asking to inspect a conversation is not a request to message the fish.
+            from .wire_prefix import record_shadow_tools
+            removed = [t for t in req.func_tool.tools if t.name == "world_say"]
+            record_shadow_tools(req, removed)
             req.func_tool = copy.copy(req.func_tool)
             req.func_tool.tools = [t for t in req.func_tool.tools if t.name != "world_say"]
 

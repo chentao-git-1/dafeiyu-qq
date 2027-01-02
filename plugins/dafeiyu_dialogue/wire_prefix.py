@@ -206,6 +206,26 @@ def _normalize_thinking_switches(custom=None):
     return switches
 
 
+SHADOWABLE_TOOLS = frozenset(('dafeiyu_draw', 'world_say'))
+
+
+def record_shadow_tools(req, tools):
+    """Remember non-privacy guard-removed tools on this request for wire-only KV cache stability.
+
+    Never writes back to req.func_tool; execution remains strictly blocked in AstrBot and invoke().
+    """
+    if req is None or not tools:
+        return
+    bucket = getattr(req, '_dafeiyu_wire_shadow_tools', None)
+    if not isinstance(bucket, dict):
+        bucket = {}
+        req._dafeiyu_wire_shadow_tools = bucket
+    for tool in tools:
+        name = getattr(tool, 'name', None)
+        if name in SHADOWABLE_TOOLS and name not in bucket:
+            bucket[name] = copy.copy(tool)
+
+
 def _finished_picture(request):
     """A real, delivered image from this request, never a receipt quoted in chat."""
     from .photo_reply import confirmed_image, private_owner
@@ -240,6 +260,8 @@ class _WirePrefix:
         self._source_input = None
         self._diary_filter = None
         self._diary_retry = None
+        self.shadowed_tools = frozenset()
+        self._compound_draw = None
 
     @staticmethod
     def _user_input(messages):
@@ -514,10 +536,104 @@ class _WirePrefix:
             pass
         return accepted
 
-    def _private_tools(self, provider, route, payload, schemas, previous, previous_id=None, *, pending=None, extra=None):
+    def _pending_receipt_tools(self, provider, route, payload, extra, schemas, previous, *, require_draw_tail=True):
+        """Build a wire-only dafeiyu_draw candidate for non-standalone background draw continuations.
+
+        Remaining live tools (e.g. world_now) stay auto-callable; req.func_tool still omits
+        dafeiyu_draw and invoke() discards any repeat dafeiyu_draw proposal before the runner.
+        """
+        if not previous:
+            return
+        try:
+            from .photo_reply import cacheable_draw_receipt
+            messages = payload.get('messages') or []
+            if not isinstance(messages, list) or len(messages) < 2 or not all(isinstance(m, dict) for m in messages[-2:]):
+                return
+            if '[SYSTEM NOTICE] User sent follow-up messages' in str(messages[-1].get('content')):
+                return
+            if require_draw_tail:
+                scope, call_digest, signature, encoded = previous
+                call_id = messages[-1].get('tool_call_id')
+                if (not scope or not isinstance(call_id, str)
+                        or hashlib.sha256(call_id.encode()).digest() != call_digest
+                        or messages[-2].get('role') != 'assistant'
+                        or not _complete_tool_tail(messages)
+                        or messages[-2]['tool_calls'][0].get('type') != 'function'
+                        or messages[-2]['tool_calls'][0].get('function', {}).get('name') != 'dafeiyu_draw'
+                        or messages[-1].get('name') not in (None, 'dafeiyu_draw')
+                        or any(row.get('tool_call_id') == call_id or any(
+                            c.get('id') == call_id for c in row.get('tool_calls') or ()) for row in messages[:-2])):
+                    return
+                receipt_content = messages[-1].get('content')
+            else:
+                scope, signature, encoded = previous
+                if not scope:
+                    return
+                receipt_content = None
+            turn = self.private_turn
+            if (not turn or self._source_input != scope[0]
+                    or self._source_input != self._user_input(turn)
+                    or self._handoff_scope(provider, route, schemas) != scope):
+                return
+            if cacheable_draw_receipt(turn.private_request, turn.private_input[0], receipt_content) is not True:
+                return
+            candidate = [*schemas, json.loads(encoded)]
+            raw = json.dumps(candidate, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+            if (hashlib.sha256(raw.encode()).digest() != signature
+                    or self.window.can_restore_tools(payload, extra, candidate) is not True):
+                return
+            return candidate, (scope, signature, encoded)
+        except Exception:
+            return
+
+    def _apply_shadow_tools(self, provider, route, payload, extra):
+        """Re-attach wire-only copies of non-privacy guard-removed tools to preserve KV cache prefix."""
+        self.shadowed_tools = frozenset()
+        turn = self.private_turn
+        req = getattr(turn, 'private_request', None) if turn else None
+        shadow = getattr(req, '_dafeiyu_wire_shadow_tools', None) if req is not None else None
+        if (not isinstance(shadow, dict) or not shadow
+                or self.disabled or self.closing or self.repair
+                or payload.get('tool_choice', 'auto') != 'auto'):
+            return
+        schemas = payload.get('tools')
+        if not isinstance(schemas, list) or not schemas:
+            return
+        existing = {row['function'].get('name') for row in schemas}
+        allowed = set(SHADOWABLE_TOOLS) - existing
+        if not allowed:
+            return
+        # Privacy boundary: never shadow any PUBLIC_TOOL when owner diary pages are loaded.
+        from .private_diary import PUBLIC_TOOLS, has_owner_pages
+        if has_owner_pages(req):
+            allowed -= PUBLIC_TOOLS
+        chosen = [shadow[name] for name in sorted(allowed) if name in shadow]
+        if not chosen:
+            return
+        try:
+            from astrbot.core.agent.tool import ToolSet
+            extra_schemas = ToolSet(tools=chosen).openai_schema(omit_empty_parameter_field=False)
+            if not isinstance(extra_schemas, list) or len(extra_schemas) != len(chosen):
+                return
+            merged = self._ordered([*schemas, *extra_schemas])
+            draw = [row for row in merged if row['function'].get('name') == 'dafeiyu_draw']
+            if len(draw) == 1:
+                merged = [row for row in merged if row is not draw[0]] + draw
+            check = getattr(self.window, 'can_restore_tools', None)
+            if callable(check) and check(payload, extra, merged) is not True:
+                return
+            payload['tools'] = merged
+            self.shadowed_tools = frozenset(t.name for t in chosen)
+            if 'dafeiyu_draw' in self.shadowed_tools:
+                self.mode = 'private_shadow'
+        except Exception:
+            self.shadowed_tools = frozenset()
+
+    def _private_tools(self, provider, route, payload, schemas, previous, previous_id=None, *, pending=None, compound=None, extra=None):
         self.mode = 'private'
         self.draw_skip = None
         self._draw_admitted = False
+        self._compound_draw = None
         draw = [row for row in schemas if row['function'].get('name') == 'dafeiyu_draw']
         if (not draw and payload.get('tool_choice', 'auto') == 'auto'
                 and self._pending_photo(payload.get('messages'), previous_id)):
@@ -545,6 +661,22 @@ class _WirePrefix:
                 payload['tools'] = candidate
                 self.draw_schema_reused = True
             return
+        if (not draw and not self.picture and not self.repair and not self.closing
+                and payload.get('tool_choice', 'auto') == 'auto'):
+            if self.draw_skip == 'wording' and pending:
+                reused = self._pending_receipt_tools(provider, route, payload, extra, schemas, pending, require_draw_tail=True)
+                if reused is not None:
+                    payload['tools'], self._compound_draw = reused
+                    self.mode = 'draw_receipt'
+                    self.draw_schema_reused = True
+                    return
+            elif compound is not None:
+                reused = self._pending_receipt_tools(provider, route, payload, extra, schemas, compound, require_draw_tail=False)
+                if reused is not None:
+                    payload['tools'], self._compound_draw = reused
+                    self.mode = 'draw_receipt'
+                    self.draw_schema_reused = True
+                    return
         if len(draw) == 1:
             payload['tools'] = [row for row in schemas if row is not draw[0]] + draw
             self.mode = 'draw_last'
@@ -607,7 +739,12 @@ class _WirePrefix:
         pending = getattr(self.window, '_pending_draw_schema', None)
         if pending is not None:
             self.window._pending_draw_schema = None
+        compound = getattr(self.window, '_compound_draw_schema', None)
+        if compound is not None:
+            self.window._compound_draw_schema = None
         self._draw_scope = None
+        self.shadowed_tools = frozenset()
+        self._compound_draw = None
         if self.disabled or not (self.nonce and self.window and self.window.extended):
             return
         previous_draw = getattr(self.window, '_draw_wire', None)
@@ -641,15 +778,20 @@ class _WirePrefix:
                 if self._source_input is None:
                     self._source_input = self._user_input(payload.get('messages'))
                 self._private_tools(provider, route, payload, schemas, previous_draw, previous_id,
-                                    pending=pending, extra=extra)
-                if self.draw_offer and not (self.closing or self.repair):
+                                    pending=pending, compound=compound, extra=extra)
+                if self.mode in ('private', 'draw_last'):
+                    self._apply_shadow_tools(provider, route, payload, extra)
+                if self.shadowed_tools:
+                    self.draw_offer = None
+                if self.draw_offer and not self.shadowed_tools and not (self.closing or self.repair):
                     try:
                         self._draw_scope = self._handoff_scope(provider, route, payload['tools'])
                     except Exception:
                         self._draw_scope = None
-                # A pending render must not seed a later format repair with
-                # descriptions which have already left the live registry.
-                if (self.mode != 'draw_pending' and not (self.closing or self.repair or self.picture)
+                # A pending render or shadowed tool set must not seed a later format
+                # repair with descriptions which have already left the live registry.
+                if (self.mode not in ('draw_pending', 'draw_receipt') and not self.shadowed_tools
+                        and not (self.closing or self.repair or self.picture)
                         and payload.get('tool_choice', 'auto') == 'auto'):
                     self.private_offer = (provider, route, self.nonce, payload['tools'])
             elif turn_audit.is_world_attempt() and not (self.closing or self.repair):
@@ -711,6 +853,11 @@ class _WirePrefix:
                 self._remember_pending_draw(ids[0], size)
             self.draw_offer = None
             self._draw_scope = None
+        if self.mode == 'draw_receipt' and self._compound_draw is not None:
+            called = getattr(result, 'tools_call_name', None) or ()
+            if called and 'dafeiyu_draw' not in called:
+                self.window._compound_draw_schema = self._compound_draw
+            self._compound_draw = None
         if self.picture and 'dafeiyu_draw' in (getattr(result, 'tools_call_name', None) or ()):
             raise ValueError('Duplicate draw after confirmed delivery')
         if self.mode == 'world':

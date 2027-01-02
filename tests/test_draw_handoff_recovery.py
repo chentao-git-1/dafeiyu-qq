@@ -424,9 +424,10 @@ class HandoffRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.send()).tools_call_name)
         self.assertEqual(len(self.packets), 3)
         self.assertEqual(self.packets[1]['tool_choice'], 'auto')
-        self.assertEqual([t['function']['name'] for t in self.packets[1]['tools']], ['world_now'])
+        self.assertEqual([t['function']['name'] for t in self.packets[1]['tools']], ['world_now', 'dafeiyu_draw'])
         self.assertNotIn('tools', self.packets[-1])
         self.assertNotIn('draw_pending', self.frames)
+        self.assertEqual(self.frames[1], 'draw_receipt')
 
     async def test_unrelated_packet_and_backup_use_native_handler_inside_pending_call(self):
         await self.prepare()

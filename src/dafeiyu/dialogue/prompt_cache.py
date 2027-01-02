@@ -12,9 +12,9 @@ from dafeiyu.media.voice.transcription import EMOTIONS
 
 TURN_SECTION = re.compile(
     r"(?:^|\n)<!-- BEGIN_(?P<name>DAFEIYU_(?:"
-    r"DIALOGUE_V2|LIVING|LIFE_OVERVIEW|DRINK_RECEIPTS|HISTORICAL_TOOLS|GROUP_DATA|LEARNING_DATA|RELATIONSHIP|OWNER_RECALL|ACTION_FACTS|WORDING_TRIAL|"
+    r"DIALOGUE_V2|LIVING|AVATAR_POLICY|LIFE_OVERVIEW|DRINK_RECEIPTS|HISTORICAL_TOOLS|GROUP_DATA|LEARNING_DATA|RELATIONSHIP|OWNER_RECALL|ACTION_FACTS|WORDING_TRIAL|"
     r"REQUEST_DATA|DIARY|WORLD_SNAPSHOT|WORLD_PREFETCH|WORLD_FACT_CHECK|PLACE_HISTORY|WORLD_DETAIL|WORLD_PLAN|WORLD_FOLLOWUP|WORLD_CONTINUITY|WORLD_EXPERIENCE|WORLD_HANDOVER|CONFIRMED_MEETINGS|PEER_DIALOGUE|SELF_MOOD|MOOD_RECEIPTS|SENT_RECEIPTS|MOOD_CONNECTIONS|ROUTE_TURN|SPOKEN_QUOTE|RECENT_REPLIES|RHYTHM_HINT|COMPANION_CLOCK|ROUTES|PREFERENCES|OWNER_CONTACT_BUDGET)"
-    r"|FISHWORLD_(?:GLOBAL_TENDENCIES|TIEBA_PENDING|HEARTBEAT|MOOD|BOARD_POSITION|INTEREST|FISHING_HISTORY|WARDROBE|SPOKEN_TODOS)"
+    r"|FISHWORLD_(?:GLOBAL_TENDENCIES|TIEBA_PENDING|TIEBA_OPTION|REFLECTION|HEARTBEAT|MOOD|BOARD_POSITION|INTEREST|FISHING_HISTORY|WARDROBE|SPOKEN_TODOS)"
     r"|JINGJING_SCHEDULE) -->\n"
     r"(?P<body>.*?)\n<!-- END_(?P=name) -->",
     re.DOTALL,
@@ -451,7 +451,7 @@ _OWNER_LIVE = frozenset(('DAFEIYU_LIVING', 'DAFEIYU_WORLD_FACT_CHECK', 'DAFEIYU_
 _OWNER_UNIQUE = frozenset(('DAFEIYU_SELF_MOOD', 'DAFEIYU_WORLD_PREFETCH', 'DAFEIYU_WORLD_SNAPSHOT',
                            'DAFEIYU_COMPANION_CLOCK', 'DAFEIYU_WORLD_FACT_CHECK', 'DAFEIYU_PREFERENCES',
                            'DAFEIYU_WORLD_DETAIL', 'DAFEIYU_LIVING'))
-_WAKE_REFERENCES = frozenset(('FISHWORLD_FISHING_HISTORY', 'FISHWORLD_WARDROBE'))
+_WAKE_REFERENCES = frozenset(('FISHWORLD_FISHING_HISTORY', 'FISHWORLD_WARDROBE', 'FISHWORLD_REFLECTION', 'FISHWORLD_TIEBA_OPTION'))
 _LIVE = _WAKE_REFERENCES | frozenset(('DAFEIYU_WORLD_SNAPSHOT', 'DAFEIYU_WORLD_PREFETCH',
                         'DAFEIYU_LIFE_OVERVIEW', 'DAFEIYU_DRINK_RECEIPTS', 'FISHWORLD_SPOKEN_TODOS',
                         'DAFEIYU_SELF_MOOD', 'DAFEIYU_WORLD_CONTINUITY', 'DAFEIYU_WORLD_PLAN', 'DAFEIYU_WORLD_EXPERIENCE',
@@ -692,6 +692,9 @@ def project_turn_data(messages, contract_marker, sanitize_messages=None, voice_t
                 diag.increment('duplicate_blocks')
                 return ""
             attached.add((name,body))
+        if name == 'DAFEIYU_AVATAR_POLICY':
+            if not (wake_first or (cache_window and private_chat)) or not body.strip() or '<!--' in body:
+                return match.group()
         if name == 'DAFEIYU_SENT_RECEIPTS' and not (wake_first or cache_window and private_chat):
             return match.group()
         if name == "FISHWORLD_INTEREST" and not world_wake:
@@ -734,9 +737,14 @@ def project_turn_data(messages, contract_marker, sanitize_messages=None, voice_t
             if not isinstance(packet, list if name == 'FISHWORLD_SPOKEN_TODOS' else dict):
                 return match.group()
         elif name in {"DAFEIYU_GROUP_DATA", "DAFEIYU_RELATIONSHIP", "DAFEIYU_OWNER_RECALL", "DAFEIYU_WORLD_PLAN", "FISHWORLD_INTEREST"}:
-            policy, separator, data = body.rpartition("\n")
-            if not separator:
-                return match.group()
+            # On admitted automatic wakes, relocate optional wake-only policies with their
+            # data into the turn packet so idle/busy transitions never mutate system_prompt.
+            if wake_first and name in {"FISHWORLD_INTEREST", "DAFEIYU_WORLD_PLAN"}:
+                policy, data = "", body
+            else:
+                policy, separator, data = body.rpartition("\n")
+                if not separator:
+                    return match.group()
         else:
             policy, data = "", body
         if name == "DAFEIYU_REQUEST_DATA":

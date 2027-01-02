@@ -145,12 +145,13 @@ class PrivateSceneDrawCache(SceneHTTP):
 
     async def check_ambiguous_group(self, route, words):
         # Use the same first draw as the unambiguous photo requests. A request
-        # merely to see the people can still need a real read after the handoff.
+        # merely to see the people can still need a real read after the handoff,
+        # while keeping the wire-only draw schema for KV cache alignment.
         self.draft = PAIR_DRAFT
         await self.start(route, words)
         second = await self.check_other_action()
-        self.assertEqual(self.frames[1], ("private", False))
-        self.assertNotIn(draw.DRAW, draw.names(second))
+        self.assertEqual(self.frames[1:], [("draw_receipt", True), ("draw_receipt", True)])
+        self.assertIn(draw.DRAW, draw.names(second))
         self.assertEqual(len(self.bodies), 3)
         final = json.loads(self.bodies[2])
         self.assertEqual(final["messages"][:-2], second["messages"])
@@ -176,29 +177,29 @@ class PrivateSceneDrawCache(SceneHTTP):
         self.draft = PAIR_DRAFT
         await self.start(ow.BACKUP, "拍你们俩同框，顺便查下天气")
         await self.check_other_action()
-        self.assertEqual(self.frames[1], ("private", False))
+        self.assertEqual(self.frames[1:], [("draw_receipt", True), ("draw_receipt", True)])
 
     async def test_photo_plus_another_task_keeps_the_query_executable(self):
         await self.start(words=SCENE + "，再查天气")
         await self.check_other_action()
-        self.assertEqual(self.frames[1], ("private", False))
+        self.assertEqual(self.frames[1:], [("draw_receipt", True), ("draw_receipt", True)])
 
     async def test_unknown_first_clause_cannot_be_discarded_as_an_acknowledgement(self):
         await self.start(words="还是按原计划，给我看看这个画面嘛")
         await self.check_other_action()
-        self.assertEqual(self.frames[1], ("private", False))
+        self.assertEqual(self.frames[1:], [("draw_receipt", True), ("draw_receipt", True)])
 
     async def test_an_action_inside_the_opening_is_not_just_an_exclamation(self):
         await self.start(ow.BACKUP, "挺惬意呀再查下天气，看看这里的风景吧")
         await self.check_other_action()
-        self.assertEqual(self.frames[1], ("private", False))
+        self.assertEqual(self.frames[1:], [("draw_receipt", True), ("draw_receipt", True)])
 
     async def test_second_photo_is_not_a_framing_instruction_or_a_redraw_permission(self):
         await self.start(words=FRAME + "，再拍一张全身照")
-        second = await self.continue_turn()
-        self.assertEqual(self.frames[1], ("private", False))
+        second = await self.continue_turn(receipt=True)
+        self.assertEqual(self.frames[1], ("draw_receipt", True))
         self.assertEqual(second["tool_choice"], "auto")
-        self.assertCountEqual(draw.names(second), ["world_now", "world_friends"])
+        self.assertCountEqual(draw.names(second), ["world_now", "world_friends", draw.DRAW])
         await self.delivered_once()
 
     async def test_followup_captured_during_draw_keeps_its_own_query(self):
@@ -385,11 +386,15 @@ class PrivateDiaryScene(SceneHTTP):
             self.assert_page(i, self.original)
         self.assertNotIn(b"proposal_", self.bodies[2])
 
-    async def check_private_query(self):
+    async def check_private_query(self, *, reused=False):
         second = await self.check_other_action()
         self.assert_filtered()
-        self.assertEqual(self.frames[1], ("private", False))
-        self.assertCountEqual(draw.names(second), ["world_now", "world_friends"])
+        if reused:
+            self.assertEqual(self.frames[1:], [("draw_receipt", True), ("draw_receipt", True)])
+            self.assertCountEqual(draw.names(second), ["world_now", "world_friends", draw.DRAW])
+        else:
+            self.assertEqual(self.frames[1], ("private", False))
+            self.assertCountEqual(draw.names(second), ["world_now", "world_friends"])
         self.assert_page(0, self.original)
         return second
 
@@ -437,7 +442,7 @@ class PrivateDiaryScene(SceneHTTP):
 
     async def test_diary_does_not_turn_an_additional_query_into_a_photo_only_turn(self):
         await self.start(words=SCENE + "，再查天气")
-        await self.check_private_query()
+        await self.check_private_query(reused=True)
 
     async def change_during_response(self, change):
         req = self.runner.req

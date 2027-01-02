@@ -200,15 +200,16 @@ class AdmissionStats(native.DrawHandoff):
         with patch.object(self.job, 'live', wraps=self.job.live) as live, \
                 patch.object(self.job, 'current_epoch', side_effect=AssertionError('storage')) as storage:
             second = await self.continue_turn(allow_tool=True)
-            live.assert_not_called()
+            live.assert_called()
             storage.assert_not_called()
         self.assertEqual(second['tool_choice'], 'auto')
-        self.assertNotIn(native.DRAW, native.names(second))
+        self.assertIn(native.DRAW, native.names(second))
         self.reply = 'text'
         await self.continue_turn(calls=3, allow_tool=True)
         self.assertEqual(self.executions, [native.DRAW, 'world_now'])
-        self.assertEqual(self.skips(), [None, 'wording', None])
-        self.assertEqual(self.rows[1]['prefix'], 'private')
+        self.assertEqual(self.skips(), [None, None, None])
+        self.assertEqual(self.rows[1]['prefix'], 'draw_receipt')
+        self.assertEqual(self.rows[2]['prefix'], 'draw_receipt')
         await self.delivered_once()
 
     async def test_matching_request_with_disputed_receipt_is_not_a_wording_miss(self):

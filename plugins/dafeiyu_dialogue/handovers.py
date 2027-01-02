@@ -574,6 +574,9 @@ async def prepare(plugin,event,req,source):
                            "不要照抄字段、候选句或反复要求提供人名和话题。")
         add_packet(req,"WORLD_HANDOVER",payload)
         if kind!="quotes" and inspection(event) and getattr(req,"func_tool",None):
+            from .wire_prefix import record_shadow_tools
+            removed=[t for t in req.func_tool.tools if t.name in ("world_say","dafeiyu_draw")]
+            record_shadow_tools(req,removed)
             req.func_tool=copy.copy(req.func_tool)
             req.func_tool.tools=[t for t in req.func_tool.tools if t.name not in ("world_say","dafeiyu_draw")]
     plugin.review_stats["private_memory_"+kind]+=1
