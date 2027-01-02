@@ -110,6 +110,46 @@ class HeartbeatTravel(unittest.IsolatedAsyncioTestCase):
                      "晴 3°C\n你在：去家的路上（步行）\n穿着：薄睡衣"):
             self.assertFalse(travel.cold_departure(stamp + " · " + warm, self.now))
 
+    async def test_thin_clothes_need_a_fresh_cold_home_departure_and_one_decision(self):
+        await self.bind()
+        self.location, self.weather, self.outfit = "家", "雪 -3°C", "薄短袖和短裤"
+        event, request = await self.wake()
+        await self.execute(event, request, "world_go", place="library")
+        self.assertFalse(event.get_extra("fishworld_clothing_considered"))
+        count = len(self.calls)
+        first = await self.execute(event, request, "world_go", place="library", by="walk")
+        self.assertTrue(actions.is_local(first))
+        self.assertIn("薄", first.content[0].text)
+        self.assertNotIn("居家穿着", first.content[0].text)
+        self.assertEqual(len(self.calls), count)
+        self.assertFalse(self.charges)
+        await self.execute(event, request, "world_go", place="library", by="walk")
+        self.assertEqual(self.charges, [{"place":"library", "by":"walk"}])
+
+    async def test_deliberate_choice_to_keep_thin_clothes_is_respected(self):
+        direct = await self.bind()
+        self.location, self.weather, self.outfit = "家", "雪 -3°C", "薄毛衣"
+        direct.message_str = "不用换衣，就穿这身出门"
+        request = ProviderRequest(prompt=direct.message_str, func_tool=self.tools, system_prompt="")
+        await self.plugin.heartbeat_admit(direct, request)
+        await self.execute(direct, request, "world_go", place="library", by="walk")
+        self.assertEqual(self.charges, [{"place":"library", "by":"walk"}])
+        self.assertFalse(direct.get_extra("fishworld_clothing_considered"))
+
+    async def test_only_explicit_outdoor_cold_and_unambiguous_current_clothes(self):
+        stamp = datetime.fromtimestamp(self.now, BEIJING).strftime("%m-%d 周一 %H:%M")
+        for weather, outfit in (("晴 10℃", "短袖T恤"), ("雪 -3°C", "棉布衬衣（薄，夏装）")):
+            self.assertTrue(travel.cold_departure(f"{stamp} · {weather}\n你在：家\n穿着：{outfit}", self.now))
+        for body in ("晴 20°C\n你在：家\n穿着：短袖短裤", "晴\n你在：家\n身体：屋里 3°C\n穿着：短袖",
+                     "晴 3°C\n你在：家\n穿着：短袖，外搭羽绒服", "晴 3°C\n你在：家\n穿着：短袖和厚大衣",
+                     "晴 3°C\n你在：家\n穿着：短袖和羊毛大衣", "晴 3°C\n你在：家\n穿着：薄荷色长裙",
+                     "晴 3°C\n你在：家\n消息：提醒\n穿着：短袖", "室内 3℃\n你在：家\n穿着：短袖",
+                     "晴 3°C\n你在：家\n穿着：短袖…", "晴 3°C\n你在：家\n穿着：未穿短袖",
+                     "晴 3°C\n你在：去海边的路上\n穿着：短袖", "晴 3°C\n你在：家\n未读：1 条\n穿着：短袖",
+                     "晴 3°C\n你在：家\n穿着：毛衣\n穿着：短袖", "晴 3°C\n你在：家\n\n衣柜：薄短袖"):
+            self.assertFalse(travel.cold_departure(f"{stamp} · {body}", self.now), body)
+        self.assertFalse(travel.cold_departure(f"{stamp} · 雪 -3°C\n你在：家\n穿着：短袖", self.now+180))
+
     async def test_restarted_plugin_continues_paid_journey_instead_of_departing_again(self):
         await self.bind()
         self.location = "家"
@@ -159,6 +199,106 @@ class HeartbeatTravel(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(actions.is_local(await self.execute(event, request, "world_do", id="stroll", interrupt_activity=job)))
         self.assertEqual(client.await_args.kwargs["arguments"], {"id": "stroll"})
         self.assertNotIn("interrupt_activity", self.tools.get_tool("world_do").parameters.get("properties", {}))
+
+    async def test_parallel_conflicts_follow_each_choice_and_deliberate_switch(self):
+        await self.bind()
+        self.location = "家\n在做：写日记（12:15 结束）"
+        event, request = await self.wake(unified=True)
+        client = self.action_client.call_tool_with_reconnect
+        async def choose(name="world_do", **args):
+            result = await self.execute(event, request, name, **args)
+            self.assertTrue(actions.is_local(result))
+            return result.content[0].text
+        first, other = await asyncio.gather(choose(id="wash-up"), choose(id="stroll"))
+        self.assertNotIn("相同请求", first)
+        self.assertNotIn("相同请求", other)
+        self.assertIn("相同请求", await choose(id="wash-up", request_id="new-token"))
+        self.assertNotIn("相同请求", await choose("world_go", place="library", by="walk"))
+        self.assertNotIn("相同请求", await choose("world_go", place="library", by="bus"))
+        self.assertIn("相同请求", await choose("world_go", place="library", by="walk"))
+        self.assertFalse(self.charges)
+        client.assert_not_awaited()
+        client.return_value = CallToolResult(content=[TextContent(type="text", text=(
+            "好的，你开始散步，12:10 结束。\n—— 现在 12:00 · 在家 · 在做：散步（12:10 结束）"))])
+        changed = await self.execute(event, request, "world_do", id="stroll", interrupt_activity="写日记")
+        self.assertFalse(actions.is_local(changed))
+        self.assertEqual(client.await_args.kwargs["arguments"], {"id":"stroll"})
+        self.assertNotIn("相同请求", await choose(id="wash-up", interrupt_activity="写日记"))
+        client.assert_awaited_once()
+        self.qq_send.assert_not_awaited()
+
+    async def test_stale_overview_cannot_clear_a_live_conflict(self):
+        await self.bind()
+        self.location = "家\n在做：写日记（12:15 结束）"
+        event, request = await self.wake()
+        self.assertTrue(actions.is_local(await self.execute(event, request, "world_do", id="stroll")))
+        reader = self.overview.mcp_client
+        client = self.action_client.call_tool_with_reconnect
+        client.return_value = CallToolResult(content=[TextContent(type="text", text="好的，你开始散步。")])
+        for minute in ("11:45", "11:59"):
+            stale = CallToolResult(content=[TextContent(type="text", text=f"11-30 周一 {minute} · 晴\n你在：家")])
+            reader.call_tool_with_reconnect = AsyncMock(return_value=stale)
+            await self.execute(event, request, "world_now")
+            self.assertTrue(actions.is_local(await self.execute(event, request, "world_do", id="stroll")), minute)
+        client.assert_not_awaited()
+        self.location = "家"
+        reader.call_tool_with_reconnect = self.read_world
+        await self.execute(event, request, "world_now")
+        self.assertFalse(actions.is_local(await self.execute(event, request, "world_do", id="stroll")))
+        client.assert_awaited_once()
+
+    async def test_refused_switch_preserves_foreground_until_a_real_change(self):
+        await self.bind()
+        self.location = "家\n在做：写日记（12:15 结束）"
+        event, request = await self.wake(unified=True)
+        client = self.action_client.call_tool_with_reconnect
+        client.return_value = CallToolResult(content=[TextContent(type="text", text=(
+            "[E_RULE] 暂时不能散步。\n—— 现在 12:00 · 在家"))])
+        result = await self.execute(event, request, "world_do", id="stroll", interrupt_activity="写日记")
+        self.assertTrue(actions.failed(result))
+        self.assertTrue(actions.is_local(await self.execute(event, request, "world_do", id="stroll")))
+        client.assert_awaited_once()
+        self.location = "家\n在做：写日记（12:02 结束）"
+        await self.execute(event, request, "world_now")
+        changed = await self.execute(event, request, "world_do", id="stroll")
+        self.assertNotIn("相同请求", changed.content[0].text)
+        self.assertIn("12:02", changed.content[0].text)
+        self.now += 120
+        client.return_value = CallToolResult(content=[TextContent(type="text", text="好的，你开始散步。")])
+        self.assertFalse(actions.is_local(await self.execute(event, request, "world_do", id="stroll")))
+        self.assertEqual(client.await_count, 2)
+
+    async def test_older_footer_cannot_interrupt_newer_activity(self):
+        await self.bind()
+        self.location = ("家\n在做：写日记（12:15 结束）\n\n在这里能做（world_do）："
+                         "\n· 听广播 radio —— 20 分钟，不占手")
+        event, request = await self.wake()
+        client = self.action_client.call_tool_with_reconnect
+        client.return_value = CallToolResult(content=[TextContent(type="text", text=(
+            "好的，你开始听广播。\n—— 现在 11:59 · 在家 · 同时：听广播"))])
+        self.assertFalse(actions.is_local(await self.execute(event, request, "world_do", id="radio")))
+        self.assertTrue(actions.is_local(await self.execute(event, request, "world_do", id="stroll")))
+        client.assert_awaited_once()
+
+    async def test_compatible_menu_releases_only_the_matching_choice(self):
+        await self.bind()
+        self.location = "家\n在做：写日记（12:15 结束）"
+        event, request = await self.wake(unified=True)
+        for code in ("radio","stroll"):
+            self.assertTrue(actions.is_local(await self.execute(event, request, "world_do", id=code)))
+        self.location += "\n\n在这里能做（world_do）：\n· 听广播 radio —— 20 分钟，不占手"
+        await self.execute(event, request, "world_now")
+        client = self.action_client.call_tool_with_reconnect
+        client.return_value = CallToolResult(content=[TextContent(type="text", text=(
+            "好的，你开始听广播。\n—— 现在 12:00 · 在家 · 在做：写日记（12:15 结束） · 同时：听广播"))])
+        self.assertFalse(actions.is_local(await self.execute(event, request, "world_do", id="radio")))
+        other = await self.execute(event, request, "world_do", id="stroll")
+        self.assertIn("相同请求", other.content[0].text)
+        self.location += "\n· 散步 stroll —— 10 分钟，不占手"
+        await self.execute(event, request, "world_now")
+        self.assertIsNone(event.get_extra(travel.KEY).conflict)
+        self.assertNotIn("刚才冲突", request._dafeiyu_world_progress())
+        client.assert_awaited_once()
 
     async def test_new_meal_or_test_ride_replaces_old_permission_and_expires_on_time(self):
         await self.bind()

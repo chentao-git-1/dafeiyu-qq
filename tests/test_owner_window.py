@@ -42,26 +42,30 @@ def generated(request=None, private=True, enabled=True, backup=ow.CONTEXT):
 
 class OwnerWindows(unittest.IsolatedAsyncioTestCase):
     async def test_boundaries_and_native_preservation(self):
-        for n, expected in [(95,95),(120,120),(121,121),(160,160),(161,141),(205,141)]:
+        for n, expected in [(95,95),(120,120),(121,121),(160,160),(161,161),(205,205),(944,944),(945,944)]:
             w=generated().request_context_manager
             data=[Message(**v) for v in rows(n,6)]
             original=list(data)
             kept=await w.process(data,88000)
             self.assertEqual(sum(v.role=='user' for v in kept),expected)
             self.assertEqual(kept[1].content,'u'+str(n-expected))
-            self.assertEqual((w.capacity,w.kept,w.removed),(160,expected,n-expected))
+            self.assertEqual((w.capacity,w.kept,w.removed),(944,expected,n-expected))
             self.assertIs(await w.process(kept,999999),kept)
             self.assertEqual(data,original)
 
-    async def test_dense_shape_does_not_collapse_to_44(self):
+    async def test_dense_shape_preserves_turns_with_adjacent_assistant_text(self):
         w=generated().request_context_manager
         data=rows(160,8)
         native_rows=[Message(**v) for v in data]
         self.assertEqual(len(await w.process(native_rows)),1281)
         wire=list(data)
         w.fit({},wire)
-        self.assertEqual((w.kept,w.wire_kept),(160,101))
-        self.assertEqual(wire[1]['content'],'u59')
+        self.assertEqual((w.kept,w.wire_kept),(160,160))
+        self.assertEqual(wire[1]['content'],'u0')
+        self.assertEqual(w.folded,864)
+        self.assertEqual(wire[2]['content'],'\n'.join(['答'*8]*7))
+        self.assertEqual(wire[-128:],data[-128:])
+        self.assertEqual(w.limit,'none')
         self.assertEqual(len(data),1281)
         self.assertEqual(wire[0],data[0])
         self.assertEqual(wire[-1],data[-1])
@@ -91,17 +95,19 @@ class OwnerWindows(unittest.IsolatedAsyncioTestCase):
         w._previous_usage=190000
         short=list(data)
         w.fit({},short)
-        self.assertLess(w.wire_kept,160)
-        self.assertGreaterEqual(w.wire_kept,16)
-        self.assertLessEqual(w.wire_tokens,192000)
+        self.assertEqual(w.wire_kept,160)
+        self.assertGreater(w.wire_tokens,192000)
+        self.assertTrue(w.reviewed)
         large=list(data)
-        w.fit(dict(tools=[{'description':'字'*100000}]),large)
+        w.fit(dict(tools=[{'description':'字'*860000}]),large)
         self.assertLess(len(large),len(short))
+        self.assertEqual(w.limit,'tokens')
         self.assertEqual(large[-1],data[-1])
         tiny=rows(160)
         w._previous_usage=950000
         w.fit({},tiny)
         self.assertEqual(w.wire_kept,160)
+        self.assertFalse(w.reviewed)
 
     def test_long_input_keeps_recent_rounds_and_hard_boundary(self):
         w=generated().request_context_manager
@@ -110,7 +116,7 @@ class OwnerWindows(unittest.IsolatedAsyncioTestCase):
             data=rows(60)
             data.append(dict(role='user',content='字'*n))
             w.fit({},data)
-            self.assertEqual(w.wire_kept,16)
+            self.assertEqual(w.wire_kept,61)
             self.assertEqual(data[-1]['content'],'字'*n)
             self.assertGreater(w.wire_tokens,n)
             w.verify(dict(messages=data),{})
@@ -141,7 +147,7 @@ class OwnerWindows(unittest.IsolatedAsyncioTestCase):
         w.fit({},data,closing=True)
         self.assertEqual(data[-4:],last)
         self.assertEqual(data[1]['role'],'user')
-        self.assertEqual(w.wire_kept,16)
+        self.assertEqual(w.wire_kept,141)
 
     async def test_only_old_receipts_in_copy(self):
         w=ow.OwnerWindow(config())
@@ -167,7 +173,9 @@ class OwnerWindows(unittest.IsolatedAsyncioTestCase):
             if row['role']=='assistant':
                 row['reasoning_content']='r'
         w.fit({},data)
-        self.assertLessEqual(w.wire_items,810)
+        self.assertEqual(w.wire_items,939)
+        self.assertEqual(w.limit,'items')
+        self.assertFalse(w.folded)
         self.assertEqual(len(data)%4,1)
         image={'type':'image_url','image_url':{'url':'data:image/png;base64,'+'A'*1000000}}
         data.append(dict(role='user',content=[image]))
@@ -181,6 +189,145 @@ class OwnerWindows(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             w.verify(dict(messages=data),dict(messages=[]))
 
+    def test_item_boundary_retains_longest_suffix_and_no_partial_turn(self):
+        w=ow.OwnerWindow(config())
+        data=rows(510)
+        wire=list(data)
+        w.fit({},wire)
+        self.assertEqual((w.wire_kept,w.wire_items,w.limit),(471,943,'items'))
+        self.assertEqual(wire,[data[0]]+data[-942:])
+        self.assertEqual(w.folded,0)
+        self.assertEqual(len(data),1021)
+        w.fit({},wire)
+        self.assertEqual((w.wire_kept,w.wire_items,w.limit),(471,943,'none'))
+
+    def test_packing_respects_metadata_and_never_merges_people(self):
+        pair=[dict(role='assistant',content='first'),dict(role='assistant',content='second')]
+        fenced=[dict(role='user',content='other'),
+                dict(role='assistant',content='by name',name='named'),
+                dict(role='assistant',content='think',reasoning_content='more'),
+                dict(role='assistant',content=[dict(type='image_url',image_url={'url':'placeholder'})]),
+                dict(role='assistant',content='',tool_calls=[dict(id='call')]),
+                dict(role='tool',content='receipt',tool_call_id='call'),
+                dict(role='system',content='system')]
+        for left in fenced:
+            original=pair+[left]+pair
+            wire=copy.deepcopy(original)
+            self.assertEqual(ow._pack_bubbles(wire,0,len(wire)),2)
+            self.assertEqual(wire,[dict(role='assistant',content='first\nsecond'),left,
+                                   dict(role='assistant',content='first\nsecond')])
+            self.assertEqual(len(original),5)
+
+    def test_no_unnecessary_rewriting(self):
+        w=ow.OwnerWindow(config())
+        data=rows(180,5)
+        before=copy.deepcopy(data)
+        w.fit({},data)
+        self.assertEqual(data,before)
+        self.assertEqual((w.wire_kept,w.folded,w.limit),(180,0,'none'))
+
+    def test_expansion_cannot_cross_byte_limit_or_split_a_tool_result(self):
+        from unittest.mock import patch
+        w=ow.OwnerWindow(config())
+        media=dict(type='image_url',image_url={'url':'data:image/png;base64,'+'A'*30000})
+        block=[dict(role='user',content=[media]),dict(role='assistant',content='',tool_calls=[{'id':'q'}]),
+               dict(role='tool',tool_call_id='q',content='receipt')]
+        recent=rows(40)[1:]
+        wire=[dict(role='system',content='test')]+block+recent
+        with patch.object(ow,'MAX_BYTES',12000):
+            w.fit({},wire)
+            self.assertEqual(w.limit,'bytes')
+            self.assertEqual(wire[1:],recent)
+            with self.assertRaises(ValueError):
+                w.fit({},block)
+
+    async def test_usage_calibrates_only_matching_owner_route_and_last_total(self):
+        owner=NS(closed=False)
+        def build(cid):
+            req=NS(_owner_private_memory=True,conversation=NS(cid=cid),
+                   _dafeiyu_generation_binding=(owner,'nonce',[],True))
+            runner=NS(req=req,provider=NS(provider_config=provider(ow.PRIMARY)),fallback_providers=[],
+                      request_context_manager_config=config())
+            req._dafeiyu_history_window=DialogueTurnTruncator.for_runner(runner,True)
+            ow.configure(runner,owner)
+            return runner.request_context_manager
+        model=ow.ROUTES[ow.PRIMARY][1]
+        initial=build('current')
+        small=rows(150,2,4000)
+        initial.fit({'model':model},small)
+        initial.verify(dict(messages=small),{})
+        initial.observe_usage(NS(input=855000,total=855200))
+        self.assertNotIn('current',repr(owner._owner_window_feedback))
+        self.assertNotIn('答',repr(owner._owner_window_feedback))
+        for cid,route,total,matched in [('current',model,855200,True),
+                                        ('elsewhere',model,855200,False),
+                                        ('current',ow.ROUTES[ow.BACKUP][1],855200,False),
+                                        ('current',model,954000,False)]:
+            w=build(cid)
+            await w.process([Message(role='user',content='test')],total)
+            wire=rows(200,2,4000)
+            w.fit({'model':route},wire)
+            self.assertEqual(bool(w._sample),matched)
+            self.assertEqual(w.wire_kept<200,matched)
+            self.assertEqual(wire[-2]['content'],'u199')
+            tiny=rows(3)
+            w.fit({'model':route},tiny)
+            self.assertEqual(w.wire_kept,3)
+
+    def test_feedback_credit_is_bounded_and_cannot_hide_new_data(self):
+        w=ow.OwnerWindow(config())
+        w._sample=(3000,300000,0)
+        self.assertEqual(w._adjust(900000,300000),891808)
+        self.assertEqual(w._adjust(900000,0),900000)
+        w._sample=(320000,160000,0)
+        self.assertEqual(w._adjust(140000,20000),160000)
+        w._sample=(320000,160000,155000)
+        self.assertEqual(w._adjust(140000,20000),145000)
+
+    def test_varied_tool_histories_keep_exact_latest_suffix(self):
+        import random
+        rng=random.Random(20261229)
+        for turns in (120,161,190,265,330,480):
+            original=[dict(role='system',content='seed')]
+            for n in range(turns):
+                original.append(dict(role='user',content='question'+str(n)))
+                if rng.choice([True,False]):
+                    original.extend([dict(role='assistant',content='',tool_calls=[dict(id=str(n))]),
+                                     dict(role='tool',tool_call_id=str(n),content='evidence'+str(n))])
+                for j in range(rng.randint(1,6)):
+                    original.append(dict(role='assistant',content=f'reply-{n}-{j}'))
+            w=ow.OwnerWindow(config())
+            wire=list(original)
+            w.fit({},wire)
+            w.verify(dict(messages=wire),{})
+            labels=[m['content'] for m in wire if m['role']=='user']
+            first=turns-len(labels)
+            self.assertEqual(labels,['question'+str(n) for n in range(first,turns)])
+            self.assertEqual(wire[0],original[0])
+            current=next(i for i,r in enumerate(original) if r.get('content')==labels[0])
+            def expand(seq):
+                return [(row['role'],text) for row in seq for text in row['content'].split('\n')]
+            self.assertEqual(expand(wire[1:]),expand(original[current:]))
+            for i,row in enumerate(wire):
+                if row['role']=='tool':
+                    self.assertEqual(wire[i-1]['tool_calls'][0]['id'],row['tool_call_id'])
+            self.assertLessEqual(w.wire_items,944)
+
+    def test_tool_schema_reservation_and_explicit_output(self):
+        w=ow.OwnerWindow(config())
+        w.measure_tools(NS(openai_schema=lambda **kw:[dict(description='工'*90000)]))
+        self.assertGreater(w._schema_tokens,90000)
+        self.assertGreater(w._schema_bytes,260000)
+        original=rows(190,2,4100)
+        wire=list(original)
+        w.fit({'max_completion_tokens':220000},wire)
+        self.assertEqual(w.limit,'tokens')
+        self.assertLess(w.wire_kept,190)
+        w.fit({'tools':[{'type':'function'}]},original)
+        self.assertEqual(w.wire_kept,190)
+        w.measure_tools(NS(openai_schema=lambda **kw:None))
+        self.assertIsNone(w._schema_tokens)
+
     async def test_real_reset_and_provider_projection(self):
         hooks=pc.ProviderContracts()
         self.addCleanup(hooks.close)
@@ -190,9 +337,11 @@ class OwnerWindows(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(hooks.install(p))
         nonce=pc.arm_contract(True)
         self.addCleanup(pc.arm_contract,False)
+        from astrbot.core.provider.entities import TokenUsage
         data=rows(159,6)[1:]
         req=native.ProviderRequest(prompt='current',contexts=data,
               system_prompt=native.request_contract('test',{},True,nonce=nonce))
+        req.conversation=NS(cid='test-bound-session',token_usage=0)
         req._owner_private_memory=True
         hooks.bind_request(req,nonce,private_chat=True,owner_cache_window=True)
         runner=native.ToolLoopAgentRunner()
@@ -205,19 +354,22 @@ class OwnerWindows(unittest.IsolatedAsyncioTestCase):
         payloads=[]
         async def query(payload,*args,**kw):
             payloads.append(copy.deepcopy(payload))
-            return native.LLMResponse(role='assistant',completion_text=native.base.envelope('好'))
+            return native.LLMResponse(role='assistant',usage=TokenUsage(input_other=10000,input_cached=5000,output=45),
+                                      completion_text=native.base.envelope('好'))
         for p in providers:
             p._query=AsyncMock(side_effect=query)
         for p in providers:
             runner.provider=p
             self.assertTrue([part async for part in runner._iter_llm_responses()])
+            self.assertEqual(w._feedback['last'][2:4],(15045,15000))
         self.assertEqual(len(payloads),2)
         self.assertEqual(w.kept,160)
-        self.assertGreater(w.wire_kept,120)
-        self.assertLess(w.wire_kept,160)
+        self.assertEqual(w.wire_kept,160)
+        self.assertGreater(w.folded,0)
         for payload in payloads:
             self.assertIn('current',str(payload['messages'][-1]))
-            self.assertLess(len(payload['messages']),810)
+            self.assertEqual(sum(m['role']=='user' for m in payload['messages']),160)
+            self.assertEqual(len(payload['messages']),380)
             self.assertEqual(payload['response_format'],dict(type='json_object'))
         self.assertEqual(len(data),954)
         # Force the real runner's failover. The second inference must see the

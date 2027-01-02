@@ -55,6 +55,17 @@ class PrivateActions(IsolatedAsyncioTestCase):
         fact_check.observe(self.plugin, event, tool, args, native.result('好的，你换上了格子棉睡衣。'))
         self.assertEqual(await fact_check.wording(self.plugin, event, unsupported), unsupported)
 
+    async def test_private_wear_success_uses_the_same_item_and_completion_stage(self):
+        event, req = await self.request("换上厚外套吧")
+        tool = req.func_tool.get_tool("world_update")
+        args = {"outfit":"wear-coat"}
+        draft = "我穿上了厚外套。"
+        for reply in ("你穿上了格子睡衣。", "你没穿上厚外套。", "你穿上了厚外套失败了。", "开始换上厚外套，2 分钟后换好。"):
+            fact_check.observe(self.plugin, event, tool, args, native.result(reply))
+            self.assertNotEqual(await fact_check.wording(self.plugin, event, draft), draft, reply)
+        fact_check.observe(self.plugin, event, tool, args, native.result("好的，你穿上了厚外套。"))
+        self.assertEqual(await fact_check.wording(self.plugin, event, draft), draft)
+
     async def test_sleep_query_uses_world_dates_instead_of_the_chat_clock(self):
         self.world.history = ('21:00  开始：睡觉\n22:11  完成：睡觉，睡了一觉，醒来时眼睛还有点睁不开\n'
                               '22:15  和小蓝#888当面说：22:12 我睡了，22:19 才醒。')

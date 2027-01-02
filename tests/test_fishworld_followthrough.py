@@ -206,7 +206,9 @@ async def regression(folder):
         w.worn=GOLD;w.changing=''
         ready,req=await prepare(s,w,'自动',True,signals=[signal('换衣服：换好了')])
         assert req._dafeiyu_outfit_choice[0]=='draw'
-        out=await drawing.DafeiyuDraw.draw_tool(drawer,ready,'站在窗边看新衣，她穿着青绿薄毛衣和白裤子伸手拿书','story_photo')
+        with patch.object(drawing,'compare_frame',AsyncMock(return_value='match')) as checked:
+            out=await drawing.DafeiyuDraw.draw_tool(drawer,ready,'站在窗边看新衣，她穿着青绿薄毛衣和白裤子伸手拿书','story_photo')
+            assert checked.await_count==1 and checked.await_args.args[3]['outfit_focus']
         assert json.loads(out)['delivery']=='sent' and len(ready.sent)==1 and LOOKS[GOLD] in sent_prompts[0] and '青绿薄毛衣' not in sent_prompts[0]
         assert '伸手拿书' in sent_prompts[0] and '白裤子' not in sent_prompts[0]
         assert fish.store.data['outfit_photo']['stage']=='sent'
@@ -382,7 +384,8 @@ async def portrait_regression(folder):
         await call(s,strict,req,'world_update',{'outfit':GOLD})
         w.worn=GOLD
         ready,req=await prepare(s,w,'照片呢')
-        assert json.loads(await draw(ready,'站在窗边','story_photo'))['delivery']=='sent'
+        with patch.object(drawing,'compare_frame',AsyncMock(return_value='match')):
+            assert json.loads(await draw(ready,'站在窗边','story_photo'))['delivery']=='sent'
         sent=fish.store.data['outfit_photo']
         assert sent['stage']=='sent' and drawer.photo_delivered('11',Event.unified_msg_origin,sent['id'])
         assert not drawer.photo_delivered('other',Event.unified_msg_origin,sent['id'])
@@ -401,7 +404,8 @@ async def portrait_regression(folder):
         report,req=await prepare(s,w,'照片发了吗')
         assert '送达未确认' in await draw(report) and not report.sent
         retry,req=await prepare(s,w,'那张照片呢')
-        assert json.loads(await draw(retry,'窗边'))['delivery']=='sent' and len(retry.sent)==1
+        with patch.object(drawing,'compare_frame',AsyncMock(return_value='match')):
+            assert json.loads(await draw(retry,'窗边'))['delivery']=='sent' and len(retry.sent)==1
         assert fish.store.data['outfit_photo']['id']!='a'*24
     print('QA passed: fresh selfies, no-outfit fallback, missing prompt, reminders, scoped cancellation, exact restart receipts',flush=True)
 

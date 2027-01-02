@@ -1,6 +1,8 @@
 """Exercise regular FishWorld decisions using the real AstrBot tool executor offline."""
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta
+from hashlib import sha256
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, main
 from unittest.mock import patch
@@ -12,6 +14,7 @@ import test_fishworld_followthrough as native
 from data.plugins.dafeiyu_dialogue import action_continuity as action, takeaway
 from data.plugins.dafeiyu_dialogue.world_receipts import ledger_for
 from data.plugins.dafeiyu_dialogue.world_observation import SHANGHAI
+from dafeiyu.world.recent_activity import done_text
 
 
 class ContinuityRig:
@@ -161,6 +164,33 @@ class Activity(ContinuityRig,IsolatedAsyncioTestCase):
         e,q=self.wake(auto=False,human="再洗一下吧")
         self.assertFalse(action.is_local(await self.perform((e,q),"wash-up")))
 
+    def test_negative_receipts_are_not_finished_steps(self):
+        for reason in ("未完成","未能完成","失败了","没成功","没能洗完","被打断了","取消","提前结束","","正在进行"):
+            for colon in ("：",":"):
+                self.assertFalse(done_text("洗脸刷牙","洗脸刷牙"+colon+reason),reason)
+        self.assertTrue(done_text("读《失败之后》","读《失败之后》：翻到了第四页"))
+        self.assertTrue(done_text("洗脸刷牙","洗脸刷牙完成了"))
+
+    async def test_failed_step_can_retry_until_a_real_completion(self):
+        await self.perform(self.wake(),"wash-up")
+        self.moment("20:49")
+        failed=dict(self.done("20:48"),text="洗脸刷牙：失败了。")
+        e,q=self.wake(signals=[failed],timeline="上次看过之后：\n20:48  洗脸刷牙：未完成。\n")
+        self.assertNotIn("上一步已完成",q.system_prompt)
+        self.assertFalse(action.is_local(await self.perform((e,q),"wash-up")))
+        self.moment("20:52")
+        e,q=self.wake(signals=[failed,self.done("20:51")])
+        self.assertIn("上一步已完成",q.system_prompt)
+        self.assertTrue(action.is_local(await self.perform((e,q),"wash-up")))
+        self.assertEqual(self.writes,[{"id":"wash-up"}]*2)
+
+    async def test_failed_receipt_without_a_start_cannot_close_a_menu_action(self):
+        self.moment("20:49")
+        failed=dict(self.done("20:48"),text="洗脸刷牙：未完成。")
+        e,q=self.wake(signals=[failed])
+        self.assertNotIn("上一步已完成",q.system_prompt)
+        self.assertFalse(action.is_local(await self.perform((e,q),"wash-up")))
+
     async def test_new_situation_and_intent(self):
         await self.perform(self.wake(),"wash-up")
         self.moment("20:53")
@@ -175,6 +205,70 @@ class Activity(ContinuityRig,IsolatedAsyncioTestCase):
         self.assertFalse(action.is_local(await self.perform(self.wake(signals=[self.done("21:09","做运动")]),"wash-up")))
         self.assertEqual([r["id"] for r in self.writes],["wash-up","wash-up","wash-up","exercise","wash-up"])
         self.assertTrue(all(set(args)=={"id"} for args in self.writes))
+
+    async def test_retry_wording_cannot_reopen_success_but_a_new_choice_can(self):
+        await self.perform(self.wake(),"wash-up")
+        self.moment("20:49")
+        pair=self.wake(signals=[self.done("20:48")],peer="new-notice")
+        for reason in ("没收到回执，再试一次","重试","结果未知"):
+            self.assertTrue(action.is_local(await self.perform(pair,"wash-up",repeat_for=reason)),reason)
+        self.assertEqual(self.writes,[{"id":"wash-up"}])
+        self.assertFalse(action.is_local(await self.perform(pair,"wash-up",repeat_for="要出门了，想再整理一下")))
+        self.assertEqual(self.writes,[{"id":"wash-up"}]*2)
+
+    async def test_unchanged_plan_subset_is_not_new_after_restart(self):
+        await self.perform(self.wake(),"wash-up")
+        self.moment("20:49")
+        plan=dict(id="plan-a",opened=self.clock-5,due=self.clock-5)
+        pair=self.wake(signals=[self.done("20:48")],peer="notice-b")
+        pair[0].set_extra("fishworld_plan_reminders",([plan],[]))
+        self.assertFalse(action.is_local(await self.perform(pair,"wash-up",repeat_for="出门前再收拾一下")))
+        del self.plugin.world_action_memory
+        self.moment("20:52")
+        pair=self.wake(signals=[self.done("20:51")])
+        unchanged=dict(plan,opened=int(plan["opened"]),due=int(plan["due"]),title="同一计划换个标题")
+        pair[0].set_extra("fishworld_plan_reminders",([unchanged],[]))
+        self.assertTrue(action.is_local(await self.perform(pair,"wash-up",repeat_for="改个说法再整理")))
+        self.assertEqual(len(self.writes),2)
+        self.assertFalse(action.is_local(await self.perform(pair,"exercise")))
+        self.assertEqual(self.writes[-1],{"id":"exercise"})
+
+    async def test_old_batch_receipt_survives_reload_and_new_evidence_is_independent(self):
+        await self.perform(self.wake(),"wash-up")
+        self.moment("20:49")
+        pair=self.wake(signals=[self.done("20:48")])
+        memory=pair[0].get_extra(action.KEY)["memory"].recent_activity
+        legacy=sha256(repr(["earlier-notice"]).encode()).hexdigest()[:24]
+        memory.save(replace(memory.step,repeated=legacy))
+        del self.plugin.world_action_memory
+        pair=self.wake(peer="earlier-notice")
+        self.assertTrue(action.is_local(await self.perform(pair,"wash-up",repeat_for="同一件事换个说法")))
+        pair=self.wake(peer="later-notice")
+        self.assertFalse(action.is_local(await self.perform(pair,"wash-up",repeat_for="临时要去接朋友")))
+        repeated=pair[0].get_extra(action.KEY)["memory"].recent_activity.step.repeated
+        self.assertRegex(repeated,r"^[0-9a-f]{24} [0-9a-f]{24}$")
+        self.assertIn(legacy,repeated)
+        self.assertEqual(len(self.writes),2)
+
+    async def test_rescheduling_same_plan_and_recovering_a_refused_attempt(self):
+        await self.perform(self.wake(),"wash-up")
+        self.moment("20:49")
+        def planned(end):
+            pair=self.wake(signals=[self.done(end)])
+            plan=dict(id="same-plan",opened=self.clock-5,due=self.clock-5)
+            pair[0].set_extra("fishworld_plan_reminders",([plan],[]))
+            return pair
+        pair=planned("20:48")
+        self.assertFalse(action.is_local(await self.perform(pair,"wash-up",repeat_for="约好了出门，想再整理")))
+        self.moment("20:52")
+        pair=planned("20:51")
+        self.tape["wash-up","20:52"]="[E_UNKNOWN] 这里没有「wash-up」。"
+        failed=await self.perform(pair,"wash-up",repeat_for="出门时间改了，现在想再整理")
+        self.assertTrue(action.failed(failed))
+        self.assertTrue(action.is_local(await self.perform(pair,"wash-up",repeat_for="还是这次出门")))
+        del self.tape["wash-up","20:52"]
+        self.assertFalse(action.is_local(await self.perform(planned("20:51"),"wash-up",repeat_for="现在菜单上有了，准备出门")))
+        self.assertEqual(self.writes,[{"id":"wash-up"}]*4)
 
     async def test_place_binding_and_overdue_clock(self):
         await self.perform(self.wake(),"wash-up")

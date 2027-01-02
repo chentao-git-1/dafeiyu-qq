@@ -1,5 +1,6 @@
 """Application-level FishWorld MCP recovery checks with an offline transport."""
 import asyncio
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -21,6 +22,7 @@ from data.plugins.astrbot_plugin_fishworld.core import StateStore
 from data.plugins.astrbot_plugin_fishworld.main import FishWorldPlugin
 from astrbot.core.agent.mcp_client import MCPClient, MCPTool
 from astrbot.core.agent.run_context import ContextWrapper
+from astrbot.core.provider import func_tool_manager as ftm
 
 
 class Reconnect(unittest.IsolatedAsyncioTestCase):
@@ -188,6 +190,250 @@ class Reconnect(unittest.IsolatedAsyncioTestCase):
             await self.poll()
             handshake.assert_not_awaited()
             unrelated.assert_not_awaited()
+
+
+class StartupRecovery(unittest.IsolatedAsyncioTestCase):
+    """Real AstrBot lifecycle, synthetic configuration and in-process handshake only."""
+    async def asyncSetUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(ftm, "get_astrbot_data_path", return_value=str(root)))
+        self.manager = ftm.FunctionToolManager()
+        self.config = root / "mcp_server.json"
+        self.entry = {"active": True, "url": "https://fixture.invalid/mcp"}
+        self.configure({"fish-world": self.entry})
+        ready = asyncio.get_running_loop().create_future()
+        ready.set_result(None)
+        self.provider = NS(_mcp_init_task=ready, llm_tools=self.manager)
+        context = NS(get_llm_tool_manager=lambda: self.provider.llm_tools, provider_manager=self.provider)
+        self.plugin = FishWorldPlugin(context, {"enabled": True, "watch_key": "fwr_fixture"})
+        self.plugin.store = StateStore(root/"state.json", time.time())
+        self.plugin.store.data["binding"] = {"umo": "qq:private:fixture", "group_id": ""}
+        self.plugin.next_fetch = self.plugin.next_delivery = float("inf")
+        self.recovery = self.plugin.mcp_recovery
+        self.clock = 1000.
+        self.enterContext(patch.object(mcp_recovery, "time", NS(monotonic=lambda: self.clock, time=time.time)))
+        self.names = ["world_now", "world_do", *(f"fixture_{i}" for i in range(9))]
+        self.tools = [Tool(name=n, inputSchema={"type":"object"}) for n in self.names]
+        self.dispatch = AsyncMock(side_effect=AssertionError("recovery must not invoke a tool"))
+        self.discover = AsyncMock(return_value=NS(tools=self.tools))
+        self.handshakes = []
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.release.set()
+
+        async def connect(client, cfg, name):
+            self.handshakes.append((name, cfg))
+            self.entered.set()
+            await self.release.wait()
+            client.session = NS(list_tools=self.discover, call_tool=self.dispatch)
+
+        self.enterContext(patch.object(MCPClient, "_do_connect", connect))
+        self.addAsyncCleanup(self.manager.disable_mcp_server, "fish-world")
+        self.addAsyncCleanup(self.plugin.terminate)
+
+    def configure(self, servers):
+        self.config.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+
+    async def poll(self):
+        await self.plugin.check()
+        if self.recovery.task is not None:
+            await asyncio.wait_for(asyncio.shield(self.recovery.task), 3)
+
+    async def test_missing_after_real_manager_startup_failure(self):
+        original = self.config.read_bytes()
+        with patch.object(MCPClient, "connect_to_server", AsyncMock(side_effect=ConnectionError("fixture"))):
+            summary = await self.manager.init_mcp_clients()
+        self.assertEqual(summary.failed, ["fish-world"])
+        self.assertNotIn("fish-world", self.manager.mcp_server_runtime_view)
+        self.assertIsNone(self.manager.get_func("world_now"))
+        await self.poll()
+        self.assertEqual(self.handshakes, [("fish-world", self.entry)])
+        self.assertEqual([tool.name for tool in self.manager.func_list], self.names)
+        self.assertIs(self.recovery.client, self.manager.get_func("world_now").mcp_client)
+        self.assertTrue(self.recovery.refresh)
+        self.recovery.refresh = False
+        await self.poll()
+        self.assertFalse(self.recovery.refresh)
+        self.assertEqual(self.config.read_bytes(), original)
+        self.discover.assert_awaited_once()
+        self.dispatch.assert_not_awaited()
+
+    async def test_untouched_missing_disabled_and_unrelated_services(self):
+        with patch.object(ftm, "get_astrbot_data_path", return_value=str(self.config.parent/"missing")):
+            await self.poll()
+            self.assertFalse((self.config.parent/"missing").exists())
+        for entry in (None, {}, dict(self.entry, active=False), dict(self.entry, active="false")):
+            self.clock += 31
+            self.configure({"unrelated": self.entry, "fish-world": entry})
+            before = self.config.read_bytes()
+            await self.poll()
+            self.assertEqual(self.config.read_bytes(), before)
+        self.clock += 31
+        self.configure({"unrelated": self.entry, "fish-world": self.entry})
+        self.plugin.config["enabled"] = False
+        await self.poll()
+        self.plugin.config["enabled"] = True
+        self.plugin.store.data["paused"] = True
+        await self.poll()
+        self.plugin.store.data["paused"] = False
+        self.plugin.store.data["binding"] = None
+        await self.poll()
+        self.assertFalse(self.handshakes)
+
+    async def test_framework_initialization_and_existing_runtime_are_not_raced(self):
+        ready = self.provider._mcp_init_task
+        pending = asyncio.get_running_loop().create_future()
+        self.provider._mcp_init_task = None
+        await self.poll()
+        self.provider._mcp_init_task = pending
+        await self.poll()
+        pending.cancel()
+        await self.poll()
+        self.provider._mcp_init_task = ready
+        self.manager._mcp_starting.add("fish-world")
+        await self.poll()
+        self.manager._mcp_starting.clear()
+        self.assertFalse(self.handshakes)
+        self.release.clear()
+        task = asyncio.create_task(self.manager.enable_mcp_server("fish-world", self.entry))
+        await asyncio.wait_for(self.entered.wait(), 2)
+        await self.plugin.check()
+        self.assertIsNone(self.recovery.task)
+        self.release.set()
+        await task
+        await self.poll()
+        self.assertEqual(len(self.handshakes), 1)
+        self.assertIs(self.recovery.client, self.manager.mcp_client_dict["fish-world"])
+
+    async def test_one_handshake_across_ticks_and_cleanup_after_success(self):
+        self.release.clear()
+        await self.plugin.check()
+        task = self.recovery.task
+        await asyncio.wait_for(self.entered.wait(), 2)
+        await asyncio.gather(*(self.plugin.check() for _ in range(5)))
+        self.assertIs(self.recovery.task, task)
+        self.assertEqual(len(self.handshakes), 1)
+        self.assertFalse(self.recovery.refresh)
+        self.release.set()
+        await task
+        client = self.recovery.client
+        self.assertTrue(self.recovery.refresh)
+        await self.recovery.close()
+        self.assertNotIn("_run_connection", vars(client))
+        self.assertIs(self.manager.mcp_client_dict["fish-world"], client)
+        self.dispatch.assert_not_awaited()
+
+    async def test_unbind_or_close_cancels_our_pending_lifecycle(self):
+        self.release.clear()
+        await self.plugin.check()
+        await asyncio.wait_for(self.entered.wait(), 2)
+        runtime = self.manager.mcp_server_runtime_view["fish-world"]
+        task = self.recovery.task
+        self.plugin.store.data["binding"] = None
+        await self.plugin.check()
+        await asyncio.gather(task, return_exceptions=True)
+        self.assertTrue(task.cancelled())
+        self.assertTrue(runtime.lifecycle_task.done())
+        self.assertNotIn("fish-world", self.manager.mcp_server_runtime_view)
+        self.assertFalse(self.recovery.refresh)
+        self.plugin.store.data["binding"] = {"umo":"qq:private:second", "group_id":""}
+        self.entered.clear()
+        await self.plugin.check()
+        await asyncio.wait_for(self.entered.wait(), 2)
+        await self.recovery.close()
+        self.assertNotIn("fish-world", self.manager.mcp_server_runtime_view)
+        self.assertNotIn("fish-world", self.manager._mcp_starting)
+        self.assertFalse(self.manager.func_list)
+        self.dispatch.assert_not_awaited()
+
+    async def test_disable_or_rebind_while_connecting_never_adopts_the_result(self):
+        for change in ("config", "binding"):
+            self.configure({"fish-world":self.entry})
+            self.clock += 31
+            self.release.clear()
+            self.entered.clear()
+            await self.plugin.check()
+            await asyncio.wait_for(self.entered.wait(), 2)
+            if change == "config":
+                self.configure({"fish-world":dict(self.entry,active=False)})
+            else:
+                self.plugin.store.data["binding"] = dict(self.plugin.store.data["binding"])
+            self.release.set()
+            await self.recovery.task
+            self.assertIsNone(self.recovery.client)
+            self.assertFalse(self.recovery.refresh)
+            self.assertNotIn("fish-world", self.manager.mcp_server_runtime_view)
+            self.assertFalse(self.manager.func_list)
+
+    async def test_admin_runtime_wins_without_being_stopped(self):
+        enable = self.manager.enable_mcp_server
+        async def concurrent(name, cfg, **kwargs):
+            await enable(name, cfg)
+            await enable(name, cfg, **kwargs)
+        with patch.object(self.manager, "enable_mcp_server", concurrent):
+            await self.poll()
+        runtime = self.manager.mcp_server_runtime_view["fish-world"]
+        self.assertFalse(runtime.shutdown_event.is_set())
+        await self.poll()
+        self.assertIs(self.recovery.client, runtime.client)
+        self.assertEqual(len(self.handshakes), 1)
+
+    async def test_binding_change_before_start_and_before_adoption(self):
+        await self.plugin.check()
+        self.plugin.store.data["paused"] = True
+        await self.recovery.task
+        self.assertFalse(self.handshakes)
+        self.plugin.store.data["paused"] = False
+        enabled = asyncio.Event()
+        real = self.manager.enable_mcp_server
+        async def hold(*args, **kwargs):
+            await real(*args, **kwargs)
+            enabled.set()
+            await asyncio.Event().wait()
+        with patch.object(self.manager, "enable_mcp_server", hold):
+            await self.plugin.check()
+            await asyncio.wait_for(enabled.wait(), 2)
+            self.plugin.store.data["binding"] = {"umo":"qq:private:replacement", "group_id":""}
+            await self.plugin.check()
+            self.assertIsNone(self.recovery.client)
+            await self.recovery.close()
+        self.assertNotIn("fish-world", self.manager.mcp_server_runtime_view)
+        self.assertFalse(self.manager.func_list)
+        self.assertFalse(self.recovery.refresh)
+
+    async def test_dial_failure_quota_backoff_and_incomplete_discovery(self):
+        with patch.object(MCPClient, "_do_connect", AsyncMock(side_effect=TimeoutError("fixture-only"))), \
+                patch.object(mcp_recovery.logger, "warning") as warning:
+            await self.poll()
+            self.assertNotIn("fixture-only", str(warning.call_args_list))
+        self.assertEqual(self.recovery.retry_at, self.clock + 4)
+        self.assertNotIn("fish-world", self.manager.mcp_server_runtime_view)
+        self.clock += 3
+        await self.poll()
+        self.assertFalse(self.handshakes)
+        self.clock += 1
+        request = httpx.Request("GET", self.entry["url"])
+        refusal = httpx.HTTPStatusError("fixture", request=request,
+            response=httpx.Response(429, request=request, headers={"Retry-After":"90"}))
+        self.discover.side_effect = refusal
+        await self.poll()
+        self.assertEqual(self.recovery.retry_at, self.clock + 90)
+        self.clock += 89
+        await self.poll()
+        self.discover.assert_awaited_once()
+        self.clock += 1
+        self.discover.side_effect = None
+        self.discover.return_value = NS(tools=[])
+        await self.poll()
+        self.assertNotIn("fish-world", self.manager.mcp_server_runtime_view)
+        self.assertFalse(self.recovery.refresh)
+        self.assertEqual(self.recovery.failures, 3)
+        self.clock = self.recovery.retry_at
+        self.discover.return_value = NS(tools=self.tools)
+        await self.poll()
+        self.assertTrue(self.recovery.refresh)
+        self.assertEqual((self.recovery.failures, self.recovery.retry_at), (0,0))
+        self.dispatch.assert_not_awaited()
 
 
 if __name__ == '__main__':

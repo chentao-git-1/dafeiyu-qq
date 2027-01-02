@@ -87,7 +87,7 @@ class Replay(unittest.IsolatedAsyncioTestCase):
 
     async def test_cached_draw_route_and_early_handoff(self):
         pool=routes.JapanRoutes()
-        with patch.object(routes,'usable_rate',AsyncMock(return_value=200000)) as probe:
+        with patch.object(routes,'probe_slot',AsyncMock(return_value=routes.Probe(200000, 90))) as probe:
             chosen=await pool.select('proxy-a')
             pool.record(200000,2)
             self.assertNotEqual(await pool.select('proxy-a'),chosen)

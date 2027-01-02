@@ -21,6 +21,66 @@ class PhotoSceneEvidence(IsolatedAsyncioTestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
+    async def background_scene(self):
+        app, fish, world = native.app(self.root)
+        event, _ = await native.prepare(app, world, "看看你在家的样子")
+        scene, reason = await app.photo_before_draw(event)
+        self.assertTrue(scene)
+        self.assertFalse(reason)
+        event.set_extra("dafeiyu_background_picture", native.NS(live=lambda: True))
+        return app, world, event
+
+    async def test_slow_final_state_get_only_extends_background_photo_read(self):
+        from data.plugins.dafeiyu_dialogue import route_receipts
+        app, world, event = await self.background_scene()
+        original, budgets = world.get, []
+        def slow(*args, **kwargs):
+            budgets.append(kwargs["timeout"].total)
+            if budgets[-1] < 4:
+                raise TimeoutError()
+            return original(*args, **kwargs)
+        with patch.object(world, "get", side_effect=slow):
+            scope = event.get_extra(native.FLOW)["scope"]
+            self.assertIsNone(await route_receipts.current_route(app.context, event, scope, details=True))
+            latest, reason = await app.photo_before_draw(event, sending=True)
+        self.assertEqual(budgets, [3, 8])
+        self.assertTrue(latest)
+        self.assertFalse(reason or event.sent)
+
+    async def test_failed_final_lookup_never_reuses_the_original_scene(self):
+        app, world, event = await self.background_scene()
+        with patch.object(world, "get", side_effect=TimeoutError()) as fetch:
+            latest, reason = await app.photo_before_draw(event, sending=True)
+        fetch.assert_called_once()
+        self.assertFalse(latest or event.sent)
+        self.assertIn("未核实", reason)
+        self.assertTrue(event.get_extra("dafeiyu_photo_recheck_unavailable"))
+
+    async def test_replaced_job_cannot_use_a_late_scene(self):
+        app, world, event = await self.background_scene()
+        original = world.get
+        def replace_job(*args, **kwargs):
+            app.active_portraits.clear()
+            return original(*args, **kwargs)
+        with patch.object(world, "get", side_effect=replace_job):
+            latest, reason = await app.photo_before_draw(event, sending=True)
+        self.assertFalse(latest or event.sent)
+        self.assertTrue(reason)
+        self.assertFalse(event.get_extra("dafeiyu_photo_recheck_unavailable"))
+
+    async def test_unavailable_state_service_blocks_delivery_without_extra_requests(self):
+        app, world, event = await self.background_scene()
+        from unittest.mock import MagicMock
+        response = MagicMock()
+        response.__aenter__.return_value.status = 503
+        with patch.object(world, "get", return_value=response) as fetch:
+            latest, reason = await app.photo_before_draw(event, sending=True)
+        fetch.assert_called_once()
+        self.assertFalse(fetch.call_args.kwargs["allow_redirects"])
+        self.assertFalse(latest or event.sent)
+        self.assertIn("未核实", reason)
+        self.assertTrue(event.get_extra("dafeiyu_photo_recheck_unavailable"))
+
     def booked_trip(self):
         app, _, world = native.app(self.root)
         app.root = self.root

@@ -1,17 +1,25 @@
 """Owner initiative through the real decision parser, SQLite and private receipt lookup."""
 import json
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import test_cognition as base
+from astrbot.api.event import MessageChain
+from astrbot.core.message.components import Plain
 from data.plugins.dafeiyu_companion.main import Companion
 from data.plugins.dafeiyu_companion.social import SocialEngine
 from data.plugins.dafeiyu_companion.spontaneous import InitiativeEngine, OWNER, SESSION
+from data.plugins.dafeiyu_runtime import delivery
+from data.plugins.dafeiyu_runtime.reliability import ReplyReliability
+from dafeiyu.initiative import continuity, meal_intent
 from dafeiyu.initiative.spontaneous_store import InitiativeStore
 from dafeiyu.runtime.outbound import OutboundStore
+from dafeiyu.runtime.qq_connection import NotSubmitted
+from dafeiyu.runtime.share_receipts import capture
 from dafeiyu.social.store import Store
 
 
@@ -268,8 +276,207 @@ class SpontaneousShareFrequency(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(timing['daily_message_limit'])
         self.assertEqual(timing['initiative_min_gap_minutes'], 0)
 
+    async def test_not_submitted_is_final_without_claiming_a_delivery_or_retrying(self):
+        self.offer('sketch', 'life', '我试了两种线条，你喜欢细一些的吗？', expects=True, minutes=1)
+        self.send.side_effect = NotSubmitted()
+        await self.tick()
+        key = 'ordinary:' + self.store.day(self.now) + ':0'
+        self.assertEqual(self.store.status()['last_attempt_status'], 'failed')
+        self.assertEqual(self.store.status()['last_share_delivery']['outcome'], 'failed')
+        self.assertFalse(self.store.status()['unanswered_outgoing'])
+        self.assertTrue(self.store.used('sketch'))
+        with self.store.connect() as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM initiative_contacts WHERE key=?', (key,)).fetchone())
+        with capture(OWNER, key):
+            self.outgoing.record_share(OWNER, {'message_id': 88101})
+        self.reopen()
+        await self.tick(240)
+        self.assertEqual(self.store.status()['sent_today'], 0)
+        self.assertEqual(self.store.recent_sent(), [])
+        self.assertIsNone(self.store.reply_wait_due())
+        self.send.assert_awaited_once()
+        self.assertEqual(len(self.decisions), 1)
+
+    async def test_unknown_is_not_an_unanswered_share_in_the_next_independent_decision(self):
+        self.store.config['allow_repeated_shares_without_reply'] = True
+        self.offer('sketch', 'life', '纸张的边缘卷起来了，你见过这种纸吗？', expects=True, minutes=1)
+        self.send.side_effect = TimeoutError()
+        await self.tick()
+        self.assertEqual(self.store.status()['last_attempt_status'], 'unknown')
+        self.assertEqual(self.store.status()['last_share_delivery']['outcome'], 'waiting_receipt')
+        self.assertTrue(self.store.used('sketch'))
+        self.reopen()
+        await self.tick(240)
+        self.assertIsNone(self.store.reply_wait_due())
+        self.assertEqual(self.store.status()['sent_today'], 0)
+        self.assertEqual(self.store.recent_sent(), [])
+        self.send.assert_awaited_once()
+        self.offer('song', 'life', '我给这首歌添了一段前奏。')
+        self.send.side_effect = self.deliver
+        await self.tick(61)
+        self.assertEqual([row['id'] for row in self.decisions[-1]['candidates']], ['song'])
+        self.assertEqual(self.send.await_count, 2)
+        self.assertEqual(self.store.status()['sent_today'], 1)
+        timing = self.decisions[-1]['timing']
+        self.assertEqual(timing['initiative_today'], 0)
+        self.assertIs(timing['sharing_again_without_reply'], False)
+        self.assertEqual(timing['last_initiative_at'], 0)
+
+    async def test_unknown_preserves_confirmed_time_and_cannot_revive_an_answered_share(self):
+        self.store.config['allow_repeated_shares_without_reply'] = True
+        self.offer('song', 'life', '我给这首歌添了一段前奏。', minutes=1)
+        await self.tick()
+        confirmed = self.now
+        self.send.side_effect = ConnectionError()
+        self.offer('sketch', 'life', '纸张的边缘卷起来了。', minutes=1)
+        await self.tick(61)
+        self.reopen()
+        self.offer('book', 'life', '画册翻到了最后一页。', minutes=1)
+        await self.tick(240)
+        self.assertTrue(self.decisions[-1]['timing']['sharing_again_without_reply'])
+        self.assertEqual(self.decisions[-1]['timing']['last_initiative_at'], confirmed)
+        await self.incoming('听到了。')
+        self.offer('story', 'life', '我想了个新的结尾。', minutes=1)
+        await self.tick(240)
+        self.offer('rhythm', 'life', '我学会了一种新的节奏。', minutes=1)
+        await self.tick(240)
+        self.assertEqual(self.send.await_count, 5)
+        self.assertEqual(self.store.status()['sent_today'], 1)
+        self.assertFalse(self.decisions[-1]['timing']['sharing_again_without_reply'])
+        self.assertEqual(self.decisions[-1]['timing']['last_initiative_at'], confirmed)
+
+    async def test_rejected_duplicate_id_cannot_tell_another_draft_the_text_was_shared(self):
+        from data.plugins.dafeiyu_runtime.private_outbound import PrivateOutbound
+        self.assertTrue(self.store.track_world_send('world:first', 'world_share', False))
+        self.assertTrue(self.store.confirm_dispatch('world:first', '88102', self.now))
+        with capture(OWNER, 'world:first'):
+            self.outgoing.record(OWNER, '第一张草图。', {'message_id': 88102})
+        bot = SimpleNamespace(call_action=AsyncMock(return_value={'message_id': 88102}))
+        platform = SimpleNamespace(bot=bot, meta=lambda: SimpleNamespace(id='dafeiyu-qq'))
+        self.plugin.context.get_platform = lambda *_: platform
+        observer = PrivateOutbound(self.plugin.context, self.root)
+        self.addCleanup(observer.close)
+        observer.store = self.outgoing
+        await observer.observe_bot()
+        async def routed(origin, chain):
+            await bot.call_action('send_private_msg', user_id=OWNER, message=chain.get_plain_text())
+            return True
+        self.send.side_effect = routed
+        day, slot = self.store.due()
+        epoch = self.store.epoch()
+        body = '今天试着画了几朵蓝色的小花。'
+        self.assertTrue(self.store.reserve(day, slot, 'flower', 'life', epoch))
+        self.assertTrue(self.store.begin_send(day, slot, epoch, body, reply_mode='share', minutes=1))
+        contact = continuity.open_draft(self.root, epoch, '主动联系', (), self.now - 1)
+        other = continuity.open_draft(self.root, epoch, '城市', (), self.now - 1)
+        self.addCleanup(continuity.finish_draft, contact)
+        self.addCleanup(continuity.finish_draft, other)
+        key = f'ordinary:{day}:{slot}'
+        await self.engine.send_tracked(key, body, contact=contact)
+        self.assertEqual(self.store.status()['sent_today'], 0)
+        self.assertFalse(continuity.covered(other, body))
+        self.assertEqual(self.store.status()['last_attempt_status'], 'unknown')
+        self.assertEqual(self.store.status()['last_share_delivery']['outcome'], 'waiting_receipt')
+        with capture(OWNER, key):
+            self.outgoing.record_share(OWNER, {'message_id': 88103})
+        self.reopen()
+        await self.engine.reconcile()
+        self.assertEqual(self.store.status()['sent_today'], 1)
+        self.send.assert_awaited_once()
+
+    async def world_receipt_event(self, wake, source, body):
+        event = base.fixture.event('合成唤醒', OWNER)
+        event.message_obj.message_id = 'fishworld_' + wake
+        event.set_extra('fishworld_wake_id', wake)
+        event.set_extra('fishworld_confirmed_progress', source == 'world_progress')
+        event.set_extra('dafeiyu_world_share_final', True)
+        event.set_extra('dafeiyu_generation_valid', True)
+        event.set_extra('dafeiyu_generation_final_text', body)
+        event.set_extra('dafeiyu_reply_expectation', True)
+        event.set_extra(meal_intent.CHOICE, {'brand': 'mcd'})
+        self.assertTrue(self.store.reserve_contact('world:' + wake))
+        event.set_extra('dafeiyu_contact_store', self.store)
+        event.set_extra('dafeiyu_contact_reservation', 'world:' + wake)
+        await Companion.initiative_incoming(self.plugin, event)
+        self.assertEqual(delivery.owner_delivery_source(event), source)
+        return event
+
+    async def test_world_duplicate_id_cannot_start_followup_or_queue_a_meal(self):
+        self.enterContext(patch('time.time', side_effect=lambda: self.now))
+        self.plugin.meals = SimpleNamespace(enqueue=Mock())
+        self.assertTrue(self.store.track_world_send('world:first', 'world_share', False))
+        self.assertTrue(self.store.confirm_dispatch('world:first', '88301', self.now))
+        self.now += 60
+        body = '你喜欢这张图里的蓝色吗？'
+        event = await self.world_receipt_event('other', 'world_progress', body)
+        epoch = self.store.epoch()
+        send = AsyncMock(return_value={'message_id': 88301})
+        await ReplyReliability(send).send(event, MessageChain(chain=[Plain(body)]))
+        await Companion.initiative_outgoing(self.plugin, event)
+        self.assertEqual(self.store.status()['sent_today'], 0)
+        self.assertIsNone(self.store.reply_wait_due())
+        self.plugin.meals.enqueue.assert_not_called()
+        self.assertEqual(self.store.epoch(), epoch)
+        send.assert_awaited_once()
+
+    async def test_one_world_dispatch_can_still_confirm_multiple_bubbles(self):
+        self.enterContext(patch('time.time', side_effect=lambda: self.now))
+        self.plugin.meals = SimpleNamespace(enqueue=Mock())
+        parts = ['挑了两种颜色。', '你更喜欢哪一种？']
+        event = await self.world_receipt_event('bubbles', 'world_share', '\n'.join(parts))
+        replies = ReplyReliability(AsyncMock(side_effect=[{'message_id': 88302}, {'message_id': 88303}]))
+        for part in parts:
+            await replies.send(event, MessageChain(chain=[Plain(part)]))
+        await Companion.initiative_outgoing(self.plugin, event)
+        self.assertEqual(self.store.status()['sent_today'], 1)
+        self.assertIsNotNone(self.store.reply_wait_due())
+        self.plugin.meals.enqueue.assert_called_once()
+
+    async def test_world_share_and_progress_consume_only_correlated_confirmed_delivery(self):
+        self.plugin.meals = SimpleNamespace(enqueue=Mock())
+        body = '你喜欢这张图里的蓝色吗？'
+        expected = 0
+        self.enterContext(patch('time.time', side_effect=lambda: self.now))
+        cases = product(('world_share', 'world_progress'), (True, False))
+        for index, (source, refused) in enumerate(cases):
+            with self.subTest(source=source, refused=refused):
+                self.now += 300
+                wake = 'fixture-' + str(index)
+                key = 'world:' + wake
+                event = await self.world_receipt_event(wake, source, body)
+                epoch = self.store.epoch()
+                send = AsyncMock(side_effect=NotSubmitted() if refused else ConnectionError())
+                replies = ReplyReliability(send)
+                chain = MessageChain(chain=[Plain(body)])
+                await replies.send(event, chain)
+                await Companion.initiative_outgoing(self.plugin, event)
+                self.assertEqual(self.store.epoch(), epoch)
+                self.assertEqual(self.store.status()['last_share_delivery'],
+                                 dict(source=source, outcome='failed' if refused else 'waiting_receipt'))
+                self.assertFalse(delivery.receipts(event))
+                with self.store.connect() as db:
+                    held = db.execute('SELECT 1 FROM initiative_contacts WHERE key=? AND delivered IS NULL',
+                                      (key,)).fetchone()
+                self.assertEqual(bool(held), not refused)
+                self.assertEqual(self.store.status()['sent_today'], expected)
+                self.assertIsNone(self.store.reply_wait_due())
+                self.plugin.meals.enqueue.assert_not_called()
+                self.reopen()
+                event.set_extra('dafeiyu_contact_store', self.store)
+                await replies.send(event, chain)
+                send.assert_awaited_once()
+                with capture(OWNER, key):
+                    self.outgoing.record_share(OWNER, {'message_id': 88200 + index})
+                await self.engine.reconcile()
+                self.reopen()
+                await self.engine.reconcile()
+                expected += int(not refused)
+                self.assertEqual(self.store.status()['sent_today'], expected)
+                self.assertIsNone(self.store.reply_wait_due())
+                self.plugin.meals.enqueue.assert_not_called()
+                send.assert_awaited_once()
+
     async def test_late_tagged_receipt_survives_restart_and_never_resends(self):
-        from dafeiyu.runtime.share_receipts import capture
         self.record_receipt = False
         body = '刚把一本画册看完了。'
         self.offer('book', 'life', body)

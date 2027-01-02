@@ -1,9 +1,11 @@
 """Offline checks for provider request copies, using synthetic receipts only."""
+import asyncio
 import copy
 import json
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import test_independent_topics as independent
 import test_semantic_dialogue as f
@@ -59,6 +61,464 @@ def history(count):
 
 
 class CacheLayout(unittest.IsolatedAsyncioTestCase):
+    async def launch_picture(self, event, tools):
+        """Use the real draw tool, reservation and tool-result hook. Stub the paid render and QQ."""
+        from data.plugins.astrbot_plugin_dafeiyu_draw import background as bg
+        from data.plugins.astrbot_plugin_dafeiyu_draw.main import DafeiyuDraw
+        from dafeiyu.media.drawing.works import WorkHistory
+        from mcp.types import CallToolResult, TextContent
+        folder=self.enterContext(TemporaryDirectory())
+        works=WorkHistory(folder+'/images')
+        bg.recover(works)
+        epoch=works.begin(bg.OWNER,bg.ORIGIN)
+        event.message_obj.message_id='100'
+        event.set_extra('dafeiyu_context_epoch',2)
+        controller=NS(learning_store=lambda:NS(context_epoch=lambda:2))
+        platform=NS(bot=NS(call_action=NS(_dafeiyu_outbound_owner=True)))
+        context=NS(get_registered_star=lambda _:NS(star_cls=controller,activated=True),
+                   get_platform=lambda _:platform,send_message=AsyncMock(return_value={'message_id':111}))
+        release=asyncio.Event()
+        async def render(*args,**kwargs):
+            job=event.get_extra(bg.KEY)
+            self.assertTrue(await job.start(epoch))
+            await release.wait()
+            return await job.send([])
+        drawer=NS(context=context,works=works,_allowed=lambda e:True,_intent=lambda e:{'mode':'new'},
+                  pending=None,closing=False,background_tasks=set(),lock=asyncio.Lock(),
+                  _draw=AsyncMock(side_effect=render))
+        if not hasattr(tools,'remove_tool'):
+            tools.remove_tool=lambda name:tools.tools.remove(tool(name))
+        async def finish():
+            release.set()
+            await asyncio.gather(*drawer.background_tasks)
+        self.addAsyncCleanup(finish)
+        receipt=await DafeiyuDraw.draw_tool(drawer,event,'窗前的生活照','story_photo')
+        result=CallToolResult(content=[TextContent(type='text',text=receipt)])
+        await DafeiyuDraw.finish_drawing_tool(drawer,event,NS(name='dafeiyu_draw'),{},result)
+        self.assertEqual(json.loads(receipt)['delivery'],'pending')
+        content=[{'type':'text','text':part.text} for part in result.content]
+        async def check():
+            context.send_message.assert_not_awaited()
+            self.assertEqual(bg.recent_status(works,2)['状态'],bg.STATE['rendering'])
+            await finish()
+            drawer._draw.assert_awaited_once()
+            context.send_message.assert_awaited_once()
+            self.assertEqual(bg.recent_status(works,2)['状态'],bg.STATE['sent'])
+        return event.get_extra(bg.KEY),content,check
+
+    async def background_turn(self, words='给我一张你的自拍', *, follow=False, mismatch=False,
+                              active=True, offered=False, stale=False, rejection='', required=False,
+                              notice=False, use_list=False, woke=False, actual=False, wrong_receipt=False,
+                              wrong_call=False, stale_turn=False):
+        """Replay a registered render, followed by an attempted call to the removed tool."""
+        class RenderingProvider(FakeProvider):
+            provider_config = dict(provider_source_id='opendesign',model='deepseek-v4.1-flash-1214',
+                                   max_context_tokens=1048000)
+
+            async def text_chat(self, *, contexts, func_tool, **kwargs):
+                body = dict(messages=copy.deepcopy(list(contexts)))
+                self._finally_convert_payload(body)
+                if func_tool is not None:
+                    body.update(tools=copy.deepcopy(func_tool.tools),tool_choice=kwargs.get('tool_choice','auto'))
+                self._apply_provider_specific_request_overrides(body,{})
+                self.calls.append(body)
+                if rejection=='unsupported' and body.get('tool_choice')=='none':
+                    error=ValueError('unsupported tool_choice')
+                    error.status_code=400
+                    raise error
+                if rejection=='denied' and body.get('tool_choice')=='none':
+                    error=ValueError('tool_choice access denied')
+                    error.status_code=403
+                    raise error
+                if len(self.calls)>1 and func_tool is None:
+                    assert kwargs['request_max_retries']==1
+                draw=(body.get('tool_choice')=='auto' or rejection=='ignored' and 'tools' in body
+                      or rejection=='always')
+                return NS(usage=NS(input=125333,input_cached=116736,input_other=8597),
+                          tools_call_name=['dafeiyu_draw'] if draw else [],tools_call_ids=['p'] if draw else [],
+                          completion_text='' if draw else '接着聊')
+
+        p=RenderingProvider()
+        hooks=pc.ProviderContracts()
+        self.addCleanup(hooks.close)
+        self.assertTrue(hooks.install(p))
+        e=f.event(words)
+        tools=NS(tools=[tool('dafeiyu_draw'),tool('world_now')])
+        req=NS(_dafeiyu_history_window=window(True),_dafeiyu_progress_event=e,func_tool=tools)
+        req._dafeiyu_history_window.extended=True
+        e.set_extra('dafeiyu_native_request',req)
+        e.set_extra('dafeiyu_draw_request',req)
+        e.set_extra('dafeiyu_generation_contract',True)
+        nonce='b'*32
+        ctx=pc.NativeContexts([dict(role='system',content=request_contract('',{},True,nonce=nonce)),
+                               dict(role='user',content=words)],nonce,private_chat=True,
+                              private_input=(words,None),private_request=req)
+        ctx.request=req
+        initial=await p.text_chat(contexts=ctx,func_tool=tools)
+        self.assertEqual(initial.tools_call_name,['dafeiyu_draw'])
+        if actual:
+            job,content,check=await self.launch_picture(e,tools)
+        else:
+            if not offered:tools.tools.pop(0)
+            job=NS(admitted=True,detached=True,event=e,state='rendering',mid='',live=lambda:active)
+            e.set_extra('dafeiyu_background_picture',job)
+            e.set_extra('dafeiyu_draw_tool_called',True)
+            if stale:e.set_extra('dafeiyu_draw_request',object())
+            if woke:e.set_extra('fishworld_wake_id','wake')
+            receipt=json.dumps(dict(status='rendering',delivery='pending',generated=False,note='后台生成中'),ensure_ascii=False)
+            e.set_extra('dafeiyu_draw_outcome',receipt)
+            if follow:e.set_extra('dafeiyu_native_followups',{'f':object()})
+            note='[SYSTEM NOTICE] User sent follow-up messages' if notice else '这轮已交给后台处理。'
+            content=([dict(type='text',text=receipt),dict(type='text',text=note)] if use_list else receipt+'\n'+note)
+        call_id='old' if wrong_call else 'p'
+        if stale_turn:ctx.nonce='f'*32
+        ctx.extend([dict(role='assistant',content='',tool_calls=[
+                        dict(type='function',id=call_id,function=dict(name='dafeiyu_draw',arguments='{}'))]),
+                    dict(role='tool',tool_call_id='other' if mismatch else call_id,
+                         content='没有进行绘图' if wrong_receipt else content)])
+        before=copy.deepcopy(list(ctx))
+        native=copy.deepcopy(tools.tools)
+        result=await p.text_chat(contexts=ctx,func_tool=tools,**({'tool_choice':'required'} if required else {}))
+        self.assertEqual(tools.tools,native)
+        self.assertEqual(list(ctx),before)
+        self.assertEqual(job.state,'rendering')
+        self.assertIsNone(e.get_extra('dafeiyu_image_result'))
+        e.send.assert_not_awaited()
+        if actual:await check()
+        return result,p.calls
+
+    async def test_single_pending_photo_gets_text_without_a_second_draw_proposal(self):
+        for text in ('给我一张你的自拍','看看你在家的样子','拍张生活照吧','让我看看你现在的样子'):
+            with self.subTest(text=text):
+                answer,calls=await self.background_turn(text,use_list='样子' in text)
+                self.assertEqual(answer.tools_call_name,[])
+                self.assertEqual(len(calls),2)
+                self.assertEqual(calls[-1]['tool_choice'],'none')
+                self.assertEqual(calls[-1]['tools'],[tool('world_now')])
+                self.assertEqual(calls[-1]['messages'][-1]['tool_call_id'],'p')
+
+    async def test_mixed_or_unverified_photo_requests_keep_existing_choices(self):
+        for opts in (dict(words='拍张自拍，再查一下今天的日程'),dict(words='看看你在家做饭的样子然后去上班'),
+                     dict(follow=True),dict(notice=True),dict(mismatch=True),dict(active=False),
+                     dict(stale=True),dict(woke=True),dict(offered=True),dict(required=True),
+                     dict(wrong_call=True),dict(wrong_receipt=True),dict(stale_turn=True)):
+            with self.subTest(opts=opts):
+                _,calls=await self.background_turn(**opts)
+                self.assertEqual(len(calls),2)
+                self.assertEqual(calls[-1]['tool_choice'],'required' if opts.get('required') else 'auto')
+
+    async def test_pending_photo_fallback_never_offers_another_render(self):
+        for reason in ('unsupported','ignored'):
+            with self.subTest(reason=reason):
+                result,calls=await self.background_turn(rejection=reason)
+                self.assertEqual(result.tools_call_name,[])
+                self.assertEqual(len(calls),3)
+                self.assertNotIn('tools',calls[-1])
+                self.assertNotIn('tool_choice',calls[-1])
+                self.assertEqual(calls[-1]['messages'][-1],calls[-2]['messages'][-1])
+
+    async def test_background_reservation_and_delivery_are_independent_of_text(self):
+        result,calls=await self.background_turn(actual=True)
+        self.assertFalse(result.tools_call_name)
+        self.assertEqual(len(calls),2)
+        self.assertEqual(calls[-1]['tool_choice'],'none')
+
+    async def test_native_owner_adapter_after_background_photo_at_large_input(self):
+        await self.native_owner_handoff()
+
+    async def test_backup_owner_adapter_keeps_the_first_choice_without_an_extra_call(self):
+        await self.native_owner_handoff(backup=True)
+
+    async def test_direct_provider_iteration_without_runner_guard_keeps_none(self):
+        await self.native_owner_handoff(guarded=False)
+
+    async def test_native_pending_choice_unsupported_in_adapter_gets_one_text_fallback(self):
+        await self.native_owner_handoff('unsupported')
+
+    async def test_native_pending_choice_ignored_on_backup_cannot_propose_another_draw(self):
+        await self.native_owner_handoff('ignored', backup=True)
+
+    async def test_pending_mixed_text_and_tool_proposals_are_discarded_together(self):
+        await self.native_owner_handoff('mixed')
+
+    async def test_pending_proposal_for_a_remaining_tool_cannot_reach_runner(self):
+        await self.native_owner_handoff('other', backup=True)
+
+    async def native_owner_handoff(self, rejection='', *, backup=False, guarded=True):
+        from astrbot.core.agent.hooks import BaseAgentRunHooks
+        from astrbot.core.agent.run_context import ContextWrapper
+        from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
+        from astrbot.core.agent.tool import FunctionTool, ToolSet
+        from astrbot.core.provider.entities import ProviderRequest
+        from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
+        from data.plugins.dafeiyu_dialogue import owner_window as ow
+        from openai.types.chat import ChatCompletion
+
+        route=ow.BACKUP if backup else ow.PRIMARY
+        source,model=ow.ROUTES[route]
+        provider=ProviderOpenAIOfficial(dict(id=route,provider_source_id=source,model=model,
+            type='openai_chat_completion',max_context_tokens=ow.CONTEXT,key=['synthetic'],
+            modalities=['text','tool_use'],api_base='http://127.0.0.1:1/v1'),{})
+        self.addAsyncCleanup(provider.terminate)
+        hooks=pc.ProviderContracts()
+        self.addCleanup(hooks.close)
+        self.addCleanup(pc.arm_contract,False)
+        self.assertTrue(hooks.install(provider))
+        packets=[]
+        modes=[]
+        call=dict(id='render',type='function',function=dict(name='dafeiyu_draw',arguments='{}'))
+        async def complete(**packet):
+            packets.append(packet)
+            frame=pc.WIRE_PREFIX.get()
+            modes.append((frame.mode,frame.draw_schema_reused))
+            if len(packets)==2 and rejection=='unsupported':
+                error=ValueError('tool_choice unsupported')
+                error.status_code=400
+                raise error
+            proposal=len(packets)==1 or (len(packets)==2 and rejection in ('ignored','mixed','other'))
+            message=dict(role='assistant',content=None,tool_calls=[call]) if proposal else dict(role='assistant',content='{}')
+            if len(packets)==2 and rejection in ('mixed','other'):
+                other=dict(id='other',type='function',function=dict(name='world_now',arguments='{}'))
+                message.update(content='discard this text',tool_calls=[other,call] if rejection=='mixed' else [other])
+            return ChatCompletion(id='fixture',created=0,object='chat.completion',model=model,
+                choices=[dict(index=0,finish_reason='tool_calls' if proposal else 'stop',message=message)],
+                usage=dict(prompt_tokens=125333,completion_tokens=20,total_tokens=125353))
+        self.enterContext(patch.object(provider.client.chat.completions,'create',AsyncMock(side_effect=complete)))
+        event=f.event('给我一张你的自拍')
+        # Match the live runner: the message identity and privacy epoch already
+        # exist before the initial model call and must not change at admission.
+        event.message_obj.message_id='100'
+        event.set_extra('dafeiyu_context_epoch',2)
+        nonce=pc.arm_contract(True)
+        tools=ToolSet()
+        for name in ('world_now','dafeiyu_draw'):
+            tools.add_tool(FunctionTool(name=name,description='fixture',parameters={'type':'object','properties':{}}))
+        req=ProviderRequest(prompt=event.message_str,func_tool=tools,contexts=[],
+                            system_prompt=request_contract('',{},True,nonce=nonce))
+        req.conversation=NS(cid='synthetic',token_usage=0)
+        req._owner_private_memory=True
+        req._dafeiyu_progress_event=event
+        for key in ('dafeiyu_draw_request','dafeiyu_native_request'):event.set_extra(key,req)
+        event.set_extra('dafeiyu_generation_contract', True)
+        hooks.bind_request(req,nonce,private_chat=True,owner_cache_window=True,human=event.message_str)
+        runner=ToolLoopAgentRunner()
+        await runner.reset(provider,req,ContextWrapper(context=None),None,BaseAgentRunHooks(),
+                           enforce_max_turns=48,truncate_turns=5,fallback_providers=[])
+        history=runner.run_context.messages
+        window=runner.request_context_manager
+        self.assertIsInstance(window,ow.OwnerWindow)
+        runner.run_context.messages=await window.process(history,0)
+        responses=runner._iter_llm_responses_with_fallback if guarded else runner._iter_llm_responses
+        first=[part async for part in responses()][-1]
+        self.assertEqual(first.tools_call_name,['dafeiyu_draw'])
+        self.assertIsNone(window._draw_wire)
+        job,content,check=await self.launch_picture(event,tools)
+        self.assertIsNone(tools.get_tool('dafeiyu_draw'))
+        runner.run_context.messages.extend([Message(role='assistant',content='',tool_calls=[call]),
+            Message(role='tool',tool_call_id='render',content=[TextPart(text=p['text']) for p in content])])
+        runner.run_context.messages=await window.process(runner.run_context.messages,125333)
+        final=[part async for part in responses()][-1]
+        self.assertFalse(final.tools_call_name)
+        self.assertEqual(final.completion_text,'{}')
+        self.assertEqual([p['tool_choice'] for p in packets[:2]],['auto','auto' if guarded else 'none'])
+        self.assertEqual(modes[:2],[('draw_last',False),('draw_pending',True)])
+        self.assertEqual(len(packets),3 if rejection else 2)
+        if rejection:
+            self.assertEqual(modes[-1],('draw_text',False))
+            self.assertNotIn('tools',packets[-1])
+            self.assertNotIn('tool_choice',packets[-1])
+            self.assertEqual(packets[1]['messages'],packets[-1]['messages'])
+        self.assertEqual(packets[0]['tools'],packets[1]['tools'])
+        self.assertEqual(packets[0]['messages'],packets[1]['messages'][:-2])
+        self.assertEqual([row['function']['name'] for row in packets[1]['tools']],['world_now','dafeiyu_draw'])
+        self.assertIsNone(req.func_tool.get_tool('dafeiyu_draw'))
+        self.assertIsNone(tools.get_tool('dafeiyu_draw'))
+        self.assertIsNone(window._draw_wire)
+        self.assertIsNone(window._pending_draw_schema)
+        self.assertIsNone(window._private_retry)
+        self.assertFalse(event.get_extra('dafeiyu_image_result'))
+        self.assertEqual(job.state,'rendering')
+        await check()
+
+    async def test_pending_photo_never_retries_a_denial_or_accepts_a_second_invalid_proposal(self):
+        with self.assertRaisesRegex(ValueError,'access denied'):
+            await self.background_turn(rejection='denied')
+        with self.assertRaisesRegex(ValueError,'Unexpected tool after background picture'):
+            await self.background_turn(rejection='always')
+
+    def pending_frames(self, change='', *, direct=False, guarded=None):
+        """Exercise the adapter guards independently of the live admission helper."""
+        from astrbot.core.agent.tool import FunctionTool, ToolSet
+        from data.plugins.dafeiyu_dialogue import owner_window as ow, photo_reply
+
+        def route(key):
+            source,model=ow.ROUTES[key]
+            return dict(id=key,provider_source_id=source,model=model,max_context_tokens=ow.CONTEXT)
+
+        provider=NS(provider_config=route(ow.PRIMARY))
+        hooks=NS(wire_signatures={},closed=False)
+        nonce='a'*32
+        human='我想看一张你的照片' if direct else '给我一张你的自拍'
+        event=f.event(human)
+        live=ToolSet()
+        for name in ('world_now','dafeiyu_draw'):
+            live.add_tool(FunctionTool(name=name,description='fixture',
+                                       parameters={'type':'object','properties':{}}))
+        w=ow.OwnerWindow(NS())
+        req=NS(func_tool=live,conversation=NS(cid='local-owner'),_dafeiyu_history_window=w,_dafeiyu_progress_event=event,
+               _owner_private_memory=True,_dafeiyu_owner_cache_window=True,
+               _dafeiyu_generation_binding=(hooks,nonce,[],True,None,human))
+        event.set_extra('dafeiyu_context_epoch',2)
+        event.set_extra('dafeiyu_generation_contract',True)
+        event.set_extra('dafeiyu_native_request',req)
+        event.set_extra('dafeiyu_draw_request',req)
+        messages=[dict(role='system',content='fixed'),dict(role='user',content=human)]
+
+        def frame():
+            ctx=pc.NativeContexts(messages,nonce,private_chat=True,private_request=req,private_input=(human,None))
+            ctx.request=req
+            options={} if guarded is None else dict(guarded_draw=guarded)
+            return pc._WirePrefix(w,nonce,private_turn=ctx,**options)
+
+        start=frame()
+        if change=='no-cid':req.conversation.cid=None
+        first=dict(messages=messages,tools=live.openai_schema(),tool_choice='auto')
+        draw=next(row['function'] for row in first['tools'] if row['function']['name']=='dafeiyu_draw')
+        if change=='oversized':draw['description']='x'*65537
+        if change=='arguments':draw['arguments']='never retain model arguments'
+        start.prepare(provider,first,{},True)
+        pc.ProviderContracts.observe_prefix(hooks,start,provider,first,True)
+        start.observe(NS(usage=NS(input=125333),tools_call_name=['dafeiyu_draw'],tools_call_ids=['p']))
+        self.assertIsNone(w._draw_wire)
+        if change in ('oversized','arguments','no-cid'):
+            self.assertIsNone(getattr(w,'_pending_draw_schema',None))
+        else:
+            self.assertNotIn(human,repr(w._pending_draw_schema))
+            self.assertNotIn('world_now',repr(w._pending_draw_schema))
+        live.remove_tool('dafeiyu_draw')
+        raw=photo_reply._PENDING_RECEIPT
+        ready=asyncio.get_running_loop().create_future()
+        ready.set_result(True)
+        job=NS(event=event,admitted=True,detached=True,cancelled=False,epoch=2,work_epoch=1,ready=ready,
+               plugin=NS(),state='rendering',mid='',live=lambda:True)
+        job.plugin.pending=job
+        event.set_extra('dafeiyu_background_picture',job)
+        event.set_extra('dafeiyu_draw_tool_called',True)
+        event.set_extra('dafeiyu_draw_outcome',raw)
+        call=dict(type='function',id='p',function=dict(name='dafeiyu_draw',arguments='{}'))
+        messages.extend([dict(role='assistant',tool_calls=[call],content=''),
+                         dict(role='tool',tool_call_id='p',content=raw+'\n\n'+photo_reply._HANDOFF_NOTE)])
+        if change=='provider':provider=copy.copy(provider)
+        if change=='route':provider.provider_config=route(ow.BACKUP)
+        if change=='definition':live.tools[0].description='changed'
+        if change=='active':live.tools[0].active=False
+        if change=='replaced':live.tools[0]=copy.copy(live.tools[0])
+        if change=='handler':live.tools[0].handler=AsyncMock()
+        if change=='epoch':event.set_extra('dafeiyu_context_epoch',3)
+        if change=='other-name':messages[-1]['name']='world_now'
+        if change=='call-type':call['type']='other'
+        if change=='duplicate':messages.insert(2,dict(role='tool',tool_call_id='p',content='old'))
+        if change=='cid':req.conversation.cid='changed'
+        if change=='clear-cid':req.conversation.cid=''
+        if change=='replace':messages[1]['content']='另查一下车次'
+        if change=='insert':messages.insert(1,dict(role='user',content='新问题'))
+        if change=='same-last':messages.insert(2,dict(role='user',content=human))
+        if change=='part':messages[1]['content']=[dict(type='text',text=human),dict(type='text',text='还有一件事')]
+        if change=='request':
+            req=copy.copy(req)
+            event.set_extra('dafeiyu_native_request',req)
+            event.set_extra('dafeiyu_draw_request',req)
+        if change=='window':
+            w=copy.copy(w)
+            req._dafeiyu_history_window=w
+        if change=='nonce':nonce='b'*32
+        if change=='follow':event.set_extra('dafeiyu_native_followups',{'f':object()})
+        extra={}
+        step=frame()
+        if change=='input':step.private_turn.private_input=('拍张生活照吧',None)
+        if change=='wire-only':messages[1]=dict(role='user',content='模型收到的新问题')
+        if change=='native-only':step.private_turn[1]=dict(role='user',content='运行器收到的新问题')
+        body=dict(messages=messages,tools=live.openai_schema(),tool_choice='auto')
+        remaining=copy.deepcopy(body['tools'])
+        if change=='budget':
+            base=ow._size(dict(body,tool_choice='none',max_completion_tokens=ow.CONTEXT))[0]
+            extra['max_completion_tokens']=ow.CONTEXT-base-8*ow.MAX_ITEMS
+            self.assertTrue(w.can_restore_tools(body,extra,remaining))
+            self.assertFalse(w.can_restore_tools(body,extra,first['tools']))
+        with patch.object(photo_reply,'cacheable_photo_handoff',return_value=change!='unconfirmed',
+                          side_effect=ImportError if change=='unavailable' else None):
+            step.prepare(provider,body,extra,True)
+        self.assertIsNone(getattr(w,'_pending_draw_schema',None))
+        self.assertIsNone(live.get_tool('dafeiyu_draw'))
+        self.assertEqual(live.openai_schema(),remaining)
+        self.assertEqual(step.draw_schema_reused,not change)
+        self.assertEqual(body['tools'],remaining if change else first['tools'])
+        fresh=change in ('nonce','follow','replace','insert','same-last','part','wire-only','native-only')
+        ordinary=fresh or (direct and change)
+        self.assertEqual(step.mode,'private' if ordinary else 'draw_pending')
+        self.assertEqual(body['tool_choice'],'auto' if ordinary or (not change and guarded is True) else 'none')
+        if not ordinary:
+            self.assertIsNone(step.private_offer)
+        return step,provider,body
+
+    async def test_pending_schema_rechecks_binding_permissions_budget_and_exact_call(self):
+        for change in ('','provider','route','definition','active','replaced','handler','epoch','duplicate',
+                       'other-name','call-type','input','request','window','nonce','follow','budget',
+                       'unconfirmed','unavailable','oversized','arguments','cid','clear-cid','no-cid',
+                       'insert','same-last','replace','part','wire-only','native-only'):
+            with self.subTest(change=change):
+                self.pending_frames(change)
+                self.pending_frames(change,guarded=True)
+
+    async def test_additional_photo_forms_never_disable_tools_without_full_proof(self):
+        for change in ('','route','nonce','cid','clear-cid','no-cid','insert','same-last','replace',
+                       'follow','active','replaced','budget','unavailable','unconfirmed'):
+            with self.subTest(change=change):
+                self.pending_frames(change,direct=True)
+                self.pending_frames(change,direct=True,guarded=True)
+
+    async def test_pending_auto_requires_explicit_runner_guard(self):
+        for flag in (None,False,1,'true'):
+            with self.subTest(flag=flag):
+                self.pending_frames(guarded=flag)
+
+    async def test_pending_reentry_is_forced_to_plain_text_at_most_once(self):
+        for guarded in (False,True):
+            with self.subTest(guarded=guarded):
+                frame,provider,body=self.pending_frames(guarded=guarded)
+                tools=body.pop('tools')
+                extra=dict(tools=tools,tool_choice='auto') if guarded else {}
+                frame.prepare(provider,body,extra,True)
+                self.assertEqual(frame.mode,'draw_text')
+                self.assertFalse(frame.draw_schema_reused)
+                for packet in (body,extra):
+                    self.assertNotIn('tools',packet)
+                    self.assertNotIn('tool_choice',packet)
+                with self.assertRaisesRegex(ValueError,'fallback exhausted'):
+                    frame.prepare(provider,body,{},True)
+
+    def test_delivered_picture_keeps_the_existing_98304_limit(self):
+        from data.plugins.dafeiyu_dialogue import owner_window as ow
+        source,model=ow.ROUTES[ow.PRIMARY]
+        provider=NS(provider_config=dict(id=ow.PRIMARY,provider_source_id=source,model=model,
+                                         max_context_tokens=ow.CONTEXT))
+        for size in (98304,98305,125333):
+            with self.subTest(size=size):
+                w=ow.OwnerWindow(NS())
+                start=pc._WirePrefix(w,'n')
+                first=dict(tools=[tool('world_now'),tool('dafeiyu_draw')],tool_choice='auto')
+                start.prepare(provider,first,{},True)
+                start.observe(NS(usage=NS(input=size),tools_call_name=['dafeiyu_draw'],tools_call_ids=['p']))
+                call=dict(type='function',id='p',function=dict(name='dafeiyu_draw',arguments='{}'))
+                body=dict(tools=[tool('world_now')],tool_choice='auto',messages=[
+                    dict(role='assistant',tool_calls=[call]),dict(role='tool',tool_call_id='p',content='已发图')])
+                step=pc._WirePrefix(w,'n',picture=True)
+                step.prepare(provider,body,{},True)
+                self.assertFalse(step.draw_schema_reused)
+                self.assertEqual(body['tool_choice'],'auto')
+                self.assertEqual(step.mode,'draw_receipt' if size==98304 else 'private')
+                self.assertEqual(body['tools'],first['tools'] if size==98304 else [tool('world_now')])
+
     async def picture(self, *, confirmed=True, repeat=False, change=False, follow=False):
         provider=FakeProvider(repeat)
         hooks=pc.ProviderContracts()

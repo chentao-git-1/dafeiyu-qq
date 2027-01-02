@@ -12,7 +12,7 @@ from collections import Counter
 
 from dafeiyu.life import peer_looks as looks, portrait_traits as traits, portrait_book as store
 from dafeiyu.life.personal import OWNER, ORIGIN
-from dafeiyu_dialogue import peer_outfits as outfit, portraits
+from dafeiyu_dialogue import peer_outfits as outfit, portraits, portrait_history
 
 
 def person(name,description):
@@ -59,10 +59,62 @@ class Frame(unittest.IsolatedAsyncioTestCase):
             self.assertIn("小格子睡衣",second)
             self.assertIn("未能核实",second)
             self.assertNotIn("过时黄外套",second)
-            self.assertFalse(receipt)
+            self.assertFalse(receipt[1])
+            self.assertEqual([(n,ok)for n,ok,_,_ in receipt[2]],[("123",False),("456",True)])
             await outfit.prepare(plugin,event,"听澜独照",False,30)
             self.assertEqual(len(requests),4)
             self.assertEqual(style.text_chat.await_count,1)
+
+    async def test_host_not_a_sitter_and_new_arrival(self):
+        people={"17":person("小湾","长发"),"18":person("小小湾","短发")}
+        index=traits.Index(people)
+        self.assertFalse(looks.subjects(index,"在小湾家做客，在小湾家暖黄的客厅和蓝团并肩合影","画蓝团"))
+        self.assertEqual(looks.subjects(index,"小湾家做客，听澜和小小湾合照"),["18"])
+        self.assertEqual(looks.subjects(index,"在小湾家，小湾站在听澜旁边，和小小湾同框"),["17","18"])
+        self.assertEqual(looks.subjects(index,"小湾给我们拍照，听澜和小小湾同框"),["18"])
+        worker=NS(people=people,index=index,seen_labels={})
+        portraits.Painter.observe_labels(worker,{"蓝团#99"})
+        self.assertEqual(looks.subjects(outfit.roster(worker),"小湾家客厅，听澜和蓝团合影"),["99"])
+        self.assertNotIn("99",worker.people)
+        portraits.Painter.observe_labels(worker,{"蓝团#98"})
+        self.assertFalse(looks.subjects(outfit.roster(worker),"在小湾家，听澜和蓝团合影"))
+        self.assertEqual(looks.subjects(outfit.roster(worker),"在小湾家，听澜和蓝团#98合影"),["98"])
+
+    async def test_retry_is_only_for_missing_artists_slots(self):
+        worker=NS(stats=Counter())
+        answers=[{"1":("第一位的构思","")},{"2":("第二位的构思","")},TimeoutError(),{"1":("自行决定","")}]
+        with patch.object(outfit,"current",return_value=True),patch.object(outfit,"decide",AsyncMock(side_effect=answers))as ask:
+            async def run(slots):
+                return await outfit.resolve(None,None,worker,None,"合影","当下场景",slots,time.monotonic()+40)
+            result,retries=await run({"1":{},"2":{}})
+            self.assertEqual(set(result),{"1","2"})
+            self.assertEqual(retries,{"2"})
+            self.assertEqual(set(ask.await_args_list[1].args[3]),{"2"})
+            self.assertEqual((await run({"1":{}}))[0]["1"][0],"自行决定")
+
+    def test_attributed_history(self):
+        a=portrait_history.Archive("88",0)
+        self.assertTrue(a.page("阿蓝#88（当面，昨天 18:02，小湾的家（客厅））：\n> 我有一头黑色长发\n—— 更早的：before=older"))
+        self.assertFalse(a.page("阿蓝#88（当面，昨天 18:02，小湾的家）：\n> 我有一头黑色长发\n别人#56（消息，今天 01:01）：\n> 我是红发\n新消息：\n> 我有紫色头发"))
+        self.assertEqual((a.native,a.other),(1,1))
+        self.assertEqual(a.draft["told"]["发色"]["value"],"黑色")
+        self.assertFalse(a.page("—— 更早的：before=older"))
+        self.assertEqual(a.issue,"repeated_cursor")
+        b=portrait_history.Archive("88",0)
+        b.page("你（群聊，昨天 18:01）：\n> 我是金发\n另一位#8（群聊，昨天 18:02）：\n> 我是白发\n阿蓝#88（群聊，昨天 18:03）：\n> 我有一头黑色长发")
+        self.assertEqual((b.native,b.shared,b.issue),(1,2,""))
+        self.assertEqual(b.draft["told"]["发色"]["value"],"黑色")
+        b.page("私有称呼#88（未知，昨天 18:04）：\n> 我是白发")
+        self.assertEqual(b.issue,"unrecognized_header")
+        self.assertNotRegex(str(b.shapes),r"私有称呼|88|白发")
+        self.assertTrue(portrait_history.due(dict(history_problem=b.issue,history_retry_at=99),12))
+        c=portrait_history.Archive("88",0)
+        page=("你（当面，和阿蓝、小湾、蓝团、溜溜一起，昨天 18:01）：\n> 我有一头金色长发\n"
+              "阿蓝#88（当面，和小湾、蓝团、溜溜一起，昨天 18:02）：\n> 我有一头黑色长发")
+        self.assertTrue(c.page(page+"\n—— 更早的：before=2"))
+        self.assertFalse(c.page(page+"\n小湾#8（当面，和阿蓝一起，昨天 18:03）：\n> 我有一头白色短发"))
+        self.assertEqual((c.native,c.party_own,c.party_peer,c.other,c.unknown,c.issue),(2,1,1,1,0,""))
+        self.assertEqual(c.draft["told"]["发色"]["value"],"黑色")
 
     def test_identity_and_scene(self):
         people={"7":person("小鲸鱼","蓝发"),"8":person("小鲸鱼","短发"),"9":person("阿沫","鲸尾")}
@@ -96,6 +148,10 @@ class Frame(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(looks.remember(personal,ctx,"drawing:1",updates))
                 self.assertFalse(looks.remember(personal,ctx,"drawing:1",updates))
                 remembered=looks.load(personal,ctx)["123"]
+                with closing(sqlite3.connect(dbfile))as db,db:
+                    db.execute("INSERT INTO peer_visual_corrections VALUES(?,?,?,?,?)",("scope","123","drawing:1","location",time.time()))
+                self.assertNotIn("123",looks.load(personal,ctx))
+                self.assertTrue(looks.remember(personal,ctx,"drawing:2",updates))
                 fish["card"]["穿着"]="红毛衣"
                 self.assertEqual(looks.prior(fish,remembered),note)
                 fish["card"]["外貌"]="银色人鱼"

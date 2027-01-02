@@ -323,6 +323,11 @@ class NativeHooks(unittest.IsolatedAsyncioTestCase):
                 'generation_contract':False,'chat_model_verification':True})
 
     async def asyncTearDown(self):
+        if getattr(self,'plugin',None) is not None:
+            if hasattr(self.plugin,'deferred_learning'):
+                await self.plugin.deferred_learning.wait_idle()
+            if hasattr(self.plugin,'terminate'):
+                await self.plugin.terminate()
         gc.collect();self.tmp.cleanup()
 
     async def run_hooks(self,e,req):

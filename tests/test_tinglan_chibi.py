@@ -7,7 +7,7 @@ import tempfile
 import time
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call, patch
 from PIL import Image
 
 import test_evening_native
@@ -51,6 +51,144 @@ def gallery(root):
 def simulate_collection(picker):
     links=['https://p.qpic.cn/favorite/0_'+k.upper()+'_0/0' for k in reversed(list(picker.source))]
     assert picker.index_favorites(links)==96
+
+
+class FavoritesStartup(unittest.IsolatedAsyncioTestCase):
+    """Exercise the real OneBot lifecycle bus without opening a socket."""
+    @classmethod
+    def setUpClass(cls):
+        cls.root=Path(cls.enterClassContext(tempfile.TemporaryDirectory())).resolve()/'memes'
+        gallery(cls.root)
+
+    def setUp(self):
+        from aiocqhttp import CQHttp
+        self.bot=CQHttp(import_name='aiocqhttp')
+        self.platform=NS(bot=self.bot,meta=lambda:NS(id='dafeiyu-qq',name='aiocqhttp'))
+        self.started=asyncio.Event()
+        def lookup(name):
+            self.started.set()
+            return self.platform
+        self.context=NS(get_platform=lookup)
+        self.picker=TinglanStickers(self.context,self.root)
+        self.addAsyncCleanup(self.picker.close)
+        self.links=['https://p.qpic.cn/favorite/0_'+k+'_0/0' for k in self.picker.source]
+        self.bot.call_action=AsyncMock(return_value=self.links)
+
+    async def connect(self,account):
+        await self.bot._handle_event(dict(post_type='meta_event',meta_event_type='lifecycle',
+                                          sub_type='connect',self_id=int(account)))
+
+    async def test_cold_start_waits_for_own_socket_then_fetches_once(self):
+        from aiocqhttp.api_impl import ResultStore
+        async def respond(raw):
+            request=json.loads(raw)
+            asyncio.get_running_loop().call_soon(ResultStore.add,dict(
+                echo=request['echo'],status='ok',data=self.links))
+        # Use the adapter's real account routing and response matching.
+        wire=AsyncMock(side_effect=respond)
+        other=AsyncMock()
+        self.bot.call_action=AsyncMock(wraps=self.bot.api.call_action)
+        self.bot._wsr_api_clients['123']=NS(send=other)
+        self.picker.warm()
+        self.picker.warm()
+        await asyncio.wait_for(self.started.wait(),1)
+        await self.connect('123')
+        await self.connect(BOT)  # An event alone is not an API connection.
+        await asyncio.sleep(0)
+        self.bot.call_action.assert_not_awaited()
+        self.bot._wsr_api_clients[BOT]=NS(send=wire)
+        await self.connect('123')
+        self.bot.call_action.assert_not_awaited()
+        await self.connect(BOT)
+        await asyncio.wait_for(self.picker.refresh_task,1)
+        await self.connect(BOT)
+        self.bot.call_action.assert_awaited_once_with('fetch_custom_face',self_id=BOT,count=1024)
+        other.assert_not_awaited()
+        wire.assert_awaited_once()
+        self.assertEqual(json.loads(wire.await_args.args[0])['action'],'fetch_custom_face')
+        self.assertEqual(len(self.picker.favorites),96)
+        self.assertFalse(self.bot._bus._subscribers['meta_event.lifecycle.connect'])
+
+    async def test_missing_connect_signal_uses_scheduled_check(self):
+        self.picker.warm()
+        await asyncio.wait_for(self.started.wait(),1)
+        self.bot._wsr_api_clients[BOT]=object()
+        await asyncio.wait_for(self.picker.refresh_task,4)
+        self.bot.call_action.assert_awaited_once()
+        self.assertEqual(len(self.picker.favorites),96)
+        self.assertFalse(self.bot._bus._subscribers['meta_event.lifecycle.connect'])
+
+    async def test_real_failure_and_partial_results_keep_backoff(self):
+        from astrbot.api import logger
+        from aiocqhttp.exceptions import ApiNotAvailable
+        self.bot._wsr_api_clients[BOT]=object()
+        self.bot.call_action.side_effect=[ApiNotAvailable(),self.links[:1],self.links]
+        with patch.object(self.picker,'_index_delay',new_callable=AsyncMock) as delay, \
+                patch.object(logger,'warning') as warning:
+            await self.picker._refresh()
+        self.assertEqual(delay.await_args_list,[call(None,0),call(None,2),call(None,5)])
+        warning.assert_called_once_with('[qq-reactions] index=%s','ApiNotAvailable')
+        self.assertEqual(self.bot.call_action.await_count,3)
+        self.assertEqual(len(self.picker.favorites),96)
+
+    async def test_offline_checks_are_bounded_without_requests(self):
+        from astrbot.api import logger
+        with patch.object(self.picker,'_index_delay',new_callable=AsyncMock) as delay, \
+                patch.object(logger,'warning') as warning:
+            await self.picker._refresh()
+        self.assertEqual(delay.await_args_list,[call(None,0)]+[call(self.bot,n) for n in (2,5,12,30)])
+        self.bot.call_action.assert_not_awaited()
+        warning.assert_called_once_with('[qq-reactions] index=qq_not_ready')
+
+    async def test_close_removes_pending_listener(self):
+        self.picker.warm()
+        await asyncio.wait_for(self.started.wait(),1)
+        await self.connect('123')
+        self.assertTrue(self.bot._bus._subscribers['meta_event.lifecycle.connect'])
+        await self.picker.close()
+        self.assertFalse(self.bot._bus._subscribers['meta_event.lifecycle.connect'])
+        self.bot._wsr_api_clients[BOT]=object()
+        await self.connect(BOT)
+        self.bot.call_action.assert_not_awaited()
+
+    async def test_connected_reload_selects_exact_platform(self):
+        other=NS(meta=lambda:NS(id='other',name='aiocqhttp'),bot=NS(call_action=AsyncMock()))
+        self.context.get_platform=lambda name:other
+        self.context.get_platform_inst=lambda key:self.platform if key=='dafeiyu-qq' else None
+        self.bot._wsr_api_clients[BOT]=object()
+        self.picker.warm()
+        await asyncio.wait_for(self.picker.refresh_task,1)
+        other.bot.call_action.assert_not_awaited()
+        self.bot.call_action.assert_awaited_once()
+        self.assertEqual(len(self.picker.favorites),96)
+
+    async def test_stale_collection_cannot_replace_current_index(self):
+        self.bot._wsr_api_clients[BOT]=object()
+        before=[]
+        async def fetch(action,**params):
+            before.append(len(self.picker.favorites))
+            return self.links
+        replacement=NS(call_action=AsyncMock(side_effect=fetch))
+        async def replace(action,**params):
+            self.platform.bot=replacement
+            return self.links[:1]
+        self.bot.call_action.side_effect=replace
+        self.picker.warm()
+        await asyncio.wait_for(self.picker.refresh_task,4)
+        replacement.call_action.assert_awaited_once_with('fetch_custom_face',self_id=BOT,count=1024)
+        self.assertEqual(before,[0])
+        self.assertEqual(len(self.picker.favorites),96)
+
+    async def test_ignored_late_result_on_replaced_socket(self):
+        self.bot._wsr_api_clients[BOT]=object()
+        async def replace_socket(action,**params):
+            self.bot._wsr_api_clients[BOT]=object()
+            return self.links
+        self.bot.call_action.side_effect=replace_socket
+        with patch.object(self.picker,'_index_delay',new_callable=AsyncMock):
+            await self.picker._refresh()
+        self.assertEqual(self.bot.call_action.await_count,5)
+        self.assertFalse(self.picker.favorites)
 
 
 class Chibi(unittest.IsolatedAsyncioTestCase):

@@ -1,5 +1,6 @@
 """Conversation/publication bridge with SQLite and mocked generations; no network."""
 import gc
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -67,6 +68,31 @@ class Inspiration(unittest.TestCase):
         with self.store.connect() as db:
             db.execute('CREATE TABLE bots(qq TEXT PRIMARY KEY)');db.execute('INSERT INTO bots VALUES (?)',(OWNER,))
         self.assertEqual(self.store.record_public_ideas(source,self.ideas()),0)
+
+    def test_public_purge_only_removes_the_revision_it_checked(self):
+        path=self.root/'drafts.db'
+        raw=json.dumps(dict(chat_topics=[dict(key='old')]))
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('CREATE TABLE qzone_editorial_candidates(text_key TEXT PRIMARY KEY,plan TEXT)')
+            db.executemany('INSERT INTO qzone_editorial_candidates VALUES (?,?)',
+                           [(key,raw) for key in ('edited','reissued','revoked')])
+
+        changed=False
+        def revoked(items):
+            nonlocal changed
+            # A manual edit can keep the row ID. A reissued diary can keep the plan.
+            if not changed:
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("UPDATE qzone_editorial_candidates SET plan='{}' WHERE text_key='edited'")
+                    db.execute("UPDATE qzone_editorial_candidates SET rowid=-7 WHERE text_key='reissued'")
+                changed=True
+            return False
+
+        with patch.object(self.store,'topics_valid',side_effect=revoked):
+            self.store.purge_drafts(path)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(dict(db.execute('SELECT text_key,plan FROM qzone_editorial_candidates')),
+                             {'edited':'{}','reissued':raw})
 
     def test_refusal_revokes_drafts_and_late_receipts_without_deleting_posts(self):
         source=self.confirmed();self.store.record_public_ideas(source,self.ideas());topics=self.store.public_topics()

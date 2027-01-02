@@ -6,7 +6,7 @@ import json
 import unittest
 
 from astrbot_plugin_fishworld.core import StateStore, fresh_state
-from astrbot_plugin_fishworld.heartbeat_tasks import CHOICE, HeartbeatTasks, Receipt, proves_task
+from astrbot_plugin_fishworld.heartbeat_tasks import CHOICE, TURN, HeartbeatTasks, Receipt, proves_task, tool_receipt
 from dafeiyu_dialogue.world_activity import parse_scoped
 
 
@@ -67,6 +67,64 @@ class HeartbeatTasksTest(unittest.TestCase):
         log = next((self.notes.directory/"activity").glob("*.md")).read_text()
         self.assertEqual(log.count("已办好"), 1)
         self.assertIn(ack, log)
+
+    def test_wear_proof_checks_the_actual_item_and_action(self):
+        for task, ack, expected in (
+            ("换上厚外套", "好的，你换上了格子睡衣。", False),
+            ("换上厚外套", "你换上了格子睡衣，厚外套还在衣柜里。", False),
+            ("换上厚外套", "你换上了格子睡衣而不是厚外套。", False),
+            ("换上厚外套", "你穿上了厚外套，2 分钟后换好。", False),
+            ("换上厚外套", "你换上了薄外套。", False),
+            ("把厚外套穿上", "你穿上了薄外套。", False),
+            ("别忘了换上厚外套", "你穿上了厚外套。", True),
+            ("把那件厚外套穿上", "你穿上了藏蓝厚外套。", True),
+            ("穿上红毛衣", "你穿上了蓝毛衣。", False),
+            ("穿上红毛衣", "你买了红毛衣，可以穿上了。", False),
+            ("换上厚外套", "你还没有换上厚外套。", False),
+            ("换上厚外套", "你换上了厚外套吗？", False),
+            ("别换上厚外套", "你换上了厚外套。", False),
+            ("换上厚外套再买面包", "你换上了厚外套。", False),
+            ("换上厚外套", "好的，你穿上了厚外套。", True),
+            ("换上厚外套", "完成：穿上厚外套", True),
+            ("换上厚外套", "穿上了厚外套。", True),
+            ("穿上那件厚外套", "你已经换上了藏蓝厚外套，暖和了。", True),
+            ("穿上红毛衣", "已穿上红毛衣。", True),
+            ("换装", "你穿上了格子睡衣。", True),
+        ):
+            with self.subTest(task=task, ack=ack):
+                self.assertEqual(proves_task(task, ack, Receipt(ack, "done")), expected)
+
+    def test_only_confirmed_wear_settles_once(self):
+        key = self.notes.add("P1", "换上厚外套")
+        self.start()
+        wrong = "你换上了格子睡衣。"
+        self.observe("world_update", wrong, outfit="wear-pajamas")
+        self.decision(todo_done={"id":key,"evidence":wrong})
+        self.fish.heartbeat_finish(self.event)
+        self.assertEqual([r["id"] for r in self.notes.pending()], [key])
+        self.event = Event()
+        self.start()
+        ack = "好的，你穿上了厚外套。"
+        for _ in range(2):
+            self.observe("world_update", ack, outfit="wear-coat")
+        self.assertEqual(self.event.get_extra(TURN).receipts, [Receipt(ack, "done")])
+        self.decision(todo_done={"id":key,"evidence":ack})
+        self.fish.heartbeat_finish(self.event)
+        self.fish.heartbeat_finish(self.event)
+        self.assertFalse(self.notes.pending())
+        log = next((self.notes.directory/"activity").glob("*.md")).read_text()
+        self.assertEqual(log.count("已办好"), 1)
+
+    def test_unconfirmed_wear_is_not_a_success(self):
+        tool = SimpleNamespace(name="world_update", mcp_server_name="fish-world")
+        args = {"outfit":"wear-coat"}
+        for text in ("你没穿上厚外套。", "你换上了厚外套吗？", "你穿上了厚外套失败了。", "你开始换上厚外套。",
+                     "你穿上了厚外套，换装失败。", "你穿上了厚外套，2 分钟后换好。"):
+            receipt = tool_receipt(tool, args, text)
+            self.assertTrue(receipt is None or receipt.kind == "progress", text)
+        body = [{"text":"好的，你穿上了厚外套。"}]
+        for flags in ({"isError":True}, {"_meta":{"dafeiyu_local_action_notice":True}}):
+            self.assertIsNone(tool_receipt(tool, args, dict(content=body, **flags)))
 
     def test_legacy_savings_note_settles_only_on_current_own_vehicle(self):
         from datetime import datetime

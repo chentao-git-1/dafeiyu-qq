@@ -12,7 +12,7 @@ from astrbot.core.agent.mcp_client import MCPTool, MCPClient
 from mcp.types import Tool
 from data.plugins.dafeiyu_dialogue import action_continuity as action
 from data.plugins.dafeiyu_dialogue.world_choices import NativeMenu
-from dafeiyu.world.action_checks import Bag
+from dafeiyu.world.action_checks import Bag, Route
 from dafeiyu.world import experience_context
 
 
@@ -182,6 +182,101 @@ class Replay(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.writes,[("world_do",expected)])
         self.assertEqual(action.effective_arguments(e,q.func_tool.get_tool("world_do"),args,reply),expected)
         self.assertFalse(self.reads)
+
+    async def test_home_lobby_ride_after_wait_and_preview(self):
+        menu = "上楼（world_do）：· 上楼回家 upstairs"
+        view = self.snapshot(place="听澜楼下", extra=menu).replace(
+            "在这里能做", "电动车：停在家楼下（电还有 99%，在充电；车筐坏了）\n在这里能做")
+        e,q = self.turn(body=view)
+        self.results = [
+            "好的，你在大堂门口等人。\n—— 现在 08:55 · 在听澜楼下 · 在做：在大堂门口等人",
+            "去浪花汉堡有 4 种走法，world_go 时 by 填其中一个：\n· 骑电动车 ebike —— 19 分钟",
+            "好的。08:56 出发：骑电动车到浪花汉堡（19 分钟），09:15 到浪花汉堡。\n"
+            "—— 现在 08:55 · 在去浪花汉堡的路上（准备出发），09:15 到",
+        ]
+        await self.call(e,q,"world_do",id="wait")
+        await self.call(e,q,"world_go",place="burger")
+        route = e.get_extra(action.KEY)["memory"].checks.route
+        self.assertEqual((route.place,route.site), ("听澜楼下","听澜楼下"))
+        await self.call(e,q,"world_go",place="burger",by="ebike")
+        self.assertEqual(self.writes, [
+            ("world_do", {"id":"wait"}),
+            ("world_go", {"place":"burger"}),
+            ("world_go", {"place":"burger","by":"ebike"})])
+        self.assertEqual((route.mode,route.target), ("ebike","burger"))
+
+    async def test_immediate_go_home_refreshes_route_before_ride(self):
+        view = self.snapshot(place="海棠苑楼下").replace("在这里能做", "自行车：停在家楼下\n在这里能做")
+        e,q = self.turn(body=view)
+        route = e.get_extra(action.KEY)["memory"].checks.route
+        self.results = ["好的，你上楼回到了家。\n—— 现在 08:55 · 在家"]
+        await self.call(e,q,"world_go",place="home")
+        self.assertEqual((route.place, route.site, route.room), ("家","家",()))
+        self.clock += 7
+        self.now = self.snapshot(place="家 · 客厅").replace("在这里能做", "自行车：停在家楼下\n在这里能做")
+        await self.call(e,q,"world_go",place="burger",by="bike")
+        self.assertEqual(self.writes, [
+            ("world_go", {"place":"home"}),
+            ("world_go", {"place":"burger","by":"bike"})])
+
+    def test_downstairs_receipt_and_lobby_menu_are_scoped_to_home(self):
+        route = Route()
+        ride = {"by":"ebike","place":"burger"}
+        def status(place, menu="", parked="家楼下"):
+            raw = self.snapshot(place=place, extra=menu).replace(
+                "在这里能做", f"电动车：停在{parked}（电还有 100%）\n在这里能做")
+            route.observe("world_now", raw, {}, self.clock)
+
+        status("家 · 客厅")
+        route.observe("world_do", "好的，你下楼到了海棠苑楼下。\n—— 现在 08:55 · 在海棠苑楼下",
+                      {"id":"downstairs"}, self.clock)
+        self.assertFalse(route.check(ride, self.clock))
+        self.assertEqual(route.site, "海棠苑楼下")
+        status("银杏里楼下", "> 上楼（world_do）：· 上楼回家 upstairs")
+        self.assertIn("车停在家", route.check(ride, self.clock))
+        status("家 · 客厅", "下楼（world_do）：· 下楼 downstairs —— 到新城楼下，谁都能来的地方")
+        status("海棠苑楼下")
+        self.assertIn("车停在家", route.check(ride, self.clock))
+        status("新城楼下")
+        self.assertFalse(route.check(ride, self.clock))
+        status("新城楼下", parked="铁马修车铺")
+        self.assertIn("车停在铁马修车铺", route.check(ride, self.clock))
+        self.clock += 3601
+        status("新城楼下")
+        self.assertIn("车停在家", route.check(ride, self.clock))
+
+    def test_home_preview_error_and_old_receipt_do_not_confirm_arrival(self):
+        route = Route(place="银杏里楼下", site="银杏里楼下", seen=self.clock)
+        home = "好的，你上楼回到了家。"
+        for text in ("去家有 3 种走法，world_go 时 by 填其中一个：\n—— 现在 08:55 · 在银杏里楼下",
+                     "[E_RULE] 现在不能上楼。\n—— 现在 08:55 · 在银杏里楼下",
+                     home+"\n—— 现在 08:50 · 在家", home+"\n—— 现在 08:55 · 在银杏里楼下"):
+            route.room_receipt({"place":"home"}, text, self.clock+5)
+            self.assertEqual((route.place,route.site,route.seen), ("银杏里楼下","银杏里楼下",self.clock))
+
+    async def test_downstairs_ride_reaches_transport_after_route_preview(self):
+        view = self.snapshot(place="银杏里楼下").replace(
+            "在这里能做", "电动车：停在银杏里（电还有 28%）\n在这里能做")
+        e,q = self.turn(body=view)
+        self.results = ["去铁马修车铺有 3 种走法，world_go 时 by 填其中一个：\n· 骑电动车 ebike —— 1 分钟"]
+        await self.call(e,q,"world_go",place="tiema-bike")
+        await self.call(e,q,"world_go",place="tiema-bike",by="ebike")
+        self.assertEqual(self.writes, [
+            ("world_go", {"place":"tiema-bike"}),
+            ("world_go", {"place":"tiema-bike","by":"ebike"})])
+
+    def test_parking_comparison_preserves_location_and_distinct_sites(self):
+        for place, parked, blocked in [
+            ("海棠苑", "海棠苑楼下", False),
+            ("银杏里楼下", "银杏里东区", True),
+            ("银杏里东区楼下", "银杏里", True),
+            ("银杏里楼下便利店", "银杏里", True),
+        ]:
+            with self.subTest(place=place, parked=parked):
+                route = Route(place=place, seen=self.clock, parking={"bike":(parked,self.clock)})
+                note = route.check({"place":"home","by":"bike"}, self.clock+1)
+                self.assertEqual(bool(note), blocked)
+                self.assertEqual(route.place, place)
 
     async def test_1743_same_trip_and_parked_vehicle_do_not_block_detour_or_later_ride(self):
         self.clock=self.start.replace(hour=17,minute=43,second=17).timestamp()

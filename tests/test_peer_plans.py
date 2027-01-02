@@ -63,6 +63,46 @@ class MealReplay(PeerRig,unittest.IsolatedAsyncioTestCase):
         self.assertTrue(peer_plans.resolved([self.row("15:26","说错了，是今晚，不是明晚。",True)],0,due))
         self.assertFalse(peer_plans.resolved([self.row("15:26","明晚八点半见！")],0,due))
 
+    def test_relay_closure_must_fit_the_original_meal(self):
+        due=at("2026-12-01","20:30")
+        for words in ("今天午饭不去了。","今晚八点半的饭局取消。","明天午饭不去了。",
+                      "明晚七点的晚餐取消。","11月30日的晚饭已经说清了。","2026-11-30 晚饭取消。",
+                      "2月30日的晚饭取消。","明晚八点半的晚饭取消吗？","明晚七点我去吃饭。"):
+            self.assertFalse(peer_plans.resolved([self.row("10:00",words)],0,due),words)
+        for words in ("明晚八点半的饭局取消。","明天晚餐不去了。","12月1日晚饭已经说清了。",
+                      "我说错了，是明晚八点半，不是今晚。"):
+            self.assertTrue(peer_plans.resolved([self.row("10:00",words)],0,due),words)
+        early=at("2026-12-01","16:30")
+        self.assertTrue(peer_plans.resolved([self.row("10:00","明天16:30的晚饭取消。")],0,early))
+
+    async def test_other_guest_and_another_meal_cannot_retire_a_relay(self):
+        await self.save(self.scene()+[
+            self.row("11:00","今晚八点半的饭局取消。",peer="9103",name="小溪"),
+            self.row("11:01","明晚八点半的饭局取消。",peer="9102",name="小舟"),
+            self.row("11:02","今天午饭不去了。",peer="9102",name="小舟")])
+        e,_=await self.request(peer=None)
+        self.assertEqual(e.get_extra(handovers.KEY)["peer_meals"][0]["转告日期有出入"],["小舟#9102"])
+        await self.save([self.row("11:03","今晚八点半的晚饭不去了。",peer="9102",name="小舟")])
+        e,_=await self.request(peer=None)
+        self.assertNotIn("转告日期有出入",e.get_extra(handovers.KEY)["peer_meals"][0])
+        self.assertFalse(self.sent)
+
+    async def test_host_cancels_a_different_date_then_moves_the_actual_dinner(self):
+        items=await self.save(self.scene()+[self.row("10:57","明晚八点半的饭局取消。"),
+                                           self.row("10:58","明晚八点半不去了。"),
+                                           self.row("10:59","今天午饭改到下午一点。")])
+        self.assertTrue(any(i["peer"]=="9101" and i["status"]==meetings.ACTIVE
+                            and i["due"]==at("2026-11-30","20:30") for i in items))
+        e,_=await self.request(peer=None)
+        self.assertEqual(e.get_extra(handovers.KEY)["peer_meals"][0]["转告日期有出入"],["小舟#9102"])
+        moved=await self.save([self.row("11:01","今晚的饭局改到明晚七点。"),
+                               self.row("11:02","好，明晚七点见。",True)])
+        self.assertEqual([(i["status"],i["due"]) for i in moved if i["peer"]=="9101"],
+                         [("已改约",at("2026-11-30","20:30")),(meetings.ACTIVE,at("2026-12-01","19:00"))])
+        e,_=await self.request(peer=None)
+        self.assertFalse(e.get_extra(handovers.KEY)["peer_meals"])
+        self.assertFalse(self.sent)
+
     def test_current_agreement_has_priority_but_history_is_still_available(self):
         rows=[self.row("17:00","今晚八点图书馆门口见？",day="2026-11-29"),
               self.row("17:01","好，八点图书馆门口见。",True,day="2026-11-29"),

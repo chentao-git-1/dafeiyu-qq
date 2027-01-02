@@ -9,6 +9,7 @@ from data.plugins.astrbot_plugin_fishworld import city_overview as city
 from dafeiyu.dialogue import free_expression as words, prompt_cache
 from dafeiyu.initiative import continuity, stickers
 from dafeiyu.world.action_checks import Conditions
+from dafeiyu.world.wardrobe import Wardrobe
 
 
 class Dec26(unittest.IsolatedAsyncioTestCase):
@@ -31,6 +32,48 @@ class Dec26(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.writes),2)
         corrected=flow.verified_outfit(self.plugin,private[0],"棉服和围巾也捂严实了。")
         self.assertIn("摘下",words.plain(corrected))
+
+    async def test_hat_replacement_preserves_other_slots_and_does_not_toggle_back(self):
+        first, second = "xmas-hat", "xmas-hat-antler"
+        self.results = ["你戴上了圣诞帽。", "你围上了燕麦色粗针织围巾。", "你戴上了鹿角毛线帽。"]
+        for code in (first, "acc-scarf-oat", second):
+            await self.call(*self.turn(), "world_update", outfit=code, accessory_goal="wear")
+            self.clock += 1
+        event, request = self.turn()
+        wardrobe = event.get_extra(flow.KEY)["memory"].wardrobe
+        self.assertIs(wardrobe.state(first, self.clock), False)
+        self.assertIs(wardrobe.state(second, self.clock), True)
+        self.assertIs(wardrobe.state("acc-scarf-oat", self.clock), True)
+        self.assertIsNone(wardrobe.contradiction("我戴着鹿角毛线帽", 0, self.clock))
+        self.assertIsNone(wardrobe.contradiction("我摘下了圣诞帽", 0, self.clock))
+        for code, goal in ((first, "remove"), (second, "wear")):
+            self.assertTrue(flow.is_local(await self.call(event, request, "world_update", outfit=code, accessory_goal=goal)))
+        self.assertEqual(len(self.writes), 3)
+        self.results = ["你戴上了圣诞帽。"]
+        await self.call(*self.turn(), "world_update", outfit=first, accessory_goal="wear")
+        self.assertIs(wardrobe.state(second, self.clock), False)
+        self.assertIs(wardrobe.state(first, self.clock), True)
+
+    async def test_wardrobe_receipt_direction_and_newer_observation(self):
+        w = Wardrobe()
+        for text in ("你没穿上厚外套。", "你穿上了厚外套吗？", "你穿上了厚外套失败了。"):
+            w.record("wear-coat", text, 1, 100)
+            self.assertFalse(w.check({}, "wear-coat", "", 101), text)
+        w.record("wear-coat", "好的，你已经穿上了厚外套。", 2, 102)
+        self.assertTrue(w.check({}, "wear-coat", "", 103))
+        w.record("acc-red", "你围上了红围巾。", 3, 104)
+        w.record("acc-blue", "你围上了蓝围巾。", 4, 105)
+        w.record("acc-red", "你围上了红围巾。", 3, 104)
+        self.assertIs(w.state("acc-red", 106), False)
+        self.assertIsNone(w.contradiction("我戴着蓝围巾", 0, 106))
+        self.assertIsNone(w.contradiction("我摘下了红围巾", 0, 106))
+        w.snapshot("12-31 周四 08:55 · 雪\n你在：家\n配饰：戴着：红围巾", 107)
+        self.assertIs(w.state("acc-red", 108), True)
+        self.assertIs(w.state("acc-blue", 108), False)
+        w.record("acc-green", "你围上了绿围巾。", 5, 109)
+        self.assertIs(w.state("acc-red", 110), False)
+        self.assertIs(w.state("acc-blue", 110), False)
+        self.assertIs(w.state("acc-green", 110), True)
 
     async def test_quoted_plan_and_eta(self):
         self.assertFalse(owner_orders.trip_instruction("不用去，会发信息通知你的",False)[0])
